@@ -41,7 +41,7 @@ def test_min840_unnumbered_hang_and_six_ho():
     assert [i["label"] for i in items] == [f"제{n}호" for n in range(1, 7)]
     assert items[5]["text"].startswith("6. 기타 혼인을 계속하기 어려운")
     assert s["deleted_units"] == []
-    assert s["source_url"] == "https://www.law.go.kr/%EB%B2%95%EB%A0%B9/%EB%AF%BC%EB%B2%95/(21454,20260317)/%EC%A0%9C840%EC%A1%B0"
+    assert s["source_url"] == "https://www.law.go.kr/%EB%B2%95%EB%A0%B9/%EB%AF%BC%EB%B2%95/%EC%A0%9C840%EC%A1%B0"
 
 
 @pytest.mark.unit
@@ -175,13 +175,10 @@ def test_effective_date_is_version_date_and_article_date_separate():
     s = build_article_struct(raw, "JSON")
     assert s["article"]["effective_date"] == "2027-08-12" and s["article"]["text_effective_date"] == "2026-11-12"
     assert "2027-08-12 시행" in s["statement"]
-    assert "(123,20260811)" in s["source_url"] and s["source_url"].endswith("%EC%A0%9C2%EC%A1%B0")
-
-
-@pytest.mark.unit
-def test_law_page_url_version_and_no_version():
-    assert law_page_url("민법", "제840조", "(1,20200101)").split("/")[-2] == "(1,20200101)"
-    assert "(" not in law_page_url("민법", "제840조")
+    assert s["source_url"].endswith("/%EC%A0%9C2%EC%A1%B0")   # no mst given: the current-law article link
+    v = build_article_struct(raw, "JSON", mst="288701", ef_yd="20270812")
+    assert v["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
+    assert build_article_struct(raw, "JSON", mst="288701")["source_url"].endswith("efYd=20270812")   # falls back to the version 시행일자
 
 
 @pytest.mark.unit
@@ -204,3 +201,13 @@ def test_truncated_view_gets_note_instead_of_silent_absence(monkeypatch):
     r = srv._tool_manager.get_tool("law_service").fn(id="001706", jo=840)
     assert "article" not in r and any("not built" in n for n in r["notes"])
     get_cache().invalidate()
+
+
+@pytest.mark.unit
+def test_tool_links_requested_revision(tool):
+    r = tool("eflaw_josub", mst="288701", ef_yd="20270812", jo=840)
+    assert r["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
+    r = tool("law_josub", id="001706", mst="288701", jo=840)   # id wins upstream: current law
+    assert "lsInfoP" not in r["source_url"]
+    r = tool("law_service", mst="288701", jo=840)
+    assert r["source_url"].startswith("https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=")

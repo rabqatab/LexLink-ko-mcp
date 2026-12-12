@@ -532,7 +532,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         )
 
     def _attach_article_struct(result: dict, response_type: str, jo_code, hang_c=None, ho_c=None,
-                               mok_c=None) -> dict:
+                               mok_c=None, mst=None, ef_yd=None) -> dict:
         """Additive (#64): statement / article / deleted_units / source_url for an article response.
         Never changes an existing field and never fails the call; skipped for errors, HTML,
         a page that does not hold the requested article and anything that does not parse as one article. Built from the final
@@ -551,7 +551,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
                 if state == "filtered" and new_raw:
                     data = json.loads(new_raw)
             struct = build_article_struct(None, response_type, unit_label=unit_label, data=data,
-                                          jo_code=jo_code)
+                                          jo_code=jo_code, mst=mst, ef_yd=ef_yd)
         except Exception:
             logger.debug("article struct skipped", exc_info=True)
             return result
@@ -1017,7 +1017,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _attach_article_struct(result, type, jo)
+        return _attach_article_struct(result, type, jo, mst=(None if id else mst), ef_yd=ef_yd)
 
     # ==================== TOOL 4: law_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1110,7 +1110,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _attach_article_struct(result, type, jo)
+        return _attach_article_struct(result, type, jo, mst=(None if id else mst))
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1199,7 +1199,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             get_client=_get_client, target=snake_params["target"],
             snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
             response_type=type))
-        return _attach_article_struct(result, type, jo, hang, ho, mok)
+        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst), ef_yd=ef_yd)
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1274,7 +1274,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             get_client=_get_client, target=snake_params["target"],
             snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
             response_type=type))
-        return _attach_article_struct(result, type, jo, hang, ho, mok)
+        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst))
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
