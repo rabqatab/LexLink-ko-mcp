@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from lexlink.as_of import transitional_provisions
+from lexlink.as_of import transitional_provisions, unit_key
 from test_law_as_of import BUPCHIK, as_of  # noqa: F401  (as_of is a fixture)
 
 LATER = {
@@ -21,8 +21,8 @@ LATER = {
 }
 
 
-def tp(article, branch=0, d="20200101", unit=LATER):
-    return transitional_provisions([unit], article, branch, d)
+def tp(article, branch=0, own=None, unit=LATER):
+    return transitional_provisions([unit], article, branch, own_keys=own)
 
 
 def test_names_article_only():
@@ -43,8 +43,9 @@ def test_branch_article_and_range_and_ho_paragraph():
     assert tp(7) == []
 
 
-def test_amend_instructions_and_earlier_units_are_skipped():
-    assert tp(2, d="20261001") == []     # promulgated on/before the 기준일
+def test_own_units_skipped_but_pre_D_promulgation_kept():
+    assert tp(2, own={unit_key(LATER)}) == []     # already in the chosen version's 부칙
+    assert len(tp(2, own=set())) == 1             # promulgated before D but effective after D: kept
     assert all("개정한다" not in x["text"] for x in tp(2))
 
 
@@ -59,13 +60,15 @@ def test_text_is_bounded():
 @pytest.mark.parametrize("d", ["20180301", "20180901", "20200101"])
 def test_law_as_of_partial_effect_unchanged(as_of, monkeypatch, art, branch, d):
     kw = dict(law_name="테스트법", as_of=d, article=art, article_branch=branch)
+    kw2 = dict(kw, include_transitional=True)
     try:
         before = as_of(**kw)
     except Exception as e:  # pragma: no cover
         pytest.skip(str(e))
     monkeypatch.setitem(BUPCHIK, ("500", "20271201"), [LATER])
-    after = as_of(**kw)
-    assert before.get("transitional_provisions") in ([], None)
+    default = as_of(**kw)
+    assert default == before and "transitional_provisions" not in default   # opt-in: default is unchanged
+    after = as_of(**kw2)
     for k in before:
         if k in ("transitional_provisions", "caveats"):
             continue
@@ -80,7 +83,11 @@ def test_law_as_of_partial_effect_unchanged(as_of, monkeypatch, art, branch, d):
 
 def test_law_as_of_lists_transitional_for_the_article(as_of, monkeypatch):
     monkeypatch.setitem(BUPCHIK, ("500", "20271201"), [LATER])
-    out = as_of(law_name="테스트법", as_of="20200101", article=2)
+    out = as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)
+    assert out["transitional_total"] == 1 and out["transitional_truncated"] is False
+    assert out["transitional_provisions"][0]["pending"] is True
+    assert out["transitional_provisions"][0]["amendment_effective_date"] == "20271201"
+    assert "transitional_provisions" not in as_of(law_name="테스트법", as_of="20200101", article=2)
     assert [x["kind"] for x in out["transitional_provisions"]] == ["적용례"]
     assert any("transitional_provisions" in c for c in out["caveats"])
     # the staged-enforcement booleans see only the chosen version's own 부칙
@@ -92,7 +99,51 @@ def test_staged_example_booleans_identical_with_and_without(as_of, monkeypatch):
     kw = dict(law_name="테스트법", as_of="20180901", article=1)
     before = as_of(**kw)
     monkeypatch.setitem(BUPCHIK, ("500", "20271201"), [LATER])
-    after = as_of(**kw)
+    after = as_of(**kw, include_transitional=True)
     assert before["partial_effect"]["article_scan"]["article_staged_enforcement_found"] is True
     assert after["partial_effect"] == before["partial_effect"]
     assert after["in_force"] == before["in_force"]
+
+
+def test_no_silent_truncation_and_newest_first(as_of, monkeypatch):
+    units = []
+    for i in range(10):
+        u = copy.deepcopy(LATER)
+        u["부칙공포일자"] = f"2026{i + 1:02d}15"
+        u["부칙공포번호"] = str(6000 + i)
+        units.append(u)
+    monkeypatch.setitem(BUPCHIK, ("500", "20271201"), units)
+    out = as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)
+    assert out["transitional_total"] == 10 and out["transitional_truncated"] is True
+    shown = out["transitional_provisions"]
+    assert len(shown) == 8 and shown[0]["announced_date"] == "20261015"
+    assert any("10건" in c and "8건" in c for c in out["caveats"])
+
+
+def test_default_makes_no_extra_upstream_call(as_of):
+    from test_law_as_of import service_calls
+    as_of(law_name="테스트법", as_of="20200101", article=2)
+    n = len(service_calls())
+    as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)
+    assert len(service_calls()) - n >= 1
+
+
+def test_scan_complete_flag_unit():
+    from lexlink.as_of import scan_is_complete
+    u = {"부칙내용": [["부칙", "제1조(시행일) 이 법은 공포한 날부터 시행한다."]]}
+    assert scan_is_complete([u], []) is True
+    assert scan_is_complete([], []) is False                       # no 부칙 text: cannot tell
+    assert scan_is_complete([u, {"부칙내용": ""}], []) is False     # an unreadable unit
+    assert scan_is_complete([u], [{}] * 5) is False                # hit cap reached
+    assert scan_is_complete([u], [{"unresolved": ["대통령령으로 정하는 날"]}]) is False
+    assert scan_is_complete([u], [{"settled_unresolved": ["x"]}]) is False
+    assert scan_is_complete([u], [{"later_dates": ["20300101"]}]) is True
+
+
+def test_scan_complete_in_law_as_of(as_of):
+    out = as_of(law_name="테스트법", as_of="20180901", article=1)
+    scan = out["partial_effect"]["article_scan"]
+    assert scan["article_staged_enforcement_found"] is True and scan["scan_complete"] is True
+    out = as_of(law_name="테스트법", as_of="20180901", article=2)
+    scan = out["partial_effect"]["article_scan"]
+    assert scan["article_staged_enforcement_found"] is False and scan["scan_complete"] is True

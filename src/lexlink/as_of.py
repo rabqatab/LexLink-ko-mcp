@@ -417,19 +417,43 @@ def _transitional_kind(title: str, text: str) -> str:
     return ""
 
 
-def transitional_provisions(units: list[dict], article: int, branch: int, d: str,
-                            limit: int = 8, max_chars: int = 700) -> list[dict]:
-    """적용례·경과조치 passages of the 부칙 of amendments promulgated after ``d`` that name ``제N조[의B]``.
+SCAN_LIMIT = 5
 
-    Reuses the article matching of ``scan_bupchik`` (가지조문, "제A조부터 제C조까지", 각 호 lists;
-    not another law's article, not the 부칙's own 제N조 number). Pure 시행일 clauses and
-    "다음과 같이 개정한다" passages are left out (the former is ``partial_effect.article_scan``'s job).
-    A passage is one 항-sized chunk under the nearest 제N조(제목) heading. Original text, cut to ``max_chars``.
+
+def scan_is_complete(units: list[dict], hits: list[dict], limit: int = SCAN_LIMIT) -> bool:
+    """Did ``scan_bupchik`` read every 부칙 unit of the chosen version without gaps?
+
+    False when there is no 부칙 at all (cannot tell a parse failure from none), a unit's 부칙내용
+    yields no text, the hit cap (``limit``) was reached (more hits may exist), or any hit carries a
+    date that cannot be computed (``unresolved`` / ``settled_unresolved``).
+    """
+    if not units or len(hits) >= limit:
+        return False
+    if any(not _flatten_lines(u.get("부칙내용")) for u in units):
+        return False
+    return not any(h.get("unresolved") or h.get("settled_unresolved") for h in hits)
+
+
+def unit_key(unit: dict) -> tuple:
+    """(공포일자, 공포번호) identifying the 부칙 unit of one amendment."""
+    return (str(unit.get("부칙공포일자", "") or ""), str(_int(unit.get("부칙공포번호")) or unit.get("부칙공포번호", "") or ""))
+
+
+def transitional_provisions(units: list[dict], article: int, branch: int, own_keys: Optional[set] = None,
+                            max_chars: int = 700) -> list[dict]:
+    """적용례·경과조치 passages of the 부칙 of later amendments that name ``제N조[의B]``, newest first.
+
+    ``units`` are the 부칙 of the law's latest version; units whose ``unit_key`` is in ``own_keys``
+    (already part of the chosen version's own 부칙) are skipped, so an amendment promulgated on or
+    before D but effective after D is kept. Reuses the article matching of ``scan_bupchik``
+    (가지조문, "제A조부터 제C조까지", 각 호 lists; not another law's article, not the 부칙's own 제N조 number).
+    Pure 시행일 clauses and "다음과 같이 개정한다" passages are left out (``partial_effect.article_scan``'s job).
+    A passage is one 항-sized chunk under the nearest 제N조(제목) heading. No cap: the caller bounds the list.
     """
     items: list[dict] = []
     for unit in units:
         announced = str(unit.get("부칙공포일자", "") or "")
-        if not announced or announced <= d:
+        if own_keys is not None and unit_key(unit) in own_keys:
             continue
         lines = _flatten_lines(unit.get("부칙내용"))
         header = lines[0].strip() if lines and lines[0].lstrip().startswith("부칙") else ""
@@ -447,8 +471,7 @@ def transitional_provisions(units: list[dict], article: int, branch: int, d: str
             text = "\n".join(s.strip() for s in chunk)
             if "다음과 같이 개정한다" in text:
                 continue
-            title = section
-            kind = _transitional_kind(title, text)
+            kind = _transitional_kind(section, text)
             if not kind:
                 continue
             named = any(_names_article(sent, article, branch, at_chunk_start=(li == 0))
@@ -462,8 +485,7 @@ def transitional_provisions(units: list[dict], article: int, branch: int, d: str
                           "announcement_no": str(unit.get("부칙공포번호", "") or ""),
                           "section": section, "kind": kind,
                           "text": text[:max_chars], "text_truncated": len(text) > max_chars})
-            if len(items) >= limit:
-                return items
+    items.sort(key=lambda x: x["announced_date"], reverse=True)  # stable: document order within an amendment
     return items
 
 
