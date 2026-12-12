@@ -179,3 +179,20 @@ def test_deadline_stops_worker_and_semaphore_limits(monkeypatch):
     t0 = time.monotonic()
     t2 = ps.run_overruled_check(get_client=None, oc="x", prec_id="1", time_budget_sec=5)
     assert t2["verdict"] == "incomplete_search" and time.monotonic() - t0 < 1 and len(calls) == 1
+
+
+def test_submit_failure_does_not_leak_slots(monkeypatch):
+    import concurrent.futures as cf
+    import threading
+    from lexlink import precedent_status as ps
+    slots = threading.BoundedSemaphore(4)
+    monkeypatch.setattr(ps, "_CHECK_SLOTS", slots)
+
+    def boom(self, *a, **k):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(cf.ThreadPoolExecutor, "submit", boom)
+    for _ in range(6):
+        r = ps.run_overruled_check(get_client=None, oc="x", prec_id="1", time_budget_sec=1)
+        assert r["verdict"] == "unverifiable" and "RuntimeError" in r["error"]
+    assert [slots.acquire(blocking=False) for _ in range(4)] == [True] * 4
+    assert slots.acquire(blocking=False) is False

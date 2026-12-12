@@ -28,11 +28,9 @@ scope; it never means "not overruled".
 from __future__ import annotations
 
 import json
-import threading
-import time
-import threading
-import time
 import re
+import threading
+import time
 from typing import Any, Callable, Optional
 
 OVERRULED_FOUND = "overruled_found"
@@ -872,17 +870,29 @@ def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DE
         return _check_shell("incomplete_search", max_scan,
                             statement="동시에 실행 중인 변경 확인이 너무 많아 이번에는 확인하지 않았습니다 — 확인 필요.")
     deadline = time.monotonic() + time_budget_sec
-    ctx = contextvars.copy_context()   # per-request OC and the upstream-call counter must reach the worker
-    ex = cf.ThreadPoolExecutor(max_workers=1)
+    submitted = False
+    ex = None
+    try:
+        ctx = contextvars.copy_context()   # per-request OC and the upstream-call counter must reach the worker
+        ex = cf.ThreadPoolExecutor(max_workers=1)
 
-    def work():
-        try:
-            return ctx.run(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
-                           max_scan=max_scan, deadline=deadline)
-        finally:
+        def work():
+            try:
+                return ctx.run(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
+                               max_scan=max_scan, deadline=deadline)
+            finally:
+                _CHECK_SLOTS.release()
+
+        fut = ex.submit(work)
+        submitted = True
+    except BaseException as e:  # noqa: BLE001 - the slot must come back; the precedent is still returned
+        if not submitted:
             _CHECK_SLOTS.release()
-
-    fut = ex.submit(work)
+        if ex is not None:
+            ex.shutdown(wait=False)
+        if not isinstance(e, Exception):
+            raise
+        return _check_shell("unverifiable", max_scan, error=f"{type(e).__name__}: {str(e)[:200]}")
     try:
         res = fut.result(timeout=time_budget_sec)
     except (cf.TimeoutError, DeadlineExceeded):
