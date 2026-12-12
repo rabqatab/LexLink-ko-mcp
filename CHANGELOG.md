@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### New: `law_info` and `upcoming_changes` (issue #68)
+- `law_info(law_name | id | mst, reason_offset, reason_max_chars)`: 소관부처 (name, code), contact department and phone (`contact_depts` lists all), 제개정구분, 공포번호/일자, 시행일자 and the 제개정이유 of one revision. law.go.kr returns the top-level `제개정이유` only on a whole-law `lawService.do` request (absent once `JO` is given; measured 2026-12-13 on 민법, 저작권법, 119구조ㆍ구급에 관한 법률), so the tool reads the whole law but returns only these fields. The reason is bounded (`reason_max_chars` 200..20000, default 3000) with `reason_chars`, `reason_truncated`, `reason_next_offset`. For a 타법개정 the reason can belong to the amending act (`reason_note`). A new tool rather than an option on `law_service`/`eflaw_service`: those are `jo`-driven and size-controlled, and an opt-in field would force a whole-law read behind a small request. Existing responses are unchanged.
+- `upcoming_changes(law_name | law_id, article, article_branch)`: revisions promulgated but not yet in force (시행일자 later than today), from the same history lookup as `law_amendment_summary`, with `days_until_effective`. With `article`, each is compared with the version before it using the `article_amendment_diff` logic (at most 5). Article-level staged dates set by 부칙 are not computed (use `law_as_of`).
+- Both carry `_meta["lexlink/policy"]`. The tool count is 70.
+
 #### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
 - Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
 - New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
@@ -762,6 +767,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 신규: `law_info`, `upcoming_changes` (이슈 #68)
+- `law_info(law_name | id | mst, reason_offset, reason_max_chars)`: 한 개정본의 소관부처(이름·코드), 연락부서·전화(`contact_depts`에 전부), 제개정구분, 공포번호·일자, 시행일자, 제개정이유. law.go.kr은 최상위 `제개정이유`를 법령 전체를 요청한 `lawService.do`에서만 준다(`JO`를 주면 없음; 2026-12-13 민법·저작권법·119구조ㆍ구급에 관한 법률로 확인). 그래서 법령 전체를 읽되 위 필드만 돌려준다. 이유는 `reason_max_chars`(200~20000, 기본 3000)자까지만 주고 `reason_chars`, `reason_truncated`, `reason_next_offset`을 함께 준다. 타법개정이면 이유가 고친 다른 법률의 것일 수 있다(`reason_note`). `law_service`/`eflaw_service`의 선택 인자가 아니라 새 도구로 둔 이유: 두 도구는 `jo` 중심이고 크기 제어가 있어, 선택 필드를 얹으면 작은 요청 뒤에서 법령 전체를 읽게 된다. 기존 응답은 그대로다.
+- `upcoming_changes(law_name | law_id, article, article_branch)`: 공포됐으나 아직 시행되지 않은(시행일자가 오늘 이후) 개정 목록. `law_amendment_summary`와 같은 이력 조회에서 고르고 `days_until_effective`를 붙인다. `article`을 주면 각 개정을 바로 앞 버전과 `article_amendment_diff` 로직으로 비교한다(최대 5건). 부칙이 조문별로 따로 정한 시행일은 계산하지 않는다(`law_as_of` 사용).
+- 두 도구 모두 `_meta["lexlink/policy"]`를 싣는다. 도구는 70개가 된다.
 
 #### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
 - 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.
