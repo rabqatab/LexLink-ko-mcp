@@ -44,7 +44,7 @@ from .law_extras import (
     validate_ymd_range,
 )
 from .ranking import detect_query_language, should_apply_ranking, rank_search_results
-from .resolver import get_resolver
+from .resolver import abbreviation_row_rank, get_resolver
 from .tool_policy import policy_meta
 from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
@@ -2386,7 +2386,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         unsupported; a failure is never not_found), ``checks``, ``source_text`` (cited unit, at most
         1500 chars), ``source_url``; statutes add ``constitutional``, precedents ``hit`` and
         ``overruled``. English keys only. Law names resolve strictly through law_as_of (official
-        name, 법령약칭명 or registered alias; otherwise not_found with law_not_found).
+        name, 법령약칭명 or registered alias). An unresolved name with near matches is ambiguous +
+        law_name_unresolved with ``closest_law_candidates``; not_found + law_not_found only when
+        there is no candidate.
         quoted_numbers are compared with the cited unit only (2년 = 24개월, 1주 = 7일, old "3월내" =
         3개월): another value of the same kind is a mismatch, a number absent from the unit is
         ambiguous. A requested check that fails never yields verified.
@@ -4539,9 +4541,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             _, root = parse_json_root(cached.get("raw_content", ""))
             rows = [r for r in as_list(root.get("law"))] if isinstance(root, dict) else []
             if rows:
-                hit = next((r for r in rows if isinstance(r, dict)
-                            and normalize_law_name(r.get("법령약칭명")) == want), None)
-                return (hit.get("법령명한글") or None) if hit else None
+                hits = sorted((r for r in rows if isinstance(r, dict)
+                               and normalize_law_name(r.get("법령약칭명")) == want), key=abbreviation_row_rank)
+                return (hits[0].get("법령명한글") or None) if hits else None
         params = {"oc": resolved_oc, "target": "law", "type": "JSON", "query": name, "display": 100, "page": 1}
         res = run_search(get_client=_get_client, target="law", query=name, snake_params=params,
                          response_type="JSON", display=100)
@@ -4552,9 +4554,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if not rows and not _search_body_valid(res, "JSON"):
             return _upstream_failure_response(name, {"source": "law 법령약칭 검색 (응답 해석 불가)",
                                                      "error_code": ErrorCode.UPSTREAM_ERROR})
-        hit = next((r for r in rows if normalize_law_name(r.get("법령약칭명")) == want), None) \
-            or next((r for r in rows if normalize_law_name(r.get("법령명한글")) == want), None)
-        return (hit.get("법령명한글") or None) if hit else None
+        # a 약칭 can be shared (부동산거래신고법: 연혁 and 시행예정 rows): 현행/시행예정, newest first
+        hits = sorted((r for r in rows if normalize_law_name(r.get("법령약칭명")) == want), key=abbreviation_row_rank) \
+            or sorted((r for r in rows if normalize_law_name(r.get("법령명한글")) == want), key=abbreviation_row_rank)
+        return (hits[0].get("법령명한글") or None) if hits else None
 
     def _search_body_valid(result: dict, response_type: str) -> bool:
         """True when a search body is a readable list payload (a root object with totalCnt)."""

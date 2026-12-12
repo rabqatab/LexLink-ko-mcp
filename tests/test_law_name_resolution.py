@@ -376,3 +376,55 @@ def test_citation_verdicts_accepts_an_abbreviation_outside_the_alias_table(abbre
     assert a["verdict"] == "verified", a
     assert a["checks"]["law"]["law_name"] == SEX_OFFICIAL and a["checks"]["law"]["name_resolved_from"] == "abbreviation"
     assert b["verdict"] == "not_found" and b["reasons"] == ["law_not_found"]
+
+
+# ------------------------------------------------------------------ shared 약칭: prefer the current, newest row
+
+OLD_RE = dict(_row("012004", "부동산 거래신고에 관한 법률", "8201", "20060101", "20051201", "9301", "제정", "연혁"),
+              법령약칭명="부동산거래신고법")
+NEW_RE = dict(_row("012480", "부동산 거래신고 등에 관한 법률", "8202", "20250101", "20241201", "9302", "제정", "현행"),
+              법령약칭명="부동산거래신고법")
+
+
+def test_learned_alias_prefers_current_newest_row():
+    from lexlink.resolver import LawNameResolver, abbreviation_row_rank
+    r = LawNameResolver()
+    r.learn_from_results([OLD_RE, NEW_RE])          # old row first
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r.learn_from_results([OLD_RE])                  # a later old row does not override
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r2 = LawNameResolver()
+    r2.learn_from_results([NEW_RE, OLD_RE])
+    assert r2.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r2.learn_from_results([{"법령명한글": "다른법", "법령약칭명": "민법", "현행연혁코드": "현행", "공포일자": "20991231"}])
+    assert r2.resolve("민법") == "민법"              # a seed alias is never replaced
+    assert abbreviation_row_rank(NEW_RE) < abbreviation_row_rank(OLD_RE)
+
+
+class SharedAbbrevFake(NamedFake):
+    def get(self, endpoint, params, response_type="JSON"):
+        q = params.get("query")
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and q in ("부동산거래신고법", NEW_RE["법령명한글"]):
+            BaseFake.calls.append((endpoint, dict(params)))
+            if params.get("target") == "law":
+                rows = [OLD_RE, NEW_RE]           # the old (연혁) row comes first
+            else:
+                rows = [NEW_RE] if q == NEW_RE["법령명한글"] else []
+            raw = json.dumps({"LawSearch": {"totalCnt": str(len(rows)), "page": "1", "law": rows}}, ensure_ascii=False)
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+        return super().get(endpoint, params, response_type)
+
+
+def test_shared_abbreviation_lookup_prefers_current_row(monkeypatch, tools):
+    from lexlink.resolver import get_resolver
+    monkeypatch.setattr(server_mod, "LawAPIClient", SharedAbbrevFake)
+    monkeypatch.setattr(get_resolver(), "_aliases", {k: v for k, v in get_resolver()._aliases.items()
+                                                     if k != "부동산거래신고법"})
+    BASE_ROWS.extend([NEW_RE])
+    try:
+        server = server_mod.create_server()
+        out = server._tool_manager.get_tool("law_as_of").fn(law_name="부동산거래신고법", as_of="20250601")
+    finally:
+        BASE_ROWS.remove(NEW_RE)
+    assert out["status"] == "ok", out
+    assert out["law"]["law_id"] == "012480" and out["name_resolved_from"] in ("abbreviation", "alias")

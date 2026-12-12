@@ -11,6 +11,8 @@ All notable changes to LexLink are documented here in both English and Korean.
 #### Law names: registered 법령약칭명 outside the local alias table (issue #81)
 - Bug (after #78): `target=eflaw` name searches ignore the 법령약칭명 column, so a registered 약칭 that is not in LexLink's alias table (성폭력처벌법, 집시법) became `LAW_NOT_FOUND` in `law_as_of`, `law_constitutional_check`, `citation_verdicts` and the other tools using the shared resolver.
 - Fix in the shared resolver (`_resolve_law_versions`): before `LAW_NOT_FOUND`, the name is looked up as a 법령약칭명 in the lsAbrv list when it is already cached (no call), else with one `lawSearch target=law` (that target matches 법령약칭명; exact match only). When found, the official name is resolved instead, with `name_resolved_from: "abbreviation"` and the 약칭 caveat. An unknown name is still `LAW_NOT_FOUND`; an unreadable lookup body is an upstream error. The extra call is counted (policy notes updated; `law_constitutional_check` max 16).
+- A 약칭 shared by several laws (6 in the lsAbrv list, e.g. 부동산거래신고법: 012480 시행예정 and 012004 연혁) resolves to the 현행/시행예정 row with the newest 공포일자, in the 약칭 lookup and in the resolver's learned aliases (a learned alias is replaced by a better row; seed aliases never are), whatever order the rows arrive in.
+- `citation_verdicts`: an unresolved informal name with near-match candidates ("개인정보법") is `ambiguous` + `law_name_unresolved` with `closest_law_candidates` (law_name, law_id, law_type), not `not_found`; `not_found` + `law_not_found` only when there is no candidate.
 - Value change: `law_constitutional_check` reports `searched_scope.law_name_resolved_by: "abbreviation"` for a registered alias such as "근기법" (main reported `exact`).
 
 #### `law_constitutional_check`: strict law-name resolution (#78 resolver)
@@ -826,6 +828,8 @@ All notable changes to LexLink are documented here in both English and Korean.
 #### 법령명: 로컬 약칭표에 없는 법령약칭명 (이슈 #81)
 - 버그(#78 이후): `target=eflaw` 법령명 검색은 법령약칭명 열을 보지 않아, LexLink 약칭표에 없는 등록 약칭(성폭력처벌법, 집시법)이 `law_as_of`, `law_constitutional_check`, `citation_verdicts` 등 공용 해석기를 쓰는 도구에서 `LAW_NOT_FOUND`가 됐다.
 - 수정(공용 해석기 `_resolve_law_versions`): `LAW_NOT_FOUND` 전에 이름을 법령약칭명으로 찾는다. lsAbrv 목록이 캐시에 있으면 그것으로(호출 없음), 없으면 `lawSearch target=law` 1회(이 target은 법령약칭명을 맞춤, 정확히 일치할 때만). 찾으면 정식 법령명으로 해석하고 `name_resolved_from: "abbreviation"`과 약칭 안내를 붙인다. 모르는 이름은 그대로 `LAW_NOT_FOUND`, 조회 본문을 해석할 수 없으면 업스트림 오류다. 추가 호출은 센다(정책 notes 갱신, `law_constitutional_check` 최대 16회).
+- 여러 법령이 함께 쓰는 약칭(lsAbrv 목록에 6개, 예: 부동산거래신고법 → 012480 시행예정, 012004 연혁)은 행 순서와 관계없이 현행·시행예정이고 공포일자가 가장 늦은 행으로 해석한다. 약칭 조회와 resolver가 배우는 별칭 모두 같다(배운 별칭은 더 나은 행이 오면 바뀌고, 시드 별칭은 바뀌지 않음).
+- `citation_verdicts`: 비슷한 후보가 있는 비공식 이름("개인정보법")은 `not_found`가 아니라 `ambiguous` + `law_name_unresolved`와 `closest_law_candidates`(law_name, law_id, law_type)다. 후보가 없을 때만 `not_found` + `law_not_found`.
 - 값 변경: `law_constitutional_check`는 "근기법" 같은 등록 약칭에 `searched_scope.law_name_resolved_by: "abbreviation"`을 준다(main은 `exact`).
 
 #### `law_constitutional_check`: 법령명 엄격 해석(#78 해석기)

@@ -775,3 +775,14 @@ def test_bound_words_nits():
     t = "1년 내의 기간에, 10일 내로 하되 1천만원을 넘는 금액이나 3년을 넘지 아니하는 기간"
     assert _nums(["1년 이내", "10일 이내", "1천만원 초과", "3년 이하", "3년 초과"], t) == \
         ["match", "match", "match", "match", "bound_mismatch"]
+
+
+def test_unresolved_informal_name_with_candidates_is_ambiguous():
+    lnf = {"status": "error", "error_code": "VALIDATION_ERROR", "message": "x", "reason": "LAW_NOT_FOUND",
+           "candidates": [{"law_name": "개인정보 보호법", "law_id": "011357", "law_type": "법률"}]}
+    c = _run([{"law_name": "개인정보법", "article": 15}], lnf)[0]["citations"][0]
+    assert c["verdict"] == "ambiguous" and c["reasons"] == ["law_name_unresolved"]
+    assert c["closest_law_candidates"] == [{"law_name": "개인정보 보호법", "law_id": "011357", "law_type": "법률"}]
+    lnf_none = {**lnf, "candidates": []}
+    c = _run([{"law_name": "없는법", "article": 1}], lnf_none)[0]["citations"][0]
+    assert c["verdict"] == "not_found" and c["reasons"] == ["law_not_found"]

@@ -890,7 +890,14 @@ def _judge_statute(si, d, ctx) -> dict:
             return {"verdict": "not_found", "reasons": ["article_not_found"], "checks": checks,
                     "source_text": None, "source_url": law_page_url(law_name)}
         if code == ErrorCode.VALIDATION_ERROR and r.get("reason") == "LAW_NOT_FOUND":
+            cands = [c for c in (r.get("candidates") or []) if isinstance(c, dict)]
             checks["law"] = {"input": who, "found": False}
+            if cands:
+                # an informal name ("개인정보법") with near matches: not proof that the law does not exist
+                return {"verdict": "ambiguous", "reasons": ["law_name_unresolved"], "checks": checks,
+                        "closest_law_candidates": [{k: c.get(k) for k in ("law_name", "law_id", "law_type")}
+                                                   for c in cands[:3]],
+                        "source_text": None, "source_url": None}
             return {"verdict": "not_found", "reasons": ["law_not_found"], "checks": checks,
                     "source_text": None, "source_url": None}
         if code == ErrorCode.VALIDATION_ERROR:
