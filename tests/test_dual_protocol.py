@@ -400,6 +400,27 @@ def test_header_oc_reaches_upstream_and_never_leaks(env, era):
     assert [e["oc_source"] for e in rows] == ["header", "server", "header"]
 
 
+@pytest.mark.parametrize("era", ["legacy", "modern"])
+@pytest.mark.parametrize("oc", ["text", "content", "isError"])
+def test_oc_that_equals_an_envelope_key_does_not_break_the_result(env, era, oc):
+    """Only content[].text and structuredContent are masked, never the result envelope."""
+    seen, _, _ = env
+    with TestClient(http_server.create_app()) as c:
+        h = legacy_session(c) if era == "legacy" else None
+        r = _call_in_era(c, era, "law_search", {"query": "민법"}, 14, oc=oc, h=h)
+        res = _result(r, 14)
+        assert {o for _, o in seen} == {oc}
+        assert res["content"][0]["type"] == "text" and isinstance(res["content"][0]["text"], str)
+        assert res.get("isError") in (None, False)
+        assert isinstance(res["_meta"]["lexlink/upstream_calls"], int)
+
+
+def test_modern_host_validation(env):
+    with TestClient(http_server.create_app()) as c:
+        r = modern(c, "tools/list", extra={"Host": "evil.example"})
+        assert r.status_code == 421
+
+
 def test_oc_header_off_ignores_header_in_both_eras(env, monkeypatch):
     seen, _, _ = env
     monkeypatch.setenv("LEXLINK_ACCEPT_OC_HEADER", "false")

@@ -369,6 +369,21 @@ def _mask_oc(obj):
     return obj
 
 
+def _mask_call_result(result: dict) -> None:
+    """Mask the caller's own OC literally in the tools/call result returned to that caller.
+
+    Cached/shared bodies are only masked structurally (``redact_oc(shared=True)``); the literal
+    caller OC is removed here, from this caller's copy only: ``content[].text`` and
+    ``structuredContent`` (keys and values). The envelope (``content``/``type``/``text``/
+    ``isError``/``_meta`` keys) is never touched, whatever the OC looks like.
+    """
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            item["text"] = redact_oc(item["text"])
+    if result.get("structuredContent") is not None:
+        result["structuredContent"] = _mask_oc(result["structuredContent"])
+
+
 class LexLinkRequestMiddleware:
     """mcp 2.x ``ServerMiddleware``: per-request OC, upstream call count and OC masking.
 
@@ -406,7 +421,7 @@ class LexLinkRequestMiddleware:
                     raise
                 raise masked from None  # the original message carries the OC
             if is_call and isinstance(result, dict) and oc_context.get_request_oc():
-                result = _mask_oc(result)
+                _mask_call_result(result)
         finally:
             if counter is not None:
                 count = end_counter(counter)
