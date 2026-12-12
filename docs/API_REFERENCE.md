@@ -1010,7 +1010,7 @@ http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 | `overruling_cases` | 변경 판결 목록: `case_number`, `id`, `decision_date`, `quote`(원문 그대로), `evidence`, `confidence` |
 | `upstream_calls`, `max_scan`, `searched_scope`, `note` | 논리적 호출 수(캐시 적중 포함)와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
 
-전체 30초 제한(대기와 작업 모두, 최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`이고 작업은 다음 업스트림 호출 전에 멈춘다. 동시 확인은 4건까지이며 초과분은 즉시 `incomplete_search`. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
+전체 30초 제한(대기와 작업 모두, 최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`이고 작업은 다음 업스트림 호출 전에 멈춘다. 동시 확인은 4건까지이며 초과분은 대기 없이 즉시 `incomplete_search`이며, 응답 뒤에도 진행 중인 호출이 끝날 때까지(클라이언트 제한 약 60초까지) 자리가 유지될 수 있다. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 
