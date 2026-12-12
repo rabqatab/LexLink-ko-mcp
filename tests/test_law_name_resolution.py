@@ -428,3 +428,44 @@ def test_shared_abbreviation_lookup_prefers_current_row(monkeypatch, tools):
         BASE_ROWS.remove(NEW_RE)
     assert out["status"] == "ok", out
     assert out["law"]["law_id"] == "012480" and out["name_resolved_from"] in ("abbreviation", "alias")
+
+
+def test_zero_row_search_still_gives_name_candidates(tools):
+    # "개인정보법": the name search returns nothing, so candidates come from known names / aliases
+    out = tools("law_as_of")(law_name="개인정보법", as_of="20250601")
+    assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
+    assert out["candidates"] and out["candidates"][0]["law_name"] == "개인정보 보호법"
+    assert "가장 가까운 후보" in out["hints"][0]
+    assert not any(p.get("target") == "lsAbrv" for _, p in BaseFake.calls)   # no lsAbrv fetch
+
+
+def test_zero_row_candidates_use_a_cached_lsabrv_list(tools):
+    from lexlink.cache import get_cache
+    from lexlink.params import map_params_to_upstream
+    get_cache().put("lsAbrv", map_params_to_upstream({"oc": "test", "target": "lsAbrv", "type": "JSON"}),
+                    {"status": "ok", "raw_content": json.dumps({"LsAbrvSearch": {"totalCnt": "1", "law": [
+                        {"법령명한글": "가상 시험 법률", "법령약칭명": "가상시험법", "법령ID": "099999"}]}}, ensure_ascii=False)})
+    out = tools("law_as_of")(law_name="가상시험법률", as_of="20250601")
+    assert out["reason"] == "LAW_NOT_FOUND"
+    assert {"law_name": "가상 시험 법률", "law_id": "099999", "law_type": ""} in out["candidates"]
+
+
+def test_abbreviation_row_rank_orders_current_then_scheduled_then_history():
+    from lexlink.resolver import abbreviation_row_rank
+    cur = {"현행연혁코드": "현행", "공포일자": "20200101"}
+    sched = {"현행연혁코드": "시행예정", "공포일자": "20260101"}
+    hist = {"현행연혁코드": "연혁", "공포일자": "20270101"}
+    assert sorted([hist, sched, cur], key=abbreviation_row_rank) == [cur, sched, hist]
+
+
+def test_learning_is_thread_safe():
+    import threading
+    from lexlink.resolver import LawNameResolver
+    r = LawNameResolver()
+    rows = [dict(OLD_RE), dict(NEW_RE)]
+    ts = [threading.Thread(target=r.learn_from_results, args=(rows if i % 2 else rows[::-1],)) for i in range(16)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]

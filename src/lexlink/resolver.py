@@ -14,6 +14,7 @@ Features:
 
 import logging
 import re
+import threading
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -93,13 +94,13 @@ SEED_ALIASES = {
 
 
 def abbreviation_row_rank(row: dict) -> tuple:
-    """Sort key among rows sharing one 법령약칭명 (lower is better): 현행/시행예정 first, then the newest
+    """Sort key among rows sharing one 법령약칭명 (lower is better): 현행, then 시행예정, then 연혁; then the newest
     공포일자, then the newest 시행일자. Used by the resolver and by the 약칭 lookup (#81)."""
     status = str(row.get("현행연혁코드") or "").strip()
     def _d(v):
         t = re.sub(r"\D", "", str(v or ""))[:8]
         return -int(t) if t else 0
-    return (0 if status in ("현행", "시행예정") else 1, _d(row.get("공포일자")), _d(row.get("시행일자")))
+    return ({"현행": 0, "시행예정": 1}.get(status, 2), _d(row.get("공포일자")), _d(row.get("시행일자")))
 
 
 class LawNameResolver:
@@ -119,6 +120,8 @@ class LawNameResolver:
         # rank of the row a learned alias came from (lower is better, see abbreviation_row_rank);
         # seed aliases have no rank and are never replaced
         self._alias_rank: dict[str, tuple] = {}
+        # learn_from_results runs in worker threads (sync tools): the check-and-set is locked
+        self._lock = threading.Lock()
 
     def resolve(self, query: str) -> str:
         """Resolve a query to its canonical law name.
@@ -179,42 +182,43 @@ class LawNameResolver:
         """
         from .oc_context import contains_secret_oc
         learned = 0
-        for law in results:
-            if not isinstance(law, dict) or contains_secret_oc(
-                    law.get("법령명한글"), law.get("법령약칭명"), law.get("법령ID")):
-                continue  # never learn an OC into the process-global alias map
-            full_name = law.get("법령명한글", "").strip()
-            abbrev = law.get("법령약칭명")
-            law_id = law.get("법령ID", "")
+        with self._lock:
+            for law in results:
+                if not isinstance(law, dict) or contains_secret_oc(
+                        law.get("법령명한글"), law.get("법령약칭명"), law.get("법령ID")):
+                    continue  # never learn an OC into the process-global alias map
+                full_name = law.get("법령명한글", "").strip()
+                abbrev = law.get("법령약칭명")
+                law_id = law.get("법령ID", "")
 
-            if not full_name:
-                continue
+                if not full_name:
+                    continue
 
-            # Learn full_name → ID mapping
-            if law_id:
-                self._name_to_id[full_name] = law_id
+                # Learn full_name → ID mapping
+                if law_id:
+                    self._name_to_id[full_name] = law_id
 
-            # Learn abbreviation → full_name
-            if abbrev and abbrev.strip() and abbrev != "None":
-                abbrev = abbrev.strip()
-                key = abbrev.lower()
-                rank = abbreviation_row_rank(law)
-                if key not in self._aliases:
-                    self._aliases[key] = full_name
-                    self._alias_rank[key] = rank
-                    learned += 1
-                    logger.debug(f"Learned alias: '{abbrev}' → '{full_name}'")
-                elif key in self._alias_rank and rank < self._alias_rank[key] and self._aliases[key] != full_name:
-                    # a 약칭 shared by several laws (부동산거래신고법: 연혁 and 시행예정 rows): a learned alias
-                    # follows the 현행/시행예정, newest row, whatever order the rows arrived in
-                    self._aliases[key] = full_name
-                    self._alias_rank[key] = rank
-                    logger.debug(f"Re-learned alias: '{abbrev}' → '{full_name}' (better row)")
+                # Learn abbreviation → full_name
+                if abbrev and abbrev.strip() and abbrev != "None":
+                    abbrev = abbrev.strip()
+                    key = abbrev.lower()
+                    rank = abbreviation_row_rank(law)
+                    if key not in self._aliases:
+                        self._aliases[key] = full_name
+                        self._alias_rank[key] = rank
+                        learned += 1
+                        logger.debug(f"Learned alias: '{abbrev}' → '{full_name}'")
+                    elif key in self._alias_rank and rank < self._alias_rank[key] and self._aliases[key] != full_name:
+                        # a 약칭 shared by several laws (부동산거래신고법: 연혁 and 시행예정 rows): a learned alias
+                        # follows the 현행/시행예정, newest row, whatever order the rows arrived in
+                        self._aliases[key] = full_name
+                        self._alias_rank[key] = rank
+                        logger.debug(f"Re-learned alias: '{abbrev}' → '{full_name}' (better row)")
 
-            # Also learn the full name as self-alias (for exact match)
-            full_key = full_name.lower()
-            if full_key not in self._aliases:
-                self._aliases[full_key] = full_name
+                # Also learn the full name as self-alias (for exact match)
+                full_key = full_name.lower()
+                if full_key not in self._aliases:
+                    self._aliases[full_key] = full_name
 
         if learned > 0:
             logger.info(f"Learned {learned} new law aliases (total: {len(self._aliases)})")
@@ -234,7 +238,13 @@ class LawNameResolver:
 
     def known_names(self) -> set:
         """Every alias and canonical law name this resolver knows (seed + learned)."""
-        return set(self._aliases) | set(self._aliases.values())
+        with self._lock:
+            return set(self._aliases) | set(self._aliases.values())
+
+    def alias_items(self) -> list:
+        """(alias or name, official name) pairs (seed + learned)."""
+        with self._lock:
+            return list(self._aliases.items())
 
     def stats(self) -> dict:
         return {

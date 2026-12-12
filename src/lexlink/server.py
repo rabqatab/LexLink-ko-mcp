@@ -4529,6 +4529,35 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     HISTORY_MAX_PAGES = 30  # safety cap: 100 rows/page
 
+    def _name_only_candidates(name: str, resolved_oc: str, limit: int = 3) -> list:
+        """Near-match candidates when the name search returned no row at all ("개인정보법"): known
+        names and aliases (resolver) plus the lsAbrv list when it is already cached (no upstream
+        call). difflib ratio >= 0.75 on the normalized names; at most ``limit``."""
+        want = normalize_law_name(name)
+        if not want:
+            return []
+        pool: dict = {}   # official name -> (best score, law_id)
+
+        def consider(key: str, official: str, law_id: str = "") -> None:
+            if not key or not official:
+                return
+            score = difflib.SequenceMatcher(None, want, normalize_law_name(key)).ratio()
+            if score >= 0.75 and score > pool.get(official, (0, ""))[0]:
+                pool[official] = (score, law_id or pool.get(official, (0, ""))[1])
+
+        resolver = get_resolver()
+        for key, official in resolver.alias_items():
+            consider(key, official, resolver.get_law_id(official) or "")
+        cached = get_cache().get("lsAbrv", map_params_to_upstream({"oc": resolved_oc, "target": "lsAbrv", "type": "JSON"}))
+        if cached is not None and cached.get("status") == "ok":
+            _, root = parse_json_root(cached.get("raw_content", ""))
+            for r in (as_list(root.get("law")) if isinstance(root, dict) else []):
+                if isinstance(r, dict):
+                    for key in (r.get("법령약칭명"), r.get("법령명한글")):
+                        consider(str(key or ""), str(r.get("법령명한글") or ""), str(r.get("법령ID") or ""))
+        best = sorted(pool.items(), key=lambda kv: -kv[1][0])[:limit]
+        return [{"law_name": n, "law_id": lid, "law_type": ""} for n, (_, lid) in best]
+
     def _registered_abbreviation(name: str, resolved_oc: str):
         """Official 법령명한글 for a registered 법령약칭명 (#81), None when there is none, or an upstream
         failure response. Uses the lsAbrv list when it is already cached (free), else one
@@ -4725,14 +4754,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         f"(법령ID {sub.get('law_id', '')})로 해석했습니다."] + list(sub.get("name_warnings") or [])
                     return sub
             if not rows:
-                cands = closest_law_candidates(searched_rows, law_name)
+                cands = closest_law_candidates(searched_rows, law_name) or _name_only_candidates(law_name, resolved_oc)
                 hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
                          "비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
                 if cands:
                     hints.insert(0, "가장 가까운 후보: " + ", ".join(
-                        f"{c['law_name']}(법령ID {c['law_id']})" for c in cands))
+                        f"{c['law_name']}(법령ID {c['law_id']})" if c["law_id"] else c["law_name"] for c in cands))
                     cn, wn = normalize_law_name(cands[0]["law_name"]), normalize_law_name(law_name)
-                    if (include_repealed or exact_retry_requested) and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
+                    if (include_repealed or exact_retry_requested) and cands[0]["law_id"] \
+                            and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
                         # only law_as_of / law_info / upcoming_changes take a 법령ID
                         hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
                     if wn not in cn and cn not in wn:
