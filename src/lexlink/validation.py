@@ -308,3 +308,262 @@ def extract_law_name(raw_content: Optional[str], response_type: str) -> Optional
         return None
     m = re.search(r"법령명_한글[\"']?\s*[:>]\s*(?:<!\[CDATA\[)?\s*[\"']?([^\"'<\]]+)", raw_content)
     return m.group(1).strip() if m else None
+
+
+# ==================== 항 / 호 / 목 (paragraph / item / sub-item) ====================
+#
+# Measured live against lawService.do (target=lawjosub / eflawjosub, 2026-12-12):
+#   * HANG / HO are 6 digits like JO: 4-digit number + 2-digit branch (HO=000600 = 제6호,
+#     HO=000202 = 제2호의2, HANG=000200 = 제2항). Anything else (HO=6, "2의2", 8-digit, "②")
+#     is NOT an error upstream: the filter is silently ignored and the WHOLE article comes back
+#     (or {} for "②"), so a wrongly formatted filter looks like a success.
+#   * A unit that does not exist (제840조 제9호, 제7조 제9항) is also ignored the same way.
+#   * MOK is one Hangul syllable ("나"), sent once-percent-encoded; "나목" or a double-encoded
+#     value is ignored. MOK only works together with the 호 (and 항 when the article has 항).
+#   * HO without HANG is ignored when the article has numbered 항 (whole article returned).
+
+UNIT_FORMAT_HINTS = [
+    "항·호·목은 번호 그대로 전달하세요: hang=2 (또는 '2', '2항', '제2항', '②'), ho=6 (또는 '6호', '제6호', '2의2', '제2호의2'), mok='가' (또는 '가목', '가.')",
+    "6자리 코드(예: 000200 = 제2항, 000202 = 제2호의2)도 받지만 번호 그대로 쓰는 것을 권합니다",
+    "Pass paragraph/item/sub-item as plain numbers: hang=2 / '제2항' / '②', ho=6 / '제6호' / '2의2', mok='가' / '가목'; the 6-digit code (000200) is also accepted",
+]
+
+_CIRCLED = {}
+for _i in range(20):
+    _CIRCLED[chr(0x2460 + _i)] = _i + 1            # ①-⑳
+for _i in range(15):
+    _CIRCLED[chr(0x3251 + _i)] = 21 + _i           # ㉑-㉟
+for _i in range(15):
+    _CIRCLED[chr(0x32B1 + _i)] = 36 + _i           # ㊱-㊿
+
+
+class UnitFormatError(ValueError):
+    """Raised when a hang / ho / mok value cannot be normalized."""
+
+    def __init__(self, message: str, hints: Optional[list[str]] = None):
+        super().__init__(message)
+        self.hints = hints if hints is not None else list(UNIT_FORMAT_HINTS)
+
+
+def _unit_regexes(suffix: str):
+    main = re.compile(
+        rf"^제?\s*([0-9]{{1,4}})\s*{suffix}?\s*(?:의\s*([0-9]{{1,2}})\s*{suffix}?)?\s*\.?$"
+    )
+    sep = re.compile(r"^([0-9]{1,4})\s*[-_/:,]\s*([0-9]{1,2})$")
+    return main, sep
+
+
+_HANG_RES = _unit_regexes("항")
+_HO_RES = _unit_regexes("호")
+
+
+def _normalize_numbered_unit(value, name: str, suffix: str, regexes) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        if isinstance(value, bool):
+            raise UnitFormatError(f"{name} 값 '{value}'을(를) 번호로 해석할 수 없습니다.")
+        return None
+    text = fold_fullwidth_digits(value)
+    text = text.translate(str.maketrans("（）－", "()-"))
+    text = re.sub(r"\s+", " ", text).strip()
+    if text == "":
+        return None
+    if len(text) == 1 and text in _CIRCLED:
+        number, branch = _CIRCLED[text], 0
+    elif re.fullmatch(r"[0-9]{6}", text):
+        number, branch = int(text[:4]), int(text[4:])
+        if number < 1:
+            raise UnitFormatError(f"{name} 6자리 코드의 번호(앞 4자리)가 0입니다: {text}")
+        return text
+    elif re.fullmatch(r"[0-9]{5}", text):
+        raise UnitFormatError(
+            f"{name} 값 '{text}'은(는) 5자리여서 해석이 모호합니다. 번호 그대로({name}=2) 또는 6자리 코드(000200)로 전달하세요."
+        )
+    else:
+        text = text.strip("()[] ")
+        m = regexes[0].fullmatch(text) or regexes[1].fullmatch(text)
+        if not m:
+            raise UnitFormatError(
+                f"{name} 값 '{text}'을(를) {suffix} 번호로 해석할 수 없습니다. "
+                f"Could not parse '{text}' as a {name} number."
+            )
+        number = int(m.group(1))
+        branch = int(m.group(2)) if m.group(2) is not None else 0
+    if number < 1 or number > 9999 or branch > 99:
+        raise UnitFormatError(f"{name} 값 범위 오류: 번호 {number}, 가지번호 {branch}")
+    return f"{number:04d}{branch:02d}"
+
+
+def normalize_hang(value) -> Optional[str]:
+    """Normalize a paragraph (항) reference to the upstream 6-digit HANG code.
+
+    1, "1", "1항", "제1항", "①"-"㊿", "2의2", "000100" -> "000100" / "000202" ..."""
+    return _normalize_numbered_unit(value, "hang", "항", _HANG_RES)
+
+
+def normalize_ho(value) -> Optional[str]:
+    """Normalize an item (호) reference to the upstream 6-digit HO code.
+
+    6, "6", "6호", "제6호", "2의2", "제2호의2", "000600" -> "000600"; 제2호의2 -> "000202"."""
+    return _normalize_numbered_unit(value, "ho", "호", _HO_RES)
+
+
+def normalize_mok(value) -> Optional[str]:
+    """Normalize a sub-item (목) reference to the single Hangul syllable upstream expects.
+
+    "가", "가목", "가.", "제가목", "(가)" -> "가". A once-percent-encoded value is decoded."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise UnitFormatError(f"mok 값 '{value}'을(를) 목으로 해석할 수 없습니다.")
+    from urllib.parse import unquote
+    text = unquote(value.strip()) if "%" in value else value.strip()
+    text = re.sub(r"\s+", "", text)
+    if text == "":
+        return None
+    m = re.fullmatch(r"제?[(（]?([가-힣])[)）]?(?:목|\.)?", text)
+    if not m:
+        raise UnitFormatError(
+            f"mok 값 '{value}'을(를) 목으로 해석할 수 없습니다(가, 나, 다 ... 한 글자). "
+            f"Could not parse '{value}' as a sub-item letter."
+        )
+    return m.group(1)
+
+
+def describe_unit(hang: Optional[str], ho: Optional[str], mok: Optional[str]) -> str:
+    """Korean label of the requested unit from normalized codes ('제1항 제2호의2 가목')."""
+    parts = []
+    if hang:
+        n, b = int(hang[:4]), int(hang[4:])
+        parts.append(f"제{n}항" + (f"의{b}" if b else ""))
+    if ho:
+        n, b = int(ho[:4]), int(ho[4:])
+        parts.append(f"제{n}호" + (f"의{b}" if b else ""))
+    if mok:
+        parts.append(f"{mok}목")
+    return " ".join(parts)
+
+
+def _as_list(v) -> list:
+    if v is None or v == "":
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _xml_to_obj(el):
+    """Element -> dict like the JSON payload (repeated tags become lists, leaves become text)."""
+    children = list(el)
+    if not children:
+        return (el.text or "").strip()
+    out: dict = {}
+    for ch in children:
+        val = _xml_to_obj(ch)
+        if ch.tag in out:
+            if not isinstance(out[ch.tag], list):
+                out[ch.tag] = [out[ch.tag]]
+            out[ch.tag].append(val)
+        else:
+            out[ch.tag] = val
+    return out
+
+
+def _find_units(node, depth: int = 0) -> list:
+    if depth > 4 or not isinstance(node, dict):
+        return []
+    out = []
+    for key in ("조문단위", "조문"):
+        for u in _as_list(node.get(key)):
+            if isinstance(u, dict):
+                if key == "조문" and "조문단위" in u:
+                    out.extend(_find_units(u, depth + 1))
+                else:
+                    out.append(u)
+    if out:
+        return out
+    for v in node.values():
+        if isinstance(v, dict):
+            out.extend(_find_units(v, depth + 1))
+    return out
+
+
+_ORDINAL_RE = re.compile(r"^\s*([0-9]+)(?:\s*의\s*([0-9]+))?")
+
+
+def _number_label(raw, branch=None):
+    """(number, branch) from a 항번호/호번호 label ('② ', '2의2. ', '6. '), or None."""
+    if raw is None:
+        return None
+    text = fold_fullwidth_digits(raw).strip()
+    if text and text[0] in _CIRCLED:
+        return (_CIRCLED[text[0]], 0)
+    m = _ORDINAL_RE.match(text)
+    if not m:
+        return None
+    b = int(m.group(2)) if m.group(2) else (int(branch) if str(branch or "").isdigit() else 0)
+    return (int(m.group(1)), b)
+
+
+def _only_matching(items: list, code: str, label_key: str, branch_key: Optional[str] = None):
+    """The single element of `items` that is exactly unit `code`; None when the list is the
+    unfiltered article (several elements) or the one element is another unit."""
+    if len(items) != 1 or not isinstance(items[0], dict):
+        return None
+    item = items[0]
+    want = (int(code[:4]), int(code[4:]))
+    got = _number_label(item.get(label_key), item.get(branch_key) if branch_key else None)
+    if got is None:
+        # unnumbered lone element (e.g. 민법 제840조: 호 only, no numbered 항): it cannot be
+        # confirmed as the requested unit
+        return None
+    return item if got == want else None
+
+
+def missing_article_unit(raw_content: Optional[str], response_type: str,
+                         hang: Optional[str], ho: Optional[str], mok: Optional[str]) -> Optional[str]:
+    """Which requested level ("hang" | "ho" | "mok") is NOT what the upstream returned.
+
+    law.go.kr ignores an unknown/badly formatted HANG/HO/MOK and returns the whole article, so
+    the filter worked only if, at every requested level, exactly the requested unit came back.
+    Returns None when the unit is present (or cannot be judged: HTML, unparsable body)."""
+    if not (hang or ho or mok):
+        return None
+    rtype = (response_type or "").upper()
+    try:
+        if rtype == "JSON":
+            data = json.loads(raw_content or "")
+        elif rtype == "XML":
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(raw_content or "")
+            data = {root.tag: _xml_to_obj(root)}
+        else:
+            return None
+    except ValueError:
+        return None
+    except Exception:
+        return None
+    units = _find_units(data) if isinstance(data, dict) else []
+    if not units:
+        return None  # no article at all: the existing ARTICLE_NOT_FOUND check owns that case
+
+    hangs = [h for u in units for h in _as_list(u.get("항"))]
+    holders: list = hangs
+    if hang:
+        sel = _only_matching(hangs, hang, "항번호")
+        if sel is None:
+            return "hang"
+        holders = [sel]
+    hos = [h for hh in holders if isinstance(hh, dict) for h in _as_list(hh.get("호"))]
+    if not hang:
+        hos += [h for u in units for h in _as_list(u.get("호"))]
+    if ho:
+        sel = _only_matching(hos, ho, "호번호", "호가지번호")
+        if sel is None:
+            return "ho"
+        hos = [sel]
+    if mok:
+        moks = [m for h in hos if isinstance(h, dict) for m in _as_list(h.get("목"))]
+        if len(moks) != 1 or not isinstance(moks[0], dict):
+            return "mok"
+        label = fold_fullwidth_digits(moks[0].get("목번호")).strip()
+        if not label.startswith(mok):
+            return "mok"
+    return None

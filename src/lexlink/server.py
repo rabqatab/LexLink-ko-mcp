@@ -27,7 +27,8 @@ from .client import LawAPIClient, redact_oc
 from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .validation import (
-    validate_date_range, normalize_jo, JoFormatError, describe_jo, require_text, reject_blank,
+    validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
+    UnitFormatError, describe_unit, missing_article_unit, describe_jo, require_text, reject_blank,
     response_has_article, extract_law_name, format_article_number, jo_alternative_codes,
 )
 from .parser import parse_xml_response, extract_law_list, update_law_list
@@ -285,6 +286,56 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return normalize_jo(jo)
         except JoFormatError as e:
             raise ToolValidationError(str(e), hints=e.hints) from e
+
+    def _normalize_unit_args(jo, hang, ho, mok):
+        """Normalize hang/ho/mok (2 / '제2항' / '②', 6 / '제6호' / '2의2', '가' / '가목') to the upstream
+        codes. They need a jo; invalid values -> ToolValidationError (VALIDATION_ERROR + hints)."""
+        try:
+            hang_c, ho_c, mok_c = normalize_hang(hang), normalize_ho(ho), normalize_mok(mok)
+        except UnitFormatError as e:
+            raise ToolValidationError(str(e), hints=e.hints) from e
+        if (hang_c or ho_c or mok_c) and not jo:
+            raise ToolValidationError(
+                "hang/ho/mok는 jo(조 번호)와 함께 써야 합니다. hang/ho/mok needs jo.",
+                hints=["예: jo=840, ho=6 (제840조 제6호), jo=7, hang=2 (제7조 제2항)"],
+            )
+        if mok_c and not ho_c:
+            raise ToolValidationError(
+                "mok(목)는 ho(호)와 함께 써야 합니다(업스트림은 호 없는 목을 무시하고 조문 전체를 돌려줍니다). mok needs ho.",
+                hints=["항이 있는 조문은 hang, ho, mok를 모두 지정하세요. 예: jo=2, hang=1, ho=1, mok='나'"],
+            )
+        return hang_c, ho_c, mok_c
+
+    def _check_unit_present(response: dict, jo_code, hang_c, ho_c, mok_c, response_type: str) -> dict:
+        """law.go.kr ignores a hang/ho/mok that does not exist and returns the whole article with
+        status ok. Turn that into ARTICLE_NOT_FOUND (+ `unit`) naming the missing unit."""
+        if not (hang_c or ho_c or mok_c) or response.get("status") != "ok":
+            return response
+        raw = response.get("raw_content", "")
+        level = missing_article_unit(raw, response_type, hang_c, ho_c, mok_c)
+        if level is None:
+            return response
+        law_name = extract_law_name(raw, response_type)
+        unit = describe_unit(hang_c, ho_c, mok_c)
+        art = describe_jo(jo_code) if jo_code else ""
+        who = f"{law_name} {art}".strip()
+        hints = [
+            f"{who}에서 {unit}에 해당하는 단위를 찾지 못했습니다(실제로 없거나, 항이 있는 조문인데 hang 없이 ho만 준 경우). "
+            "law.go.kr은 없는 항·호·목 조건을 무시하고 조문 전체를 돌려주기 때문에 이 도구가 오류로 바꿨습니다.",
+            "hang/ho/mok 없이 jo만 호출하면 조문 전체를 볼 수 있습니다",
+            "항이 번호로 매겨진 조문은 ho/mok를 쓸 때 hang도 함께 지정하세요(예: jo=2, hang=1, ho=1, mok='나')",
+            f"No such unit in {who or 'this article'}: {unit}. law.go.kr ignores a missing hang/ho/mok and returns the whole article; "
+            "call with jo only to read the article, and pass hang together with ho/mok when the article has numbered paragraphs",
+        ]
+        return create_error_response(
+            error_code=ErrorCode.ARTICLE_NOT_FOUND,
+            message=f"{who}에는 {unit}에 해당하는 단위가 없습니다. Unit not found: {unit} in {who or 'the article'}.".replace("  ", " "),
+            hints=hints,
+            request_id=response.get("request_id"),
+            jo=jo_code,
+            law_name=law_name,
+            unit={"hang": hang_c, "ho": ho_c, "mok": mok_c, "missing_level": level, "label": unit},
+        )
 
     NO_OC_CITATION_WARNING = "OC 없음: mst/법령명 일치와 조문 존재를 확인하지 못했습니다"
 
@@ -971,8 +1022,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST; eflaw_search / law_amendment_summary / law_as_of 결과의 mst). 특정 개정본을 지정한다. Revision serial number.")] = None,
         ef_yd: Annotated[Optional[Union[str, int]], Field(description="시행일자 YYYYMMDD. 사건일/기준일이 아니다. 반드시 mst와 함께 쓰고 그 MST 자신의 시행일자 중 하나와 정확히 일치해야 한다(불일치 시 오류). id와 함께 주면 upstream이 무시하거나 빈 응답을 주므로 이 도구는 VALIDATION_ERROR를 돌려준다. 'D일 당시 본문'은 law_as_of(law_name, as_of=D). NOT the incident date; must equal the MST's own 시행일.")] = None,
         jo: Optional[Union[str, int]] = None,
-        hang: Optional[str] = None,
-        ho: Optional[str] = None,
+        hang: Optional[Union[str, int]] = None,
+        ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
         type: str = "JSON",
@@ -996,9 +1047,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 error-prone; prefer the plain number.
                 Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
-            hang: Paragraph number (6 digits, e.g., "000100" for 제1항)
-            ho: Item number (6 digits, e.g., "000200" for 제2호)
-            mok: Subitem (UTF-8 encoded, e.g., "다" for 다목)
+            hang: Paragraph number, written as is: 2, "2", "제2항", "②". The 6-digit code ("000200" = 제2항)
+                is also accepted. Needs jo.
+            ho: Item number, written as is: 6, "6", "제6호", "2의2" / "제2호의2" (branch item). The 6-digit code
+                ("000600" = 제6호, "000202" = 제2호의2) is also accepted. If the article has numbered 항,
+                pass hang as well. Needs jo.
+            mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
+            A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
+            ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1010,7 +1066,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> eflaw_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
-            >>> eflaw_josub(mst="276925", jo="000300", hang="000100", type="XML")
+            >>> eflaw_josub(mst="276925", jo=3, hang=1, type="XML")  # "000300"/"000100" also accepted
         """
         (id, mst, jo) = stringify_id(id, mst, jo)
         resolved_oc = resolve_oc(override_oc=oc)
@@ -1026,6 +1082,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             id = None  # with ID present upstream ignores MST/efYd (returns {} or the current text)
         raw_jo = jo
         jo = _normalize_jo_arg(jo)
+        hang, ho, mok = _normalize_unit_args(jo, hang, ho, mok)
         snake_params = {"oc": resolved_oc, "target": "eflawjosub", "type": type}
         if id: snake_params["id"] = id
         if mst: snake_params["mst"] = mst
@@ -1036,10 +1093,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="eflawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present_suggest(
+        result = _check_article_present_suggest(
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
+        return _check_unit_present(result, jo, hang, ho, mok, type)
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1048,8 +1106,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         id: Annotated[Optional[Union[str, int]], Field(description="법령ID. id만 주면 항상 '현재' 시행본이며 시행일을 고를 수 없다. 특정 날짜 시점 본문은 law_as_of 사용. Law ID: returns the CURRENT revision only.")] = None,
         mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST; eflaw_search / law_amendment_summary / law_as_of 결과의 mst). 특정 개정본을 지정한다. Revision serial number.")] = None,
         jo: Optional[Union[str, int]] = None,
-        hang: Optional[str] = None,
-        ho: Optional[str] = None,
+        hang: Optional[Union[str, int]] = None,
+        ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
         type: str = "JSON",
@@ -1069,9 +1127,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 error-prone; prefer the plain number.
                 Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
-            hang: Paragraph number (6 digits, e.g., "000100" for 제1항)
-            ho: Item number (6 digits, e.g., "000200" for 제2호)
-            mok: Subitem (UTF-8 encoded, e.g., "다" for 다목)
+            hang: Paragraph number, written as is: 2, "2", "제2항", "②". The 6-digit code ("000200" = 제2항)
+                is also accepted. Needs jo.
+            ho: Item number, written as is: 6, "6", "제6호", "2의2" / "제2호의2" (branch item). The 6-digit code
+                ("000600" = 제6호, "000202" = 제2호의2) is also accepted. If the article has numbered 항,
+                pass hang as well. Needs jo.
+            mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
+            A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
+            ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1083,7 +1146,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> law_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
-            >>> law_josub(mst="276925", jo="000300", hang="000100", type="XML")
+            >>> law_josub(mst="276925", jo=3, hang=1, type="XML")  # "000300"/"000100" also accepted
         """
         (id, mst, jo) = stringify_id(id, mst, jo)
         resolved_oc = resolve_oc(override_oc=oc)
@@ -1091,6 +1154,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             raise ValueError("Either 'id' or 'mst' parameter is required")
         raw_jo = jo
         jo = _normalize_jo_arg(jo)
+        hang, ho, mok = _normalize_unit_args(jo, hang, ho, mok)
         snake_params = {"oc": resolved_oc, "target": "lawjosub", "type": type}
         if id: snake_params["id"] = id
         if mst: snake_params["mst"] = mst
@@ -1100,10 +1164,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="lawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present_suggest(
+        result = _check_article_present_suggest(
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
+        return _check_unit_present(result, jo, hang, ho, mok, type)
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

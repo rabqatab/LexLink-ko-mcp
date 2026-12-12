@@ -8,6 +8,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
+- Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
+- New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
+- New: after the fetch the requested unit must be the only one returned at each level (항 -> 호 -> 목; JSON and XML). Otherwise the result is `ARTICLE_NOT_FOUND` with a `unit {hang, ho, mok, missing_level, label}` field and a Korean+English message such as "민법 제840조에는 제9호에 해당하는 단위가 없습니다" instead of a silent `ok`. A successful response is unchanged. HTML is not checked.
+- Fix: `mok` was percent-encoded twice (`%25EB%2582%2598`) and therefore ignored upstream; it is now encoded once.
+- Docstrings lead with the plain forms; the 6-digit codes stay accepted.
+
 #### Ops-log follow-ups (issue #58)
 - Wrong 6-digit `jo` (`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): when the decoded article is missing and a conservative alternative reading exists in the same law (e.g. `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`), the `ARTICLE_NOT_FOUND` error gains a hint "뜻한 조문이 제568조라면 jo=\"056800\" 또는 jo=\"568\"" and `suggested_jo`. One extra upstream call, only on this error path, and only when the caller passed a bare 6-digit string. Lookups are never changed.
 - Request log: `tools/call` rows add value-free result summaries when present: `result_total`, `result_rows`, `warning_codes`, `note_codes`, `search_scope`, `search_defaulted`, `query_routed_to_nb`, plus `gateway_request_id` from a valid `X-Request-Id` header. No query text, argument values, OC or tokens.
@@ -738,6 +745,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
+- 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.
+- 신규: `hang`은 `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`~`"㊿"`, `"000200"`, `ho`는 `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`, `mok`은 `"가"`, `"가목"`, `"가."`, `"(가)"`를 받는다. 전각 숫자도 처리한다. 잘못된 값, `jo` 없는 `hang`/`ho`/`mok`, `ho` 없는 `mok`은 업스트림 호출 전에 힌트와 함께 `VALIDATION_ERROR`다.
+- 신규: 가져온 뒤 각 단계(항 -> 호 -> 목)에서 요청한 단위 하나만 왔는지 확인한다(JSON·XML). 아니면 조용한 `ok` 대신 `ARTICLE_NOT_FOUND` + `unit {hang, ho, mok, missing_level, label}`와 "민법 제840조에는 제9호에 해당하는 단위가 없습니다" 같은 한국어·영어 메시지를 준다. 성공 응답은 그대로이고 HTML은 확인하지 않는다.
+- 수정: `mok`이 두 번 퍼센트 인코딩(`%25EB%2582%2598`)되어 업스트림이 무시했다. 한 번만 인코딩한다.
+- docstring은 번호 그대로의 형식을 먼저 보이고, 6자리 코드도 계속 받는다.
 
 #### 운영 로그 후속 (이슈 #58)
 - 잘못된 6자리 `jo`(`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): 해석한 조문이 없고 같은 법령에 보수적 대안 해석이 존재하면(예: `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`) `ARTICLE_NOT_FOUND` 오류에 "제568조를 와 `suggested_jo`가 붙습니다. 호출자가 6자리 숫자 문자열을 그대로 넘긴 경우의 이 오류 경로에서만 업스트림 호출이 1회 늘며, 조회 자체는 바뀌지 않습니다.
