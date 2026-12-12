@@ -93,6 +93,9 @@ SEED_ALIASES = {
 }
 
 
+_SEED_KEYS = frozenset(k.lower().strip() for k in SEED_ALIASES)
+
+
 def abbreviation_row_rank(row: dict) -> tuple:
     """Sort key among rows sharing one 법령약칭명 (lower is better): 현행, then 시행예정, then 연혁; then the newest
     공포일자, then the newest 시행일자. Used by the resolver and by the 약칭 lookup (#81)."""
@@ -163,6 +166,20 @@ class LawNameResolver:
 
         # No resolution found — return original
         return q
+
+    def is_seed_alias(self, query: str) -> bool:
+        """True when ``query`` resolves through the static SEED_ALIASES table (as written or with a
+        시행령/시행규칙/시행세칙 suffix), never through a learned 법령약칭명. Seed entries are never replaced
+        by learning, so the answer does not depend on process state (#86)."""
+        if not query or not query.strip():
+            return False
+        q = query.strip()
+        if self._correct_typos(q).lower() in _SEED_KEYS:
+            return True
+        for suffix in (" 시행령", " 시행규칙", " 시행세칙"):
+            if q.endswith(suffix) and q[:-len(suffix)].lower().strip() in _SEED_KEYS:
+                return True
+        return False
 
     def get_law_id(self, name: str) -> Optional[str]:
         """Get law ID for a resolved name, if known."""
