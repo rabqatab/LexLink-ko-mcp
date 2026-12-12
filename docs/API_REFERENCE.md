@@ -1618,7 +1618,7 @@ Unlike the XML-based tools, this tool parses HTML from law.go.kr and reads the h
 
 With an OC, `mst` / `law_name` / `article` are verified with one `lawService` call first: a law-name mismatch gives `VALIDATION_ERROR`, a missing article gives `ARTICLE_NOT_FOUND`. Without an OC the check is skipped and `warnings` says so.
 
-Pages read (since #83, law.go.kr redesign checked 2026-12-13): `LSW/lsInfoP.do?lsiSeq=<mst>` (lsiSeq is the MST; its `setInfoR()` defaults give the 시행일 `efYd` the site shows for that MST), then the whole pre-linked body `LSW/lsInfoR.do` (POST, same parameters as the site; cached per lsiSeq/efYd, at most 3 laws, 6 h), cut at the article anchor `J<조>:<가지>`. The law name never selects the page. The old side panel `LSW/lsSideInfoP.do` now answers 404. Only the version law.go.kr shows carries the links; a body with no link at all adds a `warnings` line ("0건은 인용이 없다는 뜻이 아닙니다").
+Pages read (since #83, law.go.kr redesign checked 2026-12-13): `LSW/lsInfoP.do?lsiSeq=<mst>` (lsiSeq is the MST; its `setInfoR()` defaults give the 시행일 `efYd` the site shows for that MST), then the whole pre-linked body `LSW/lsInfoR.do` (POST, same parameters as the site; cached per lsiSeq/efYd, at most 3 laws, 6 h), cut at the article anchor `J<조>:<가지>`. The law name never selects the page. The old side panel `LSW/lsSideInfoP.do` now answers 404. Only the version law.go.kr shows carries the links; a body with no link at all adds a `warnings` line ("0건은 인용이 없다는 뜻이 아닙니다"). In a 시행령/시행규칙 a bare "법" link is the parent law and "영"/"규칙" the parent's 시행령/시행규칙 (external).
 
 ### Request Parameters
 | 요청변수 | 값 | 설명 |
@@ -1657,7 +1657,7 @@ article_citation(
 | errors | array | 실패 이유. `[ERROR_CODE] …` 형식 (#83) |
 | error_code | string | 실패 시만: `UPSTREAM_ERROR`(law.go.kr 화면·본문을 못 받음: HTTP 상태, 차단 페이지, '기본정보 조회 실패' 등), `TIMEOUT`, `ARTICLE_NOT_FOUND`(본문에 그 조문 없음) (#83, additive) |
 | lsi_seq / ef_yd | string | 읽은 law.go.kr 화면의 lsiSeq(=MST)와 시행일 (#83, additive) |
-| warnings | array | OC 없음, 화면의 법령명이 law_name과 다름(약칭이면 정상), 본문에 인용 링크가 하나도 없음 (#83에서 추출기 경고 추가) |
+| warnings | array | OC 없음, 화면의 법령명이 law_name과 다름(OC 확인을 통과하면 생략), DRF 기본정보 시행일자와 화면 시행일이 다름, 본문에 인용 링크가 없거나(조문당 0.2개 미만) 조문 본문에 링크 없는 제N조·「법명」 언급·항호 나열이 있음 (#83에서 추가). 연혁·시행예정 버전은 링크가 거의 없다 |
 
 ### Citation Object
 | 필드 | 값 | 설명 |

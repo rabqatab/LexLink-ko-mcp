@@ -554,3 +554,18 @@ def test_legal_resolver_passes_upstream_reason_and_extractor_warnings(monkeypatc
     monkeypatch.setattr(citation_mod, "extract_article_citations", no_links)
     out = resolver_tools("legal_resolver", situation="저작물 이용")
     assert out["warnings"] == ["인용 관계: 링크 없음"]
+
+
+@pytest.mark.unit
+def test_legal_resolver_counts_the_citation_step_real_requests(monkeypatch, resolver_tools):
+    import lexlink.citation as citation_mod
+
+    def run(n):
+        async def cites(**kwargs):
+            return {"success": True, "citations": [], "_upstream_requests": n}
+        monkeypatch.setattr(citation_mod, "extract_article_citations", cites)
+        return resolver_tools("legal_resolver", situation="저작물 이용")
+
+    cached, fetched = run(0), run(2)
+    assert fetched["api_calls_made"] - cached["api_calls_made"] == 2
+    assert "_upstream_requests" not in str(fetched["citations"])

@@ -117,6 +117,7 @@ class CitationResult:
     lsi_seq: Optional[str] = None             # law.go.kr page id used (= MST)
     ef_yd: Optional[str] = None               # 시행일 of the law.go.kr page that was read
     warnings: List[str] = field(default_factory=list)
+    upstream_requests: int = 0                # law.go.kr requests made (not in to_dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON response."""
@@ -190,6 +191,13 @@ class CitationExtractor:
     PAGE_CACHE_TTL = 6 * 3600   # the efYd the site shows for an MST moves when a staged date arrives
     BODY_CACHE_SIZE = 3         # whole-law bodies (민법 about 1.2 MB each)
     MAX_ANTIBOT_HOPS = 3
+    # Text cross-check (#83 review): mentions of 제N조 / 「법명」 in the article text vs. in its links
+    MENTION_PATTERN = re.compile(r'제\d+조(?:의\d+)?|「[^」]+」')
+    # "제1026조제1호 및 제2호": an item/paragraph listed right after a link, left without a link
+    CONTINUATION_PATTERN = re.compile(r'^\s*(?:,|및|또는|ㆍ|와|과)\s*(제\d+(?:항|호))')
+    LOW_LINK_DENSITY = 0.2      # links per article below this: the version is barely linked
+    # "「근로기준법」(이하 "법"이라 한다) 제2조": the alias note does not break the citation
+    ALIAS_GAP_PATTERN = re.compile(r'\(이하\s*[^()]{0,40}?(?:이라|라)\s*한다\)')
     # Gap between two article links that keeps them in one list, e.g. ", ",
     # " 및 ", "부터 ", "까지, ", "까지 및 "
     LIST_CONNECTOR_PATTERN = re.compile(
@@ -206,41 +214,54 @@ class CitationExtractor:
         """
         self.timeout = timeout
         self.request_delay = request_delay
-        self._view_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}  # MST -> (time, page defaults)
+        self._view_cache: Dict[tuple, Tuple[float, Dict[str, str]]] = {}  # (MST, KST day) -> (time, page defaults)
         self._body_cache: "OrderedDict[tuple, Tuple[float, str]]" = OrderedDict()  # (lsiSeq, efYd) -> body
 
     # ------------------------------------------------------------------ fetching
 
+    def _client(self) -> httpx.AsyncClient:
+        """One client per extraction, so cookies set by an anti-bot hop reach the body request."""
+        return httpx.AsyncClient(timeout=max(self.timeout, 30), follow_redirects=True)
+
     async def _fetch(self, client: httpx.AsyncClient, method: str, url: str,
-                     what: str, **kwargs) -> httpx.Response:
+                     what: str, stats: Optional[Dict[str, int]] = None, **kwargs) -> httpx.Response:
         """One law.go.kr request, following its JS anti-bot hop (as LawAPIClient does).
 
+        After a hop the original request (same method and form data) is sent again, since the
+        hop only sets the session cookie; a GET may take the hop's own answer unless it is a 404.
+        Each request is counted (``count_upstream_call`` and ``stats["requests"]``).
         Raises CitationFetchError (TIMEOUT / UPSTREAM_ERROR) with the reason."""
         from .client import LawAPIClient  # parser only; no import cycle at module load
 
-        try:
+        def is_antibot(resp: httpx.Response) -> bool:
+            return resp.status_code == 200 and "location.assign" in resp.text
+
+        async def send(m: str, u: str, **kw) -> httpx.Response:
             count_upstream_call()
-            response = await client.request(method, url, **kwargs)
-            for hop in range(self.MAX_ANTIBOT_HOPS):
-                if response.status_code != 200 or "location.assign" not in response.text:
-                    break
+            if stats is not None:
+                stats["requests"] = stats.get("requests", 0) + 1
+            return await client.request(m, u, **kw)
+
+        try:
+            response = await send(method, url, **kwargs)
+            hops = 0
+            while is_antibot(response):
+                if hops >= self.MAX_ANTIBOT_HOPS:
+                    raise CitationFetchError(
+                        ErrorCode.UPSTREAM_ERROR,
+                        f"law.go.kr {what}: 자동요청 차단 페이지를 {self.MAX_ANTIBOT_HOPS}번 거쳐도 통과하지 못했습니다")
                 path = LawAPIClient._parse_antibot_url(response.text)
                 if not path:
                     raise CitationFetchError(
                         ErrorCode.UPSTREAM_ERROR,
                         f"law.go.kr {what}: 자동요청 차단(JS 리다이렉트) 페이지를 해석하지 못했습니다")
-                logger.info(f"citation: following anti-bot redirect (hop {hop + 1})")
-                count_upstream_call()
-                response = await client.get(self.LAW_GO_KR + path)
-                if response.status_code == 404:
-                    count_upstream_call()
-                    response = await client.request(method, url, **kwargs)
-                    break
-            else:
-                if response.status_code == 200 and "location.assign" in response.text:
-                    raise CitationFetchError(
-                        ErrorCode.UPSTREAM_ERROR,
-                        f"law.go.kr {what}: 자동요청 차단 페이지가 {self.MAX_ANTIBOT_HOPS}번 넘게 이어졌습니다")
+                hops += 1
+                logger.info(f"citation: following anti-bot redirect (hop {hops})")
+                hop = await send("GET", self.LAW_GO_KR + path)
+                if method == "GET" and hop.status_code != 404:
+                    response = hop
+                else:
+                    response = await send(method, url, **kwargs)
         except httpx.TimeoutException:
             raise CitationFetchError(ErrorCode.TIMEOUT, f"law.go.kr {what}: 응답 시간 초과")
         except httpx.HTTPError as e:
@@ -251,15 +272,24 @@ class CitationExtractor:
                 ErrorCode.UPSTREAM_ERROR, f"law.go.kr {what}: HTTP {response.status_code}")
         return response
 
-    async def get_law_view(self, mst: str) -> Dict[str, str]:
+    @staticmethod
+    def _today_kst() -> str:
+        return time.strftime("%Y%m%d", time.gmtime(time.time() + 9 * 3600))
+
+    async def get_law_view(self, mst: str, client: Optional[httpx.AsyncClient] = None,
+                           stats: Optional[Dict[str, int]] = None) -> Dict[str, str]:
         """The parameters law.go.kr's own page uses to load MST ``mst`` (lsiSeq = MST, efYd,
-        ancYnChk, ...) plus ``law_name`` (the page's 법령명). One request, cached for a while."""
-        hit = self._view_cache.get(mst)
+        ancYnChk, ...) plus ``law_name`` (the page's 법령명). One request; cached per KST day
+        (the 시행일 shown for an MST moves when a staged date arrives) and at most PAGE_CACHE_TTL."""
+        key = (mst, self._today_kst())
+        hit = self._view_cache.get(key)
         if hit and time.time() - hit[0] < self.PAGE_CACHE_TTL:
             return hit[1]
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
-            response = await self._fetch(client, "GET", self.LAW_PAGE_URL, "법령 화면(lsInfoP.do)",
-                                         params={"lsiSeq": mst})
+        if client is None:
+            async with self._client() as own:
+                return await self.get_law_view(mst, own, stats)
+        response = await self._fetch(client, "GET", self.LAW_PAGE_URL, "법령 화면(lsInfoP.do)", stats,
+                                     params={"lsiSeq": mst})
         html = response.text
         m = self.PAGE_DEFAULTS_PATTERN.search(html)
         if not m:
@@ -282,22 +312,26 @@ class CitationExtractor:
         view["ancYnChk"] = view["ancYnChk"] or "0"
         name = self.PAGE_LAW_NAME_PATTERN.search(html)
         view["law_name"] = unescape(name.group(1)).strip() if name else ""
-        self._view_cache[mst] = (time.time(), view)
+        self._view_cache = {k: v for k, v in self._view_cache.items() if k[1] == key[1]}
+        self._view_cache[key] = (time.time(), view)
         return view
 
-    async def get_law_body(self, view: Dict[str, str]) -> str:
+    async def get_law_body(self, view: Dict[str, str], client: Optional[httpx.AsyncClient] = None,
+                           stats: Optional[Dict[str, int]] = None) -> str:
         """Whole pre-linked law body (lsInfoR.do), as the site loads it. Small LRU cache."""
         key = (view["lsiSeq"], view["efYd"])
         hit = self._body_cache.get(key)
         if hit and time.time() - hit[0] < self.PAGE_CACHE_TTL:
             self._body_cache.move_to_end(key)
             return hit[1]
+        if client is None:
+            async with self._client() as own:
+                return await self.get_law_body(view, own, stats)
         data = {k: view[k] for k in ("lsiSeq", "ancYd", "ancNo", "efYd", "nwJoYnInfo",
                                      "efGubun", "chrClsCd", "ancYnChk")}
         await asyncio.sleep(self.request_delay)
-        async with httpx.AsyncClient(timeout=max(self.timeout, 30), follow_redirects=True) as client:
-            response = await self._fetch(client, "POST", self.LAW_BODY_URL, "법령 본문(lsInfoR.do)",
-                                         data=data)
+        response = await self._fetch(client, "POST", self.LAW_BODY_URL, "법령 본문(lsInfoR.do)", stats,
+                                     data=data)
         body = response.text
         if not re.search(r'id="J\d+:\d+"', body):
             reason = ("'기본정보 조회 실패'를 돌려줬습니다" if self.BODY_FAILED_MARKER in body
@@ -310,6 +344,33 @@ class CitationExtractor:
         while len(self._body_cache) > self.BODY_CACHE_SIZE:
             self._body_cache.popitem(last=False)
         return body
+
+    def link_coverage(self, html: str) -> Dict[str, Any]:
+        """Compare 제N조 / 「법명」 mentions in the article text with those inside its links.
+
+        The heading (제N조(제목)), <개정 …>/[본조신설 …] notes and the unlinked 'babl' copy are
+        left out. ``unlinked`` lists mentions without a link; ``continuations`` lists 항/호 that
+        follow a link in a list ("제1026조제1호 및 제2호") without their own link."""
+        from collections import Counter
+        from bs4 import NavigableString
+
+        soup = BeautifulSoup(html, 'html.parser')
+        for t in soup.select("ul.lawico01, span.bl, span.sfon, div.babl"):
+            t.decompose()
+        links = soup.find_all('a', class_=lambda x: x and 'link' in x and 'sfon' in x)
+        in_text = Counter(m.replace(" ", "") for m in self.MENTION_PATTERN.findall(soup.get_text(" ")))
+        in_links = Counter(m.replace(" ", "") for a in links
+                           for m in self.MENTION_PATTERN.findall(a.get_text(" ")))
+        unlinked = list((in_text - in_links).elements())
+        continuations = []
+        for a in links:
+            nxt = a.next_sibling
+            if isinstance(nxt, NavigableString):
+                m = self.CONTINUATION_PATTERN.match(str(nxt))
+                if m:
+                    continuations.append(f"{a.get_text(strip=True)} …{m.group(1)}")
+        return {"mentions": sum(in_text.values()), "linked": sum(in_links.values()),
+                "unlinked": unlinked, "continuations": continuations}
 
     @staticmethod
     def article_html(body: str, article_no: int, article_branch: int = 0) -> Optional[str]:
@@ -357,7 +418,15 @@ class CitationExtractor:
 
             if citation.link_class == 'sfon1':
                 text = citation.target_text
-                if text in ('법', '영', '규칙'):
+                family_name = (self._family_law(source_law_name, text)
+                               if text in ('법', '영', '규칙') else None)
+                if family_name and not citation.gap_before.rstrip().endswith('같은'):
+                    # in a 시행령/시행규칙, "법" is the parent law and "영"/"규칙" its
+                    # 시행령/시행규칙 (#83 review): external, not "이 법"
+                    citation.citation_type = "external"
+                    citation.target_law_name = family_name
+                    last_named_law = family_name
+                elif text in ('법', '영', '규칙'):
                     # "같은 [법]": the 같은/이 prefix is plain text before the link
                     prefix = citation.gap_before.rstrip()
                     if prefix.endswith('같은'):
@@ -369,7 +438,9 @@ class CitationExtractor:
                     citation.target_text = text
                     citation.citation_type = "internal"
                     citation.target_law_name = source_law_name
-                if self.LAW_NAME_PATTERN.search(text):
+                if family_name and citation.citation_type == "external":
+                    pass
+                elif self.LAW_NAME_PATTERN.search(text):
                     last_named_law = citation.target_law_name
                 elif '같은 법' in text and '이 법' not in text:
                     # "같은 법" = the law named most recently, not the source law
@@ -438,6 +509,17 @@ class CitationExtractor:
                 range_note=note,
             ))
         return clones
+
+    @staticmethod
+    def _family_law(source_law_name: str, word: str) -> Optional[str]:
+        """In a 시행령/시행규칙, the law a bare "법"/"영"/"규칙" link names; None when it is the
+        source itself or the source is not a 시행령/시행규칙."""
+        m = re.match(r'^(.*\S)\s*(시행령|시행규칙)$', (source_law_name or "").strip())
+        if not m:
+            return None
+        parent, kind = m.group(1), m.group(2)
+        target = {'법': parent, '영': f"{parent} 시행령", '규칙': f"{parent} 시행규칙"}[word]
+        return None if target.endswith(kind) else target
 
     @staticmethod
     def _gap_before(link) -> str:
@@ -591,8 +673,10 @@ class CitationExtractor:
                         # Check if external law already has an article. An
                         # article-less law only takes an article that follows
                         # it directly, not one from a later clause.
+                        gap0 = citation.gap_before.strip()
                         if (last.target_article is None and
-                                citation.gap_before.strip() in ('', '시행령', '시행규칙')):
+                                (gap0 in ('', '시행령', '시행규칙')
+                                 or self.ALIAS_GAP_PATTERN.fullmatch(gap0))):
                             # Merge article into external law citation
                             last.target_article = citation.target_article
                             last.target_article_branch = citation.target_article_branch
@@ -742,6 +826,7 @@ class CitationExtractor:
         start_time = time.time()
         errors = []
         warnings: List[str] = []
+        stats: Dict[str, int] = {"requests": 0}
 
         # Build article display string
         article_display = f"제{article}조"
@@ -761,13 +846,16 @@ class CitationExtractor:
                 error_code=code,
                 lsi_seq=(view or {}).get("lsiSeq"),
                 ef_yd=(view or {}).get("efYd"),
+                upstream_requests=stats["requests"],
             )
 
-        # Step 1: the law.go.kr page of this MST (lsiSeq = MST) and the whole pre-linked body
+        # Step 1: the law.go.kr page of this MST (lsiSeq = MST) and the whole pre-linked body,
+        # through one client so an anti-bot cookie set on the page also reaches the body
         view: Optional[Dict[str, str]] = None
         try:
-            view = await self.get_law_view(mst)
-            body = await self.get_law_body(view)
+            async with self._client() as client:
+                view = await self.get_law_view(mst, client, stats)
+                body = await self.get_law_body(view, client, stats)
         except CitationFetchError as e:
             return failed(e.code, e.message, view)
 
@@ -785,13 +873,33 @@ class CitationExtractor:
             # not an error: law_name may be a 약칭 (the tool verifies it with an OC)
             warnings.append(
                 f"law.go.kr에서 mst={mst}의 법령명은 '{page_name}'입니다(law_name='{law_name}')")
-        if "fncLsLawPop" not in body:
+        # the page's own name decides "이 법"/internal and the 시행령 parent (#83 review)
+        source_name = page_name or law_name
+
+        version = f"lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']}"
+        body_links = body.count("fncLsLawPop")
+        body_articles = len(re.findall(r'id="J\d+:\d+"', body))
+        if body_links == 0:
             warnings.append(
-                f"law.go.kr 본문(lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']})에 인용 링크가 하나도 없습니다. "
+                f"law.go.kr 본문({version})에 인용 링크가 하나도 없습니다. "
                 "이 버전에는 법제처가 링크를 달아 두지 않은 것으로 보이며, 0건은 인용이 없다는 뜻이 아닙니다")
+        elif body_links < self.LOW_LINK_DENSITY * body_articles:
+            warnings.append(
+                f"law.go.kr 본문({version})은 조문 {body_articles}개에 인용 링크가 {body_links}개뿐입니다. "
+                "이 버전(연혁·시행예정 등)은 링크가 거의 달려 있지 않아 인용 목록이 크게 빠질 수 있습니다")
+        coverage = self.link_coverage(html)
+        missing = len(coverage["unlinked"]) + len(coverage["continuations"])
+        if missing:
+            examples = (coverage["unlinked"] + coverage["continuations"])[:5]
+            warnings.append(
+                f"{article_display} 본문에 링크 없는 언급이 {missing}개 있습니다"
+                f"(조문·법령 언급 {coverage['mentions']}개 중 링크된 것 {coverage['linked']}개"
+                + (f"; 링크 뒤 링크 없는 항·호 나열 {len(coverage['continuations'])}개" if coverage["continuations"] else "")
+                + f"; 예: {', '.join(examples)}). 링크 없는 언급은 인용 목록에 없으므로 "
+                "0건·누락은 인용이 없다는 뜻이 아닙니다. 조문 본문으로 확인하세요")
 
         # Step 3: Parse citations
-        raw_citations = self.parse_citations(html, law_name)
+        raw_citations = self.parse_citations(html, source_name)
 
         # Step 4: Consolidate citations
         consolidated = self.consolidate_citations(raw_citations)
@@ -820,6 +928,7 @@ class CitationExtractor:
             lsi_seq=view["lsiSeq"],
             ef_yd=view["efYd"],
             warnings=warnings,
+            upstream_requests=stats["requests"],
         )
 
 
@@ -862,4 +971,7 @@ async def extract_article_citations(
     """
     extractor = get_extractor()
     result = await extractor.extract_citations(mst, law_name, article, article_branch)
-    return result.to_dict()
+    out = result.to_dict()
+    # for callers that count upstream requests (legal_resolver); article_citation drops it
+    out["_upstream_requests"] = result.upstream_requests
+    return out

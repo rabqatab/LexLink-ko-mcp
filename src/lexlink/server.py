@@ -454,6 +454,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     def _verify_citation_target(
         mst: str, law_name: str, article: int, article_branch: int, resolved_oc: str,
+        info: Optional[dict] = None,
     ) -> tuple[Optional[dict], list[str]]:
         """One lawService call (target=law, MST+JO) to check that mst belongs to
         law_name and that the article exists.
@@ -503,6 +504,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     success=False,
                     mst=mst, law_name=law_name, upstream_law_name=upstream_name,
                 ), []
+        if info is not None:
+            # 기본정보 시행일자 (not 조문시행일자) and the fact that the name was checked
+            m = re.search(r'"시행일자"\s*:\s*"(\d{8})"', raw or "")
+            info["ef_yd"] = m.group(1) if m else None
+            info["name_verified"] = bool(upstream_name)
         if not response_has_article(raw, "JSON"):
             err = _check_article_present(response, jo_code, "JSON")
             err["success"] = False
@@ -3099,6 +3105,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         It parses the official hyperlinked citations from law.go.kr HTML pages,
         with zero API cost. "같은 법" and article lists are resolved heuristically
         (not guaranteed), so verify against the article text when it matters.
+        It reads the version law.go.kr displays for this mst (returned as ef_yd); past
+        versions carry few links, and `warnings` names mentions in the text without a link.
 
         The tool identifies:
         - External citations (references to other laws)
@@ -3167,6 +3175,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # Citation extraction scrapes HTML (no OC needed), but the mst/law_name/article
         # triple is only verifiable upstream with an OC (lawService MST+JO).
         warnings: list[str] = []
+        verify_info: dict = {}
         try:
             resolved_oc = resolve_oc(override_oc=oc)
         except ToolValidationError:
@@ -3176,6 +3185,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if resolved_oc:
             error, verify_warnings = await asyncio.to_thread(
                 _verify_citation_target, str(mst), law_name, article, article_branch, resolved_oc,
+                verify_info,
             )
             if error:
                 return error
@@ -3190,8 +3200,21 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             article=article,
             article_branch=article_branch
         )
-        if warnings or result.get("warnings"):
-            result["warnings"] = warnings + list(result.get("warnings") or [])
+        result.pop("_upstream_requests", None)
+        extractor_warnings = list(result.get("warnings") or [])
+        if verify_info.get("name_verified"):
+            # lawService already accepted law_name for this mst (official name or 약칭)
+            extractor_warnings = [w for w in extractor_warnings
+                                  if not w.startswith(f"law.go.kr에서 mst={mst}의 법령명은")]
+        drf_ef_yd, page_ef_yd = verify_info.get("ef_yd"), result.get("ef_yd")
+        if drf_ef_yd and page_ef_yd and drf_ef_yd != page_ef_yd:
+            warnings.append(
+                f"이 MST의 기본정보 시행일자는 {drf_ef_yd}이고 law.go.kr 화면은 시행일 {page_ef_yd} 버전을 "
+                f"보여 줍니다. 인용은 화면에 보이는 {page_ef_yd} 버전(ef_yd)에서 읽었습니다")
+        if warnings or extractor_warnings:
+            result["warnings"] = warnings + extractor_warnings
+        else:
+            result.pop("warnings", None)
 
         return result
 
@@ -5405,7 +5428,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 article=art_num, article_branch=0,
                             )
                         )
-                        api_calls += 1
+                        # the real law.go.kr requests of the citation step (0 when cached)
+                        api_calls += cit_result.pop("_upstream_requests", 1)
                         if cit_result.get("success") is False:
                             errs = "; ".join(
                                 redact_oc(str(x), resolved_oc)
