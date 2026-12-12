@@ -398,3 +398,17 @@ def test_plain_article_with_ho_kept_and_zero_hint(tool):
     out = tool("prec_search", jo="민법 제840조 제3호")
     assert Rec.calls[-1]["JO"] == "민법 제840조 제3호"
     assert any("법령명 제N조" in h for h in out["hints"])
+
+
+@pytest.mark.unit
+def test_jo_normalized_after_case_number_routing(tool):
+    out = tool("prec_search", query="2025므10716", jo="민법 제840조 제1항")
+    assert "query" not in Rec.calls[-1] and Rec.calls[-1]["JO"] == "민법 제840조"
+    assert out["filters_applied"]["jo"]["applied"] is True
+
+
+@pytest.mark.unit
+def test_zero_rows_hint_for_law_name_only_jo(tool):
+    Rec.rows = []
+    out = tool("prec_search", jo="없는법률xyz")
+    assert any("공식 명칭" in h for h in out["hints"])
