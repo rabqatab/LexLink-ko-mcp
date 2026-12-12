@@ -133,6 +133,14 @@ def test_validate_rejects_missing_fields(drop):
         validate_policy(bad)
 
 
+def test_citation_verdicts_is_hidden_from_models():
+    # app-internal (issue #65): contract v1 has no visibility field, so it is kept outside the
+    # app's model-exposure rule (primary/derived, normal, <= 5 upstream calls, no credential)
+    p = TOOL_POLICIES["citation_verdicts"]
+    assert p["evidence"] == "heuristic" and p["upstream_calls"] > 5
+    assert p["notes"].startswith("앱 내부 호출 전용(hidden")
+
+
 def test_table_matches_documented_cases():
     assert TOOL_POLICIES["law_as_of"]["upstream_calls"] == 5
     assert TOOL_POLICIES["oldAndNew_service"]["evidence"] == "derived"

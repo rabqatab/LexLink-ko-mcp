@@ -79,3 +79,17 @@ def take(holder: Optional[dict], request_id: Any) -> Optional[int]:
     except TypeError:
         return None
     return value if isinstance(value, int) else None
+
+
+def run_counted(fn):
+    """Run ``fn()`` with its own counter and return ``(result, upstream_calls)``. The calls are
+    also added to the enclosing tool call's counter (if any), so the request log stays right."""
+    outer = _counter.get()
+    token = start_counter()
+    try:
+        result = fn()
+    finally:
+        n = end_counter(token)
+        if outer is not None:
+            outer[0] += n
+    return result, n

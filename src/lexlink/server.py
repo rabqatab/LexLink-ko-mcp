@@ -2288,6 +2288,114 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=law_name,
                                         article=article, article_branch=article_branch, max_scan=max_scan)
 
+    # ==================== citation_verdicts (#65, app-internal) ====================
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def citation_verdicts(
+        citations: Annotated[Optional[list[dict]], Field(description=(
+            "구조화된 인용 목록(최대 50건). statute: {law_name 또는 law_id, article('839의2'), paragraph?, item?, "
+            "subitem?, quoted_numbers?(['3년','20분의 1']), quoted_title?, as_of?, id?}. precedent: {case_number "
+            "('94므1713, 1720' 가능), court?, decision_date?, judgment_type?, id?}. Structured citation keys."))] = None,
+        text: Annotated[Optional[str], Field(description=(
+            "선택: 문장 원문. 주면 서버가 보수적인 정규식으로 인용을 뽑아 citations 뒤에 붙인다(같은 법·동법 같은 "
+            "되짚기는 뽑지 않음). Optional free text; citations are extracted server-side."))] = None,
+        as_of: Annotated[Optional[Union[str, int]], Field(description=(
+            "법령 판정 기준일(기본 오늘). 인용마다 as_of로 덮어쓸 수 있다. Reference date for statutes."))] = None,
+        check_constitutional: bool = True,
+        check_overruling: bool = True,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        App-internal: data verdict per citation (인용 판정). Not a model-facing tool (policy: hidden).
+
+        For each structured citation returns ``verdict`` (verified / mismatch / not_found / deleted /
+        overruled / unconstitutional / ambiguous / unverifiable), machine-readable ``reasons``
+        (staged, deleted, name_partial, predecessor, number_mismatch, number_not_in_unit,
+        title_mismatch, date_mismatch, court_mismatch, type_mismatch, unit_not_found,
+        unit_ambiguous, article_not_found, law_not_found, case_not_found, repealed, overruled,
+        overruling_possible, unconstitutional, constitutional_needs_review, ...),
+        ``unverifiable.reason`` (upstream_error / timeout / rate_limited / not_provided /
+        unsupported: a failure is never not_found), ``checks`` (detail), ``source_text`` (the
+        cited unit's text, at most 1500 chars) and ``source_url``. Statutes also carry
+        ``constitutional`` (law_constitutional_check summary); precedents carry ``hit``
+        (case_number, court, decision_date, judgment_type, precedent_id, case_name) and
+        ``overruled`` (prec_status summary). Output keys are English only.
+
+        Statutes: law_as_of(law, as_of, article) picks the version in force on as_of (staged =
+        its partial_effect.possible or partial_effect.article_scan.article_staged_enforcement_found);
+        the cited 항/호/목 is located in that version's body; quoted_numbers are compared with the
+        cited unit's text only (2년 = 이년, 20분의 1 = 1/20, 5% = 100분의 5, full-width digits and
+        commas folded), never the whole article. A 호 given without 항 that exists under several 항
+        is ambiguous. Precedents: the case number is looked up in the 판례 index (nb), compared with
+        the cited court / date / judgment type, and checked with prec_status.
+
+        Cost: the same law/article/case is fetched once per call and cached; at most 50
+        citations; after an upstream 429 the remaining citations are marked
+        unverifiable(rate_limited) without calling upstream. ``upstream_calls`` in the body.
+
+        Examples:
+            >>> citation_verdicts(citations=[{"law_name": "민법", "article": "839의2", "paragraph": 3,
+            ...                               "quoted_numbers": ["3년"]},
+            ...                              {"case_number": "94므1713", "decision_date": "1995-05-23"}])
+        """
+        from .citation_verdicts import run_citation_verdicts
+        from .constitutional import run_constitutional_check
+        from .precedent_status import _rows as _prec_rows, run_prec_status
+        from .upstream_count import run_counted
+
+        resolved_oc = resolve_oc(override_oc=oc)
+        cache = get_cache()
+
+        def as_of_fn(who: str, d: str, art: str) -> dict:
+            return law_as_of(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
+
+        def article_body(mst: str, eff: str, jo: str) -> dict:
+            res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
+                              snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON",
+                                            "mst": mst, "ef_yd": eff, "jo": jo}, sections="full")
+            if res.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
+                res = run_service(get_client=_get_client, target="law", response_type="JSON",
+                                  snake_params={"oc": resolved_oc, "target": "law", "type": "JSON",
+                                                "mst": mst, "jo": jo}, sections="full")
+            return res
+
+        def prec_lookup(form: str) -> dict:
+            # same request (and cache key) as prec_status's target lookup
+            up = map_params_to_upstream({"oc": resolved_oc, "target": "prec", "type": "JSON", "nb": form, "display": 20})
+            resp = cache.get("prec", up)
+            if resp is None:
+                resp = _get_client().get("/DRF/lawSearch.do", up, "JSON")
+                cache.put("prec", up, resp)
+            if resp.get("status") != "ok":
+                return resp
+            try:
+                body = json.loads(resp.get("raw_content") or "{}")
+            except ValueError:
+                return create_error_response(ErrorCode.UPSTREAM_ERROR, "prec 검색 응답을 해석할 수 없습니다.")
+            root = next(iter(body.values())) if isinstance(body, dict) and body else {}
+            return {"status": "ok", "rows": _prec_rows(root if isinstance(root, dict) else {})}
+
+        def prec_body(pid: str) -> dict:
+            return run_service(get_client=_get_client, target="prec", response_type="JSON",
+                               snake_params={"oc": resolved_oc, "target": "prec", "id": pid, "type": "JSON"},
+                               sections="full")
+
+        def prec_status_fn(pid: str) -> dict:
+            return run_prec_status(get_client=_get_client, oc=resolved_oc, case_number=None, prec_id=pid)
+
+        def constitutional_fn(name: str, num: int, branch: int) -> dict:
+            return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=name,
+                                            article=num, article_branch=branch)
+
+        out, n = run_counted(lambda: run_citation_verdicts(
+            citations=citations, text=text, as_of=as_of, today=_today(),
+            law_as_of=as_of_fn, fetch_article_body=article_body, prec_lookup=prec_lookup,
+            prec_body=prec_body, prec_status=prec_status_fn, constitutional_check=constitutional_fn,
+            check_constitutional=check_constitutional, check_overruling=check_overruling))
+        out["upstream_calls"] = n
+        return out
+
     # ==================== TOOL 18: detc_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
     @handle_tool_error
@@ -4250,10 +4358,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     def _result_error(result: dict, source: str) -> Optional[dict]:
         """Failure record for a non-ok run_search result (code only: no upstream text)."""
         if isinstance(result, dict) and result.get("status") != "ok":
-            return {
+            rec = {
                 "source": source,
                 "error_code": result.get("error_code") or ErrorCode.UPSTREAM_ERROR,
             }
+            if isinstance(result.get("upstream_status"), int):
+                rec["upstream_status"] = result["upstream_status"]  # e.g. 429 (citation_verdicts: rate_limited)
+            return rec
         return None
 
     def _failure_warnings(failures: list) -> list[str]:
@@ -6530,6 +6641,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                              "Version resolved but its body could not be fetched."),
                     hints=["잠시 후 다시 시도하세요", "OC 승인 및 API 신청 여부(open.law.go.kr)를 확인하세요"],
                     success=False, as_of=d, version=version, law_name=law_label, article=label,
+                    **({"upstream_status": failure["upstream_status"]}
+                       if isinstance(failure.get("upstream_status"), int) else {}),
                 )
             if art is not None:
                 out["article"] = {
@@ -8163,6 +8276,7 @@ Tool selection priority for unclear queries:
     logger.info("  - chain_law_system, cache_stats")
     logger.info("Phase 10 Tool (1):")
     logger.info("  - law_as_of (version in force on a given date)")
+    logger.info("  - citation_verdicts (app-internal citation verdicts, #65)")
     logger.info("Phase 11 Tools (11):")
     logger.info("  - oldAndNew_search, oldAndNew_service, thdCmp_search, thdCmp_service")
     logger.info("  - lsJoHstInf_search, lsHstInf_search, delHst_search, lsAbrv_search")

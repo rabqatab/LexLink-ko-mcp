@@ -153,6 +153,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "chain_amendment_track": _p("chain", "primary", "normal", 5, "대형 법령은 이력 페이지 추가로 최대 7회(건축법 6, 소득세법 7)"),
     "chain_dispute_prep": _p("chain", "primary", "normal", 8, "4개 출처, 결과가 적으면 출처마다 본문 검색 1회 추가(5~8회)"),
     "chain_law_system": _p("chain", "primary", "normal", 3, "크기 제어 없음. 측정 8건 4~154KB(4, 4, 32, 61, 80, 89, 124, 154), 중앙값 약 70KB. 업스트림 응답은 최대 3.8MB"),
+    "citation_verdicts": _p("assist", "heuristic", "normal", 20, "앱 내부 호출 전용(hidden: heuristic·호출 수로 모델 노출 조건 밖). 실측 2026-12-13 캐시 없음: 인용 1건 법령 4~15회(헌재 단서 포함), 판례 1~4회, 16건 일괄 65회(헌재·변경 확인 끄면 28회), 반복 0회. 같은 법령·조문·사건은 1회, 최대 50건, 429 이후 조회 중단"),
     "cache_stats": _p("meta", "none", "normal", 0),
 }
 
