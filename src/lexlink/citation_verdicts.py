@@ -61,9 +61,10 @@ _UNIT_RX = "|".join(re.escape(u) for u, _ in _UNITS)
 _KO_SAFE_UNITS = {"year", "month", "hour", "age"}
 # a unit syllable that starts a longer word is not a unit: 1세대, 1분기, 2주택, 3인가, 1회계연도 ...
 _UNIT_WORD_TAIL = {
-    "세": "대기금", "분": "기의야할류담배리", "주": "식택소체의주민권", "일": "부반정체방련단치시", "회": "사의계원기",
+    # never 의/부/을...: "2명의 위원", "1회의", "1주의 기간", "30일부터" are quantities
+    "세": "대기금", "분": "기야할류담배리", "주": "식택소체주민권", "일": "반정체방련단치시", "회": "사계원기",
     "개": "정시인월선별발", "인": "정가하수지원도상권", "건": "축강설물전", "원": "고인칙래장심본", "배": "상우제당분정치",
-    "명": "령의시칭확백", "초": "과본안등", "층": "간", "년": "도",
+    "명": "령시칭확백", "초": "과본안등", "층": "간", "년": "도",
 }
 
 _DIGITS = r"[0-9][0-9,]*(?:\.[0-9]+)?"
@@ -72,6 +73,12 @@ _NUM = rf"(?:{_DIGITS}(?:[십백천만억조]+(?:{_DIGITS}|[일이삼사오육�
 _FRACTION_RE = re.compile(rf"({_NUM})\s*분\s*의\s*({_NUM})")
 _SLASH_RE = re.compile(r"(?<![0-9.])([0-9]+)\s*/\s*([0-9]+)(?![0-9])")
 _QTY_RE = re.compile(rf"(?<![0-9.,])({_NUM})\s*(?:({_UNIT_RX}))")
+# old statutes write months as "N월" ("3월내", "6월이 경과"); dates were stripped before this runs
+_OLD_MONTH_RE = re.compile(r"(?<![0-9.,])([0-9]+)\s*월(?=\s*(?:이내|내|이상|이하|간|미만|초과|의|을|이|동안|마다|후|전|경과|까지|를|가|로|에|[,)]))")
+_QUOTE_HEAD_RE = re.compile(r"^(?:징역|벌금|금고|구류|자격정지|과태료)\s*")
+_QUOTE_TAIL_RE = re.compile(r"(?:\s*(?:이하|이상|미만|초과|이내))?(?:\s*의)?(?:\s*(?:징역|벌금|금고|구류|자격정지|과태료))?\s*$")
+# canonical comparison: 1년 = 12개월, 1주 = 7일
+_CANON = {"year": ("month", 12), "week": ("day", 7)}
 
 # text that holds numbers but no quantity: amendment tags, dates, statute references, unit labels
 _NOISE_RES = [
@@ -138,8 +145,13 @@ def normalize_quoted_number(text: Any) -> Optional[dict]:
     Ratios (분의, /, %) get unit 'ratio' with the value as a fraction. None if it cannot be read."""
     raw = fold_fullwidth_digits(text)
     s = raw.strip()
+    # "3년 이하의 징역", "징역 3년", "5년 이상의 징역", "100분의 50 이상" -> the number itself
+    s = _QUOTE_TAIL_RE.sub("", _QUOTE_HEAD_RE.sub("", s)).strip() or s
     if not s:
         return None
+    m = re.fullmatch(r"([0-9]+)\s*월(?:\s*(?:이내|내|간))?", s)
+    if m:
+        return _qty(Fraction(int(m.group(1))), "month", raw)
     m = re.fullmatch(rf"({_NUM})\s*분\s*의\s*({_NUM})", s)
     if m:
         den, num = parse_korean_number(m.group(1)), parse_korean_number(m.group(2))
@@ -204,12 +216,25 @@ def extract_quantities(text: str) -> list[dict]:
             found.append(_qty(v / 100, "ratio", m.group(0)))
         else:
             found.append(_qty(v, unit, m.group(0)))
+        taken.append(m.span())
+    for m in _OLD_MONTH_RE.finditer(s):
+        if any(a <= m.start() < b for a, b in taken):
+            continue
+        found.append(_qty(Fraction(int(m.group(1))), "month", m.group(0)))
     return found
+
+
+def _canon(q: dict) -> tuple:
+    """(value, unit) on a common scale: years as months, weeks as days."""
+    v = Fraction(q["value"])
+    base, factor = _CANON.get(q["unit"], (q["unit"], 1))
+    return v * factor, base
 
 
 def compare_numbers(quoted: list, unit_text: str) -> list[dict]:
     """Per quoted number: status match / mismatch (the unit has a number of the same kind but not this
-    value) / not_in_unit (no number of that kind in the cited unit) / unparsed."""
+    value; kinds compared on a common scale, 2년 = 24개월, 1주 = 7일) / not_in_unit (no number of
+    that kind in the cited unit) / unparsed."""
     have = extract_quantities(unit_text)
     out = []
     for q in quoted or []:
@@ -218,8 +243,9 @@ def compare_numbers(quoted: list, unit_text: str) -> list[dict]:
         if n is None:
             rec["status"] = "unparsed"
         else:
-            same_kind = [h for h in have if n["unit"] is None or h["unit"] == n["unit"]]
-            if any(h["value"] == n["value"] for h in same_kind):
+            qv, qu = _canon(n)
+            same_kind = [h for h in have if n["unit"] is None or _canon(h)[1] == qu]
+            if any(_canon(h)[0] == qv for h in same_kind):
                 rec["status"] = "match"
             elif same_kind:
                 rec["status"] = "mismatch"
@@ -350,7 +376,7 @@ _COURT_DATE_BEFORE_RE = re.compile(
     r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*(?:자\s*)?(?:선고\s*)?$")
 
 
-_OLD_LAW_BEFORE_RE = re.compile(r"(?:^|[\s(（「])구\s*(?:\(舊\)\s*)?$")
+_OLD_LAW_BEFORE_RE = re.compile(r"(?:(?:^|[\s「])(?:구|舊)(?:\s*[(（]舊[)）])?|[(（]\s*(?:구|舊)\s*[)）])\s*$")
 
 
 def extract_citations_from_text(text: str, known_law_names: Optional[set] = None) -> list[dict]:
@@ -646,12 +672,32 @@ def run_citation_verdicts(
            "prec_status": prec_status, "check_overruling": check_overruling,
            "format_article_number": format_article_number}
 
-    results = []
-    for idx, c in enumerate(items):
+    def guarded(fn) -> dict:
+        try:
+            return fn()
+        except CitationInputError as e:
+            return {"verdict": "unverifiable", "reasons": ["invalid_input"],
+                    "unverifiable": _unverifiable("unsupported", message=str(e)), "checks": {}}
+        except _RateLimited:
+            return {"verdict": "unverifiable", "reasons": [],
+                    "unverifiable": _unverifiable("rate_limited", message="앞선 조회가 요청 한도(429)에 걸려 이 인용은 조회하지 않았습니다."),
+                    "checks": {}}
+        except _BudgetExhausted:
+            return {"verdict": "unverifiable", "reasons": ["budget_exhausted"],
+                    "unverifiable": _unverifiable("timeout", message=f"호출당 시간 예산({budget_s:g}초)을 다 써서 조회하지 않았습니다."),
+                    "checks": {}}
+        except Exception as e:  # never let one citation fail the batch
+            return {"verdict": "unverifiable", "reasons": [],
+                    "unverifiable": {"reason": "upstream_error", "error_code": ErrorCode.INTERNAL_ERROR,
+                                     "message": f"{type(e).__name__}"},
+                    "checks": {}}
+
+    def _one(idx: int, c: Any) -> tuple[dict, dict]:
         base: dict = {"index": idx}
         if isinstance(c, dict) and c.get("id") not in (None, ""):
             base["id"] = str(c.get("id"))
-        try:
+
+        def judge() -> dict:
             if not isinstance(c, dict):
                 raise CitationInputError("각 인용은 객체(dict)여야 합니다.")
             kind = classify(c)
@@ -679,24 +725,24 @@ def run_citation_verdicts(
                                                    "judgment_type": pi["judgment_type"]}.items() if v}
                 res = _judge_precedent(pi, ctx)
                 res["checked_on"] = today
-        except CitationInputError as e:
-            res = {"verdict": "unverifiable", "reasons": ["invalid_input"],
-                   "unverifiable": _unverifiable("unsupported", message=str(e)), "checks": {}}
-        except _RateLimited:
-            res = {"verdict": "unverifiable", "reasons": [],
-                   "unverifiable": _unverifiable("rate_limited", message="앞선 조회가 요청 한도(429)에 걸려 이 인용은 조회하지 않았습니다."),
-                   "checks": {}}
-        except _BudgetExhausted:
-            res = {"verdict": "unverifiable", "reasons": ["budget_exhausted"],
-                   "unverifiable": _unverifiable("timeout", message=f"호출당 시간 예산({budget_s:g}초)을 다 써서 조회하지 않았습니다."),
-                   "checks": {}}
-        except Exception as e:  # never let one citation fail the batch
-            res = {"verdict": "unverifiable", "reasons": [],
-                   "unverifiable": {"reason": "upstream_error", "error_code": ErrorCode.INTERNAL_ERROR,
-                                    "message": f"{type(e).__name__}"},
-                   "checks": {}}
-        results.append({**base, **res})
+            return res
 
+        return base, guarded(judge)
+
+    # Phase 1: core verdicts, precedents first (an index lookup is cheap), then statutes, so one slow
+    # statute cannot starve the rest. Phase 2: the deferred 헌재 / overruling checks, in input order.
+    order = sorted(range(len(items)), key=lambda i: 0 if isinstance(items[i], dict) and items[i].get("case_number") else 1)
+    slots: dict = {}
+    for idx in order:
+        slots[idx] = _one(idx, items[idx])
+    results = []
+    for idx in range(len(items)):
+        base, res = slots[idx]
+        pending = res.pop("_deferred", None)
+        if pending is not None:
+            stamp = {k: res[k] for k in ("as_of", "checked_on") if k in res}
+            res = {**guarded(pending), **stamp}
+        results.append({**base, **res})
     by_verdict: dict = {}
     for r in results:
         by_verdict[r["verdict"]] = by_verdict.get(r["verdict"], 0) + 1
@@ -790,7 +836,9 @@ def _judge_statute(si, d, ctx) -> dict:
             return {"verdict": "not_found", "reasons": ["law_not_found"], "checks": checks,
                     "source_text": None, "source_url": None}
         if code == ErrorCode.VALIDATION_ERROR:
-            return _unverif_result([], "unsupported", r, r.get("message"), checks)
+            # inputs were validated before the call, so this is a body law_as_of could not read
+            # (a JSON/ValueError surfaces as VALIDATION_ERROR): an upstream failure
+            return _unverif_result([], "upstream_error", r, r.get("message"), checks)
         return _unverif_result([], unverifiable_reason(r), r, None, checks)
 
     law = r.get("law") or {}
@@ -905,7 +953,7 @@ def _judge_statute(si, d, ctx) -> dict:
                 flags.add("mismatch")
                 _add(reasons, "number_mismatch")
             if any(n["status"] == "not_in_unit" for n in nums):
-                flags.add("mismatch")       # the quoted number is not in the cited unit at all
+                flags.add("ambiguous")      # absent from the unit: not proven wrong (parser limits), not verified
                 _add(reasons, "number_not_in_unit")
             if any(n["status"] == "unparsed" for n in nums):
                 flags.add("ambiguous")
@@ -913,43 +961,49 @@ def _judge_statute(si, d, ctx) -> dict:
         else:
             checks["numbers"] = [{"quoted": q, "status": "unchecked"} for q in si["quoted_numbers"]]
 
-    failed_check = None
-    constitutional = None
-    if ctx["check_constitutional"] and law_name and not name_partial:
-        state = ctx["state"]
-        try:
-            if state["cc_timeout"]:
-                cr = {"status": "error", "error_code": ErrorCode.TIMEOUT,
-                      "message": "앞선 헌재 단서 조회가 시간 초과되어 건너뛰었습니다."}
-            else:
-                cr = once(("cc", law_name, num, branch), lambda: ctx["constitutional_check"](law_name, num, branch))
-                if cr.get("status") != "ok" and unverifiable_reason(cr) == "timeout":
-                    state["cc_timeout"] = True
-        except _RateLimited:
-            cr = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "upstream_status": 429}
-        except _BudgetExhausted:
-            cr = {"status": "error", "error_code": ErrorCode.TIMEOUT, "message": "budget_exhausted"}
-        constitutional = _summarize_constitutional(cr, art, unit_text, d, law_name)
-        for code in constitutional.pop("reason_codes", []):
-            _add(reasons, code)
-        if constitutional.get("status") == "error":
-            _add(reasons, "constitutional_unchecked")
-            failed_check = constitutional.get("unverifiable_reason") or "upstream_error"
-        elif constitutional.get("applies"):
-            flags.add("unconstitutional")
-            _add(reasons, "unconstitutional")
-        elif constitutional.get("ambiguous"):
-            flags.add("ambiguous")
+    def complete(run_cc: bool) -> dict:
+        """Runs the (expensive) 헌재 check, deferred to phase 2 so every citation first gets its core verdict."""
+        failed_check = None
+        constitutional = None
+        if run_cc:
+            state = ctx["state"]
+            try:
+                if state["cc_timeout"]:
+                    cr = {"status": "error", "error_code": ErrorCode.TIMEOUT,
+                          "message": "앞선 헌재 단서 조회가 시간 초과되어 건너뛰었습니다."}
+                else:
+                    cr = once(("cc", law_name, num, branch), lambda: ctx["constitutional_check"](law_name, num, branch))
+                    if cr.get("status") != "ok" and unverifiable_reason(cr) == "timeout":
+                        state["cc_timeout"] = True
+            except _RateLimited:
+                cr = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "upstream_status": 429}
+            except _BudgetExhausted:
+                cr = {"status": "error", "error_code": ErrorCode.TIMEOUT, "message": "budget_exhausted"}
+            constitutional = _summarize_constitutional(cr, art, unit_text, d, law_name)
+            for code in constitutional.pop("reason_codes", []):
+                _add(reasons, code)
+            if constitutional.get("status") == "error":
+                _add(reasons, "constitutional_unchecked")
+                failed_check = constitutional.get("unverifiable_reason") or "upstream_error"
+            elif constitutional.get("applies"):
+                flags.add("unconstitutional")
+                _add(reasons, "unconstitutional")
+            elif constitutional.get("ambiguous"):
+                flags.add("ambiguous")
 
-    out = {"verdict": decide(flags, _STATUTE_ORDER), "reasons": reasons, "checks": checks,
-           "source_text": _bounded(src), "source_url": url}
-    if constitutional is not None:
-        out["constitutional"] = constitutional
-    out = finish(out)
-    if out["verdict"] == "verified" and failed_check:
-        out["verdict"] = "unverifiable"
-        out["unverifiable"] = _unverifiable(failed_check, message="요청한 헌재 단서 확인이 실패해 판정할 수 없습니다.")
-    return out
+        out = {"verdict": decide(flags, _STATUTE_ORDER), "reasons": reasons, "checks": checks,
+               "source_text": _bounded(src), "source_url": url}
+        if constitutional is not None:
+            out["constitutional"] = constitutional
+        out = finish(out)
+        if out["verdict"] == "verified" and failed_check:
+            out["verdict"] = "unverifiable"
+            out["unverifiable"] = _unverifiable(failed_check, message="요청한 헌재 단서 확인이 실패해 판정할 수 없습니다.")
+        return out
+
+    if ctx["check_constitutional"] and law_name and not name_partial:
+        return {"_deferred": lambda: complete(True)}
+    return complete(False)
 
 
 STAGED_LAW_LEVEL_ONLY_NOTE = "이 법에는 단계 시행 부칙이 있으나 이 조문은 언급되지 않음"
@@ -1132,6 +1186,8 @@ def _judge_precedent(pi, ctx) -> dict:
             if not ok:
                 flags.add("mismatch")
                 _add(reasons, "type_mismatch")
+            elif ae and not qe:
+                _add(reasons, "en_banc_not_stated")   # info only: "판결" cited for a 전원합의체 판결
     if pi["co_keys"]:
         checks["joined_case_numbers"] = [f"{k[0] % 100:02d}{k[1]}{k[2]}" if k[0] < 2000 else f"{k[0]}{k[1]}{k[2]}"
                                          for k in pi["co_keys"]]
@@ -1157,43 +1213,49 @@ def _judge_precedent(pi, ctx) -> dict:
         else:
             checks["body"] = {"available": None, "unverifiable_reason": unverifiable_reason(body)}
 
-    failed_check = None
-    overruled = None
-    if ctx["check_overruling"] and pid:
-        if norm_court(hit["court"]) != "대법원":
-            overruled = {"status": "not_applicable", "note": "판례 변경(전원합의체)은 대법원 판결만 확인합니다."}
-        else:
-            try:
-                st = once(("prec_status", pid), lambda: ctx["prec_status"](pid))
-            except _RateLimited:
-                st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "upstream_status": 429}
-            except _BudgetExhausted:
-                st = {"status": "error", "error_code": ErrorCode.TIMEOUT}
-            except ValueError as e:   # run_prec_status could not read the case number
-                st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "message": str(e)}
-            overruled = _summarize_overruling(st)
-            s = overruled.get("status")
-            if s == "overruled_found":
-                flags.add("overruled")
-                _add(reasons, "overruled")
-            elif s == "possible_overruling_needs_review":
-                flags.add("ambiguous")
-                _add(reasons, "overruling_possible")
-            elif s == "incomplete_search":
-                flags.add("ambiguous")
-                _add(reasons, "overruling_incomplete")
-            elif s == "error":
-                _add(reasons, "overruling_unchecked")
-                failed_check = overruled.get("unverifiable_reason") or "upstream_error"
+    def complete(run_check: bool) -> dict:
+        """Runs prec_status, deferred to phase 2 like the 헌재 check."""
+        failed_check = None
+        overruled = None
+        if run_check:
+            if norm_court(hit["court"]) != "대법원":
+                overruled = {"status": "not_applicable", "note": "판례 변경(전원합의체)은 대법원 판결만 확인합니다."}
+            else:
+                try:
+                    st = once(("prec_status", pid), lambda: ctx["prec_status"](pid))
+                except _RateLimited:
+                    st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "upstream_status": 429}
+                except _BudgetExhausted:
+                    st = {"status": "error", "error_code": ErrorCode.TIMEOUT}
+                except ValueError as e:   # run_prec_status could not read the case number
+                    st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "message": str(e)}
+                overruled = _summarize_overruling(st)
+                s = overruled.get("status")
+                if s == "overruled_found":
+                    flags.add("overruled")
+                    _add(reasons, "overruled")
+                elif s == "possible_overruling_needs_review":
+                    flags.add("ambiguous")
+                    _add(reasons, "overruling_possible")
+                elif s == "incomplete_search":
+                    flags.add("ambiguous")
+                    _add(reasons, "overruling_incomplete")
+                elif s == "error":
+                    _add(reasons, "overruling_unchecked")
+                    failed_check = overruled.get("unverifiable_reason") or "upstream_error"
 
-    out = {"verdict": decide(flags, _PREC_ORDER), "reasons": reasons, "checks": checks,
-           "source_text": source_text, "source_url": PREC_URL.format(pid) if pid else None, "hit": hit}
-    if overruled is not None:
-        out["overruled"] = overruled
-    if out["verdict"] == "verified" and failed_check:
-        out["verdict"] = "unverifiable"
-        out["unverifiable"] = _unverifiable(failed_check, message="요청한 판례 변경 확인이 실패해 판정할 수 없습니다.")
-    return out
+        out = {"verdict": decide(flags, _PREC_ORDER), "reasons": reasons, "checks": checks,
+               "source_text": source_text, "source_url": PREC_URL.format(pid) if pid else None, "hit": hit}
+        if overruled is not None:
+            out["overruled"] = overruled
+        if out["verdict"] == "verified" and failed_check:
+            out["verdict"] = "unverifiable"
+            out["unverifiable"] = _unverifiable(failed_check, message="요청한 판례 변경 확인이 실패해 판정할 수 없습니다.")
+        return out
+
+    if ctx["check_overruling"] and pid and norm_court(hit["court"]) == "대법원":
+        return {"_deferred": lambda: complete(True)}
+    return complete(bool(ctx["check_overruling"] and pid))
 
 
 def _hit(row: dict, court: Optional[str] = None) -> dict:

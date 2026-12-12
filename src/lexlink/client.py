@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .upstream_count import count_upstream_call
+from .upstream_count import count_upstream_call, current_deadline
 from .oc_context import oc_source, secret_ocs
 from .errors import ErrorCode, create_error_response, get_http_error_hints
 
@@ -529,9 +529,33 @@ class LawAPIClient:
         self.client = httpx.Client(timeout=timeout, follow_redirects=True)
 
     def _get(self, url: str, **kwargs) -> httpx.Response:
-        """One counted HTTP GET to law.go.kr (per-tool-call count for the request log)."""
+        """One counted HTTP GET to law.go.kr (per-tool-call count for the request log).
+
+        httpx timeouts are per phase (a body trickling in small reads never times out), so the
+        body is streamed against a real total deadline: ``self.timeout`` seconds, or less when the
+        calling tool set a context deadline (``upstream_count.set_deadline``). Past it the request
+        ends with ``httpx.TimeoutException`` (-> TIMEOUT)."""
         count_upstream_call()
-        return self.client.get(url, **kwargs)
+        cap = kwargs.pop("timeout", None)
+        cap = self.timeout if cap is None else min(self.timeout, cap)
+        now = time.monotonic()
+        deadline = now + cap
+        ctx_deadline = current_deadline()
+        if ctx_deadline is not None:
+            deadline = min(deadline, ctx_deadline)
+        if deadline - now <= 0:
+            raise httpx.TimeoutException("LexLink deadline reached before the request")
+        timeout = httpx.Timeout(max(0.1, deadline - now))
+        with self.client.stream("GET", url, timeout=timeout, **kwargs) as r:
+            chunks = []
+            for chunk in r.iter_bytes():   # decoded bytes; the encoding headers are dropped below
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("LexLink total deadline exceeded while reading the body",
+                                            request=r.request)
+            headers = [(k, v) for k, v in r.headers.multi_items()
+                       if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
+            return httpx.Response(r.status_code, headers=headers, content=b"".join(chunks), request=r.request)
 
     def build_url(self, endpoint: str, params: dict) -> str:
         """

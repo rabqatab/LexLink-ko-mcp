@@ -2361,8 +2361,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         1500 chars), ``source_url``; statutes add ``constitutional``, precedents ``hit`` and
         ``overruled``. English keys only. A law name that is neither the official name nor a
         registered abbreviation is never verified/deleted/not_found (ambiguous + name_partial).
-        quoted_numbers are compared with the cited unit only; a quoted number absent from it is a
-        mismatch. A requested check that fails never yields verified.
+        quoted_numbers are compared with the cited unit only (2년 = 24개월, 1주 = 7일, old "3월내" =
+        3개월): another value of the same kind is a mismatch, a number absent from the unit is
+        ambiguous. A requested check that fails never yields verified.
 
         Args:
             citations: Up to 50 structured keys. Statute {law_name or law_id, article ("839의2"),
@@ -2377,14 +2378,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Returns:
             status ok (also when some citations hit 429/timeouts: they are unverifiable), citations,
             by_verdict, upstream_calls (whole batch; one tools/call), rate_limited / budget_exhausted
-            flags. Same law/article/case fetched once per call; after a 429 nothing more is sent;
-            45-second budget per call.
+            flags. Same law/article/case fetched once per call; after a 429 nothing more is sent.
+            45-second budget per call: every upstream request is capped at the remaining budget
+            (body included); precedents and core lookups run before the 헌재/overruling checks.
 
         Examples:
             >>> citation_verdicts(citations=[{"law_name": "민법", "article": "839의2", "paragraph": 3, "quoted_numbers": ["3년"]}])
         """
         from .citation_verdicts import run_citation_verdicts
-        from .constitutional import run_constitutional_check
+        from .constitutional import MAX_SCAN_LIMIT, run_constitutional_check
         from .precedent_status import _rows as _prec_rows, run_prec_status
         from .upstream_count import run_counted
 
@@ -2432,15 +2434,27 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return run_prec_status(get_client=_get_client, oc=resolved_oc, case_number=None, prec_id=pid)
 
         def constitutional_fn(name: str, num: int, branch: int) -> dict:
+            # max_scan at the cap (12): fewer incomplete_search results (they make a citation ambiguous)
             return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=name,
-                                            article=num, article_branch=branch)
+                                            article=num, article_branch=branch, max_scan=MAX_SCAN_LIMIT)
 
-        out, n = run_counted(lambda: run_citation_verdicts(
-            citations=citations, text=text, as_of=as_of, today=_today(),
-            law_as_of=as_of_fn, fetch_article_body=article_body, prec_lookup=prec_lookup,
-            prec_body=prec_body, prec_status=prec_status_fn, constitutional_check=constitutional_fn,
-            check_constitutional=check_constitutional, check_overruling=check_overruling,
-            resolve_alias=get_resolver().resolve, known_law_names=get_resolver().known_names()))
+        import time as _time
+        from .citation_verdicts import BUDGET_S
+        from .upstream_count import reset_deadline, set_deadline
+
+        # every law.go.kr request of this call (law_as_of, 헌재, prec_status included) is capped at the
+        # remaining budget by LawAPIClient, so the call ends near BUDGET_S even with a trickling body
+        deadline_token = set_deadline(_time.monotonic() + BUDGET_S)
+        try:
+            out, n = run_counted(lambda: run_citation_verdicts(
+                citations=citations, text=text, as_of=as_of, today=_today(),
+                law_as_of=as_of_fn, fetch_article_body=article_body, prec_lookup=prec_lookup,
+                prec_body=prec_body, prec_status=prec_status_fn, constitutional_check=constitutional_fn,
+                check_constitutional=check_constitutional, check_overruling=check_overruling,
+                resolve_alias=get_resolver().resolve, known_law_names=get_resolver().known_names(),
+                budget_s=BUDGET_S))
+        finally:
+            reset_deadline(deadline_token)
         out["upstream_calls"] = n
         return out
 
@@ -4595,6 +4609,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if err:
                     return _upstream_failure_response(law_name, err)
                 raw_rows = law_rows(lid_result)
+                if not raw_rows and not _search_body_valid(lid_result, response_type):
+                    # an unreadable history page is an upstream failure, not "no versions"
+                    return _upstream_failure_response(law_name, {"source": "eflaw 연혁 조회 (응답 해석 불가)",
+                                                                 "error_code": ErrorCode.UPSTREAM_ERROR})
                 fetched.extend(r for r in raw_rows if r.get("법령ID") == law_id)
                 raw_count += len(raw_rows)
                 _, total = _items_from_result(lid_result, response_type)

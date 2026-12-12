@@ -93,3 +93,21 @@ def run_counted(fn):
         if outer is not None:
             outer[0] += n
     return result, n
+
+
+# Optional absolute deadline (time.monotonic()) for every law.go.kr request in this context: a tool
+# with a time budget (citation_verdicts) sets it, and LawAPIClient caps each request's total time
+# (connect + the whole body, not only per-read) at the remaining budget.
+_deadline: ContextVar[Optional[float]] = ContextVar("lexlink_upstream_deadline", default=None)
+
+
+def set_deadline(deadline: Optional[float]) -> Any:
+    return _deadline.set(deadline)
+
+
+def reset_deadline(token: Any) -> None:
+    _deadline.reset(token)
+
+
+def current_deadline() -> Optional[float]:
+    return _deadline.get()

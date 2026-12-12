@@ -112,9 +112,9 @@ def test_regression_set_verdicts(tool):
     assert r["s2"]["source_text"].startswith("6. 기타 혼인을 계속하기 어려운 중대한 사유")
 
     # "5년" against 제5호 (3년) is a mismatch; against 제6호 (no number at all) it is not in the unit:
-    # also a mismatch (the quoted number is not what the cited unit says)
+    # not proven wrong, not verified either -> ambiguous
     assert r["s3"]["verdict"] == "mismatch" and r["s3"]["checks"]["numbers"][0]["unit_numbers"] == ["3년"]
-    assert r["s4"]["verdict"] == "mismatch" and r["s4"]["reasons"] == ["number_not_in_unit"]
+    assert r["s4"]["verdict"] == "ambiguous" and r["s4"]["reasons"] == ["number_not_in_unit"]
 
     # 민법 제1112조 제4호: deleted 2024-09-20 (the 2020헌가4 decision predates that amendment)
     assert r["s5"]["verdict"] == "deleted" and "deleted" in r["s5"]["reasons"]
@@ -163,7 +163,7 @@ def test_regression_set_verdicts(tool):
     # nonexistent case number
     assert r["p3"]["verdict"] == "not_found" and r["p3"]["reasons"] == ["case_not_found"]
 
-    assert out["by_verdict"] == {"mismatch": 4, "verified": 2, "deleted": 1, "not_found": 2, "ambiguous": 1,
+    assert out["by_verdict"] == {"mismatch": 3, "verified": 2, "deleted": 1, "not_found": 2, "ambiguous": 2,
                                  "unconstitutional": 1, "overruled": 1}
     assert out["upstream_calls"] == len(ReplayClient.calls) == len(RECORDED)
     assert not _korean_keys(out)
@@ -181,7 +181,7 @@ def test_same_article_fetched_once_for_several_units(tool):
     out = tool(citations=[CITES[1], CITES[2], CITES[3]], check_constitutional=False)
     bodies = [p for e, p in ReplayClient.calls if e == "/DRF/lawService.do" and p.get("JO") == "084000"]
     assert len(bodies) == 1
-    assert [c["verdict"] for c in out["citations"]] == ["verified", "mismatch", "mismatch"]
+    assert [c["verdict"] for c in out["citations"]] == ["verified", "mismatch", "ambiguous"]
 
 
 # ---- failures are never not_found -----------------------------------------------------------
@@ -206,10 +206,11 @@ def test_timeout_and_rate_limit(tool):
                                            "upstream_status": 429} if p.get("query") == "민법" else None)
     out = tool(citations=[CITES[1], CITES[6], CITES[11]])
     vs = [(c["verdict"], c.get("unverifiable", {}).get("reason")) for c in out["citations"]]
-    assert vs == [("unverifiable", "rate_limited")] * 3
+    # precedents run first (phase 1), so the case lookup is done before the statute hits the 429
+    assert vs == [("unverifiable", "rate_limited")] * 2 + [("not_found", None)]
     assert out["status"] == "ok"          # a 429 never fails the whole call
     assert out["rate_limited"] is True
-    assert len(ReplayClient.calls) == 1   # nothing else is sent after the 429
+    assert len(ReplayClient.calls) == 2   # nb lookup + the 429; nothing else is sent after the 429
 
 
 def test_unknown_law_is_not_found(tool):
@@ -406,12 +407,15 @@ def test_m1_text_extraction_requires_known_or_bracketed_names():
 
 def test_m2_m3_quoted_numbers():
     body = _body("민법", _unit(1, "x", "제1조(x) 3년 이내에 15일 동안"))
+    days = _body("민법", _unit(2, "y", "제2조(y) 15일 동안"))
     out, _ = _run([{"law_name": "민법", "article": 1, "quoted_numbers": ["3개월"]},
-                   {"law_name": "민법", "article": 1, "quoted_numbers": ["15개월"]},
+                   {"law_name": "민법", "article": 2, "quoted_numbers": ["15개월"]},
                    {"law_name": "민법", "article": 1, "quoted_numbers": ["2년 6개월"]},
-                   {"law_name": "민법", "article": 1, "quoted_numbers": ["삼년", "15일"]}], _ok("민법"), body)
+                   {"law_name": "민법", "article": 1, "quoted_numbers": ["삼년", "15일"]}], _ok("민법"),
+                  lambda jo: days if jo == "000200" else body)
     v = [(c["verdict"], c["reasons"]) for c in out["citations"]]
-    assert v == [("mismatch", ["number_not_in_unit"]), ("mismatch", ["number_not_in_unit"]),
+    # 3개월 vs 3년 (= 36개월): same kind, other value; 15개월 vs 15일: not in the unit (ambiguous)
+    assert v == [("mismatch", ["number_mismatch"]), ("ambiguous", ["number_not_in_unit"]),
                  ("ambiguous", ["number_unparsed"]), ("verified", [])]
 
 
@@ -427,9 +431,10 @@ def test_m4_malformed_bodies_are_upstream_errors():
     # law not found only from the specific LAW_NOT_FOUND condition
     lnf = {"status": "error", "error_code": "VALIDATION_ERROR", "message": "x", "reason": "LAW_NOT_FOUND"}
     assert _run([{"law_name": "없는법", "article": 1}], lnf)[0]["citations"][0]["verdict"] == "not_found"
+    # inputs are validated first, so any other VALIDATION_ERROR (e.g. a JSON/ValueError) is upstream
     other = {"status": "error", "error_code": "VALIDATION_ERROR", "message": "x"}
     c = _run([{"law_name": "민법", "article": 1}], other)[0]["citations"][0]
-    assert c["verdict"] == "unverifiable" and c["unverifiable"]["reason"] == "unsupported"
+    assert c["verdict"] == "unverifiable" and c["unverifiable"]["reason"] == "upstream_error"
     internal = {"status": "error", "error_code": "INTERNAL_ERROR", "message": "x"}
     c = _run([{"law_name": "민법", "article": 1}], internal)[0]["citations"][0]
     assert c["verdict"] == "unverifiable" and c["unverifiable"]["reason"] == "upstream_error"
@@ -548,3 +553,96 @@ def test_deleted_article_with_unit_is_deleted_and_budget():
 def test_quantity_word_boundaries():
     assert cv.extract_quantities("1세대 1주택자가 1분기에 2회계연도") == []
     assert cv.normalize_quoted_number("이십일") == {"value": "20", "unit": "day", "text": "이십일"}
+
+
+# ---- re-review N1 and should-fixes --------------------------------------------------------------
+
+def _nums(quoted, text):
+    return [n["status"] for n in cv.compare_numbers(quoted, text)]
+
+
+def test_n1a_old_statute_months():
+    # 민법 제1019조 제1항 (old wording): "3월내"
+    t1019 = "①상속인은 상속개시있음을 안 날로부터 3월내에 단순승인이나 한정승인 또는 포기를 할 수 있다."
+    assert _nums(["3개월", "3월", "석 달"], t1019) == ["match", "match", "unparsed"]
+    assert _nums(["6개월"], t1019) == ["mismatch"]
+    # 민법 제841조: "6월, 그 사유있은 날로부터 2년"
+    t841 = "부정으로 인한 이혼청구권은 다른 일방이 안 날로부터 6월, 그 사유있은 날로부터 2년을 경과한 때에는 이를 행사하지 못한다."
+    assert _nums(["6개월", "2년", "24개월"], t841) == ["match", "match", "match"]
+    # a date is not a period
+    assert _nums(["7개월"], "2021년 7월 1일부터 시행한다. 매년 3월 31일까지") == ["not_in_unit"]
+
+
+def test_n1b_unit_followed_by_particles():
+    text = "2명의 위원을 두고, 1회의 회의는 1주의 기간 동안, 30일부터 효력이 있다"
+    got = {(q["value"], q["unit"]) for q in cv.extract_quantities(text)}
+    assert {("2", "person"), ("1", "count"), ("1", "week"), ("30", "day")} <= got
+    assert _nums(["2명", "30일", "7일"], text) == ["match", "match", "match"]   # 1주 = 7일
+
+
+def test_n1c_canonical_units():
+    assert _nums(["24개월", "2년"], "2년 이내") == ["match", "match"]
+    assert _nums(["12개월"], "1년간") == ["match"]
+    assert _nums(["7일", "14일"], "1주 이내") == ["match", "mismatch"]
+
+
+def test_penalty_phrasing_and_old_law_prefixes():
+    for q in ("3년 이하의 징역", "징역 3년", "3년 이하", "3년의"):
+        assert cv.normalize_quoted_number(q)["value"] == "3", q
+    assert cv.normalize_quoted_number("5년 이상의 징역") == {"value": "5", "unit": "year", "text": "5년 이상의 징역"}
+    assert cv.normalize_quoted_number("100분의 50 이상")["value"] == "1/2"
+    assert cv.normalize_quoted_number("12시간")["unit"] == "hour"
+    known = {"민법"}
+    for t in ("(구) 민법 제840조", "舊 민법 제840조", "구 민법 제840조", "구(舊) 민법 제840조", "（구）민법 제840조"):
+        assert cv.extract_citations_from_text(t, known) == [], t
+    assert len(cv.extract_citations_from_text("민법 제840조", known)) == 1
+
+
+def test_en_banc_not_stated_is_info_only():
+    rows = [{"사건번호": "2013므2250", "법원명": "대법원", "선고일자": "2014.07.16", "판례일련번호": "1",
+             "판결유형": "전원합의체 판결"}]
+    c = _run([{"case_number": "2013므2250", "judgment_type": "판결"}], None, prec_rows=rows)[0]["citations"][0]
+    assert c["verdict"] == "verified" and c["reasons"] == ["en_banc_not_stated"]
+
+
+def test_two_phases_precedents_first_and_deferred_checks():
+    order = []
+    rows = [{"사건번호": "94므1713", "법원명": "대법원", "선고일자": "1995.05.23", "판례일련번호": "1", "판결유형": "판결"}]
+    cv.run_citation_verdicts(
+        citations=[{"law_name": "민법", "article": 840, "item": 1}, {"case_number": "94므1713"}],
+        text=None, as_of=None, today=TODAY,
+        law_as_of=lambda *a: order.append("law_as_of") or _ok("민법"),
+        fetch_article_body=lambda *a: MINBEOP_840,
+        prec_lookup=lambda f: order.append("nb") or {"status": "ok", "rows": rows},
+        prec_body=lambda pid: {"status": "error", "error_code": "NOT_FOUND"},
+        prec_status=lambda pid: order.append("prec_status") or {"status": "ok", "overruling_status": "x"},
+        constitutional_check=lambda *a: order.append("cc") or NO_CC)
+    assert order == ["nb", "law_as_of", "cc", "prec_status"]
+
+
+def test_client_total_deadline_caps_a_trickling_body():
+    import time as _t
+    import httpx
+    from lexlink.client import LawAPIClient
+    from lexlink import upstream_count as uc
+
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(50):
+                _t.sleep(0.02)
+                yield b"x"
+
+    def handler(request):
+        return httpx.Response(200, stream=Trickle(), request=request)
+
+    c = LawAPIClient(base_url="http://law.test", timeout=60)
+    c.client = httpx.Client(transport=httpx.MockTransport(handler))
+    token = uc.set_deadline(_t.monotonic() + 0.2)
+    try:
+        t0 = _t.monotonic()
+        out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")
+        assert out["error_code"] == "TIMEOUT" and _t.monotonic() - t0 < 0.6
+        out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")   # deadline already past
+        assert out["error_code"] == "TIMEOUT"
+    finally:
+        uc.reset_deadline(token)
