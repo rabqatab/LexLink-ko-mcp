@@ -455,7 +455,7 @@ def test_get_article_with_citations_prompt_carries_branch(server):
     assert '"35의5"' in text and "제35조의5" in text
     assert "article: 35, article_branch: 5" in text
     plain = _prompt_text(server, "get-article-with-citations", law_name="건축법", article_number=3)
-    assert "article: 3, article_branch: 0" in plain and '"000300"' in plain
+    assert "article: 3, article_branch: 0" in plain and '"3"' in plain
 
 
 @pytest.mark.unit
