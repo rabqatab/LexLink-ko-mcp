@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `prec_search`: `jo` (참조법령) filter was a silent no-op, and 가지조문 returned 0 (issue #66)
+- Measured live 2026-12-13 (`lawSearch.do?target=prec`): `JO` filters only when no `query` is sent. With any `query`, even `*`, the upstream ignores `JO` and reads the query as a law name (`JO="민법 제840조"` + `query="*"` -> all 176,256 rows; `JO` alone -> 367). LexLink always sent `query="*"`, so `jo` never filtered. It now omits `query` when `jo` is given and `query` is `*`. With a keyword `query` the upstream cannot AND the two; the result carries a `warnings` entry saying `jo` was not applied.
+- A 가지조문 in `jo` ("민법 제839조의2", "민법 839조의2", "제839조의2") returns 0 upstream although 200+ rows cite it; a space after 의 ("민법 제839조의 2") works (203 rows). LexLink sends that form, records `filters_applied.jo` {requested, sent, branch_article, match} and a `notes` entry, and drops a trailing 항/호/목 (it turns the 가지 form back into 0 rows). The upstream matches tokens, not the exact article (e.g. 상법 제542조의 8 also returned rows that cite 제542조의6), so rows can cite another article: the note says to check 참조조문 via `prec_service` or cross-check with `query='"제839조의2"', search=2`. A 0-row result gets a `hints` entry. Live after: 민법 제839조의2 203, 제1008조의2 65, 제840조 367 (was 176,256 for 제840조 through LexLink, 0 for the 가지조문 directly).
+- Plain article references and bare law names are sent unchanged.
+
 #### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
 - Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
 - New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
@@ -762,6 +767,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `prec_search`: `jo`(참조법령) 필터가 조용히 무시되던 문제와 가지조문 0건 (이슈 #66)
+- 2026-12-13 라이브 실측(`lawSearch.do?target=prec`): `JO`는 `query`를 보내지 않을 때만 적용됩니다. `query`가 있으면(`*`도) 업스트림은 `JO`를 무시하고 query를 법령명으로 읽습니다(`JO="민법 제840조"`+`query="*"` -> 전체 176,256건, `JO`만 -> 367건). LexLink는 항상 `query="*"`를 보내 `jo`가 걸러 주지 않았습니다. 이제 `jo`가 있고 `query`가 `*`이면 query를 보내지 않습니다. 키워드 `query`와는 업스트림이 AND 검색을 못 하므로 `warnings`에 `jo`가 적용되지 않았다고 적습니다.
+- `jo`의 가지조문("민법 제839조의2", "민법 839조의2", "제839조의2")은 200건 넘게 인용되는데도 업스트림이 0건을 돌려줍니다. 의 뒤에 공백을 둔 "민법 제839조의 2"는 203건입니다. LexLink가 이 형태로 보내고 `filters_applied.jo`{requested, sent, branch_article, match}와 `notes`를 남기며, 뒤에 붙은 항·호·목은(가지조문과 함께면 0건이 되어) 보내지 않습니다. 업스트림은 정확한 조문이 아니라 토큰으로 일치시키므로(상법 제542조의 8이 제542조의6만 인용한 판결도 돌려줌) 다른 조문을 인용한 행이 섞일 수 있습니다. 노트가 `prec_service`의 참조조문 확인 또는 `query='"제839조의2"', search=2` 교차 확인을 안내하고, 0건이면 `hints`가 붙습니다. 라이브 수정 후: 민법 제839조의2 203건, 제1008조의2 65건, 제840조 367건(수정 전 LexLink 경유 제840조는 176,256건, 가지조문 직접 호출은 0건).
+- 일반 조문 참조와 법령명만 있는 값은 그대로 보냅니다.
 
 #### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
 - 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.

@@ -958,7 +958,7 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=lnkOrg&org=3270000&type=JSO
 | page | int | 검색 결과 페이지 (default=1) |
 | org | string | 법원종류 (대법원:400201, 하위법원:400202) |
 | curt | string | 법원명 (대법원, 서울고등법원 등) |
-| JO | string | 참조법령명 (형법, 민법 등) |
+| JO | string | 참조법령명 (형법, 민법 등), "민법 제840조"처럼 조문까지 가능. **`query`를 함께 보내면(`*` 포함) 업스트림은 JO를 무시하고 query를 참조법령명으로 읽는다**(2026-12-13 실측: JO="민법 제840조"+query="*" 176,256건, JO만 367건). LexLink는 `jo`가 있고 `query="*"`이면 query를 보내지 않는다. 가지조문은 "민법 제839조의2"가 0건이고 "민법 제839조의 2"(의 뒤 공백)가 203건(`제839조`와 같은 토큰 일치, 정확 일치 아님, 뒤에 `제1항`을 붙이면 0건)이라 LexLink가 공백 형태로 바꿔 보내고 `notes`·`filters_applied.jo`에 적는다 |
 | gana | string | 사전식 검색 |
 | sort | string | 정렬옵션 (기본: ddes) |
 | date | int | 선고일자 |

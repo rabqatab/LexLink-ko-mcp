@@ -315,3 +315,43 @@ def service_date_warnings(response: dict) -> list:
         return out
     except Exception:
         return []
+
+
+# --- 참조법령(jo) with a 가지조문 (제N조의M), issue #66 ---------------------------------------------
+# Measured live 2026-12-13 (lawSearch.do target=prec): JO="민법 제840조" -> 367 rows, but JO="민법 제839조의2"
+# (also "839조의2", "제839조의2", "민법제839조의2") -> 0 rows although 200+ rows cite it. The upstream
+# tokenises the string: "제839조의 2" (a space after 의) matches (203 rows), "제839조" matches the same rows.
+# The suffix is a loose token match, not an exact article filter (e.g. 상법 제542조의 8 also returned rows that
+# cite 제542조의6 only), and a trailing "제1항"/"제3호" turns the 가지 form back into 0 rows.
+_BRANCH_JO_RE = re.compile(
+    r"^\s*(?P<law>[^\d]*?)\s*(?:제\s*)?(?P<n>\d+)\s*조\s*의\s*(?P<m>\d+)\s*(?P<rest>.*?)\s*$")
+
+
+def normalize_branch_ref_jo(jo: Optional[str]) -> tuple:
+    """(upstream_jo, info) for a 참조법령 value that names a 가지조문; (jo, None) otherwise.
+
+    ``info`` = {requested, sent, article, dropped}; ``dropped`` is a trailing 항/호/목 text that
+    the upstream turns into 0 rows together with a 가지조문.
+    """
+    if not jo or not isinstance(jo, str):
+        return jo, None
+    m = _BRANCH_JO_RE.match(jo.translate(str.maketrans("０１２３４５６７８９", "0123456789")))
+    if not m:
+        return jo, None
+    law = m.group("law").strip()
+    article = f"제{int(m.group('n'))}조의{int(m.group('m'))}"
+    sent = f"{law} 제{int(m.group('n'))}조의 {int(m.group('m'))}".strip()
+    return sent, {"requested": jo, "sent": sent, "article": article, "law": law, "dropped": m.group("rest") or None}
+
+
+def branch_ref_notes(info: dict) -> list:
+    msgs = [
+        f"참조법령 jo={info['requested']!r}은 가지조문({info['article']})입니다. 업스트림은 'JO=제N조의M' 형태를 항상 0건으로 "
+        f"처리하므로(2026-12-13 실측) {info['sent']!r}로 바꿔 보냈습니다. 업스트림의 조문 필터는 정확 일치가 아니라 "
+        f"토큰 일치라서 다른 가지조문(예: 제N조의다른번호)이나 같은 법의 다른 조문을 인용한 판결이 섞일 수 있습니다. "
+        f"참조조문에 {info['article']}가 있는지는 prec_service의 참조조문으로 확인하거나, "
+        f"query='\"{info['article']}\"', search=2(본문 전문검색)로 교차 확인하세요",
+    ]
+    if info.get("dropped"):
+        msgs.append(f"jo 끝의 {info['dropped']!r}(항·호·목)는 가지조문과 함께 보내면 업스트림이 0건을 돌려주므로 보내지 않았습니다")
+    return msgs

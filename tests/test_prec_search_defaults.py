@@ -313,3 +313,61 @@ def test_constitutional_note_follows_applied_search(tool):
     explicit = tool("prec_search", query="2013헌바1", search=1)
     note = next(n for n in explicit["notes"] if "detc_search" in n)
     assert "search=1" in note and "search=2" not in note
+
+
+# --- 참조법령 jo with a 가지조문 (issue #66) ---------------------------------------------------
+
+@pytest.mark.unit
+@pytest.mark.parametrize("given,sent", [
+    ("민법 제839조의2", "민법 제839조의 2"),
+    ("민법 839조의2", "민법 제839조의 2"),
+    ("민법제839조의2", "민법 제839조의 2"),
+    ("제839조의2", "제839조의 2"),
+    ("상법 제542조의８", "상법 제542조의 8"),
+])
+def test_branch_article_jo_is_normalized(tool, given, sent):
+    out = tool("prec_search", query="*", jo=given)
+    assert Rec.calls[-1]["JO"] == sent
+    assert out["filters_applied"]["jo"]["sent"] == sent
+    assert out["filters_applied"]["jo"]["branch_article"].startswith("제")
+    assert any("가지조문" in n for n in out["notes"])
+
+
+@pytest.mark.unit
+def test_branch_article_jo_drops_trailing_hang(tool):
+    out = tool("prec_search", query="*", jo="민법 제839조의2 제1항")
+    assert Rec.calls[-1]["JO"] == "민법 제839조의 2"
+    assert any("제1항" in n for n in out["notes"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("jo", ["민법 제840조", "민법", "민법 제840조 제3호", "형법"])
+def test_plain_jo_is_unchanged(tool, jo):
+    out = tool("prec_search", query="*", jo=jo)
+    assert Rec.calls[-1]["JO"] == jo
+    assert "jo" not in (out.get("filters_applied") or {})
+    assert not any("가지조문" in n for n in out.get("notes", []))
+
+
+@pytest.mark.unit
+def test_branch_article_zero_rows_gives_hint(tool):
+    Rec.rows = []
+    out = tool("prec_search", query="*", jo="민법 제839조의2")
+    assert out["status"] == "ok"
+    assert any("search=2" in h for h in out["hints"])
+
+
+@pytest.mark.unit
+def test_jo_filter_sends_no_query(tool):
+    # upstream ignores JO whenever a query (even "*") is sent
+    tool("prec_search", jo="민법 제840조")
+    assert "query" not in Rec.calls[-1] and Rec.calls[-1]["JO"] == "민법 제840조"
+    tool("prec_search", query="*")
+    assert Rec.calls[-1].get("query") == "*"
+
+
+@pytest.mark.unit
+def test_jo_with_keyword_query_warns(tool):
+    out = tool("prec_search", query="재산분할", jo="민법 제839조의2")
+    assert Rec.calls[-1]["query"] == "재산분할"
+    assert any("query가 있으면 적용되지 않습니다" in w for w in out["warnings"])

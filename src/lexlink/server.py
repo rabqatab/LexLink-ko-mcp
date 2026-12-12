@@ -1970,7 +1970,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             sort: Sort order - "lasc"|"ldes"|"dasc"|"ddes"|"nasc"|"ndes" (a sort disables the relevance re-ranking)
             org: Court type code (400201=Supreme Court, 400202=lower courts)
             curt: Court name (대법원, 서울고등법원, etc.)
-            jo: Referenced law name (형법, 민법, etc.)
+            jo: Referenced law name (형법, 민법, etc.), optionally with an article ("민법 제840조"). A 가지조문
+                ("민법 제839조의2") is sent as "민법 제839조의 2" (the plain form returns 0 upstream); the upstream matches
+                it by token, not exactly, so rows may cite another article (see `notes`, `filters_applied.jo`)
             gana: Dictionary search (ga, na, da, ...)
             date: Decision date (YYYYMMDD). The upstream ignores `date`, so it is sent as
                 prnc_yd=D~D and echoed in `filters_applied`; combining it with a different prnc_yd is an error.
@@ -2015,6 +2017,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             prnc_yd = validate_date_range(prnc_yd, "prnc_yd")
         prnc_yd, date_applied = guards.resolve_date_filter("prec", date, prnc_yd)
         nb = guards.normalize_case_number(nb)
+        jo_sent, branch_jo = prec_extras.normalize_branch_ref_jo(jo)
         ct = prec_extras.normalize_case_type(case_type)
         type = type.strip().upper() if isinstance(type, str) and type.strip().upper() in ("JSON", "XML", "HTML") else type
         if ct and type != "JSON":
@@ -2041,7 +2044,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if sort: snake_params["sort"] = sort
         if org: snake_params["org"] = org
         if curt: snake_params["curt"] = curt
-        if jo: snake_params["jo"] = jo
+        if jo:
+            snake_params["jo"] = jo_sent
+            if query == "*":
+                # measured 2026-12-13: with any `query` (even "*") the upstream ignores JO and reads the query as a
+                # 참조법령 name (JO="민법 제840조" + query="*" -> all 176,256 rows; JO alone -> 367). JO filters only
+                # when no query is sent at all.
+                snake_params.pop("query", None)
         if gana: snake_params["gana"] = gana
         if prnc_yd: snake_params["prnc_yd"] = prnc_yd
         if nb: snake_params["nb"] = nb
@@ -2058,6 +2067,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         guards.attach_filters_applied(response, date_applied)
         guards.check_nb_exactness(response, nb)
         if isinstance(response, dict) and response.get("status") == "ok":
+            if jo and query != "*":
+                guards.add_warnings(response, f"jo={jo!r}는 query가 있으면 적용되지 않습니다: 업스트림은 query가 있을 때 JO를 무시하고 "
+                                    "query를 참조법령명으로 읽습니다(JO와 키워드 query의 AND 검색은 없음). "
+                                    "참조법령으로 거르려면 query를 비우거나 \"*\"로 두고, 키워드는 결과 판결에서 따로 확인하세요")
+            if branch_jo:
+                guards.attach_filters_applied(response, {"jo": {
+                    "requested": branch_jo["requested"], "sent": branch_jo["sent"], "branch_article": branch_jo["article"],
+                    "match": "upstream token match, not exact (superset possible)"}})
+                guards.add_notes(response, *prec_extras.branch_ref_notes(branch_jo))
+                if not _ranked_prec_count(response):
+                    response["hints"] = list(response.get("hints") or []) + [
+                        f"0건: 업스트림 참조법령 필터는 가지조문({branch_jo['article']})을 정확히 찾지 못합니다. "
+                        f"query='\"{branch_jo['article']}\"', search=2 로 본문 검색하거나 jo를 법령명만({branch_jo['law'] or '법령명'}) 주세요"]
             if search:
                 response["search_applied"] = {
                     "search": search, "scope": {1: "사건명", 2: "본문 전문검색", 3: "참조판례"}[search],
