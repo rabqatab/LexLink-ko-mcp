@@ -172,7 +172,7 @@ def test_partial_name_is_not_resolved(as_of):
     exact = as_of(law_name=T, as_of="20200101")
     assert exact["name_match"] == "exact"
     part = as_of(law_name="테스", as_of="20200101")
-    assert part["status"] == "error" and part["error_code"] == "LAW_NOT_FOUND"
+    assert part["status"] == "error" and part["error_code"] == "VALIDATION_ERROR" and part["reason"] == "LAW_NOT_FOUND"
     assert any(T in h for h in part["hints"]) and part["candidates"][0]["law_name"] == T
     assert as_of(law_name="9999", as_of="20200101")["name_match"] == "id"
 

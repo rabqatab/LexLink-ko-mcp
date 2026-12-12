@@ -25,6 +25,7 @@ EXACT = [
 SUB = [_row("004949", "주택법 시행령", "6001", "20250101", "20241201", "9003", "일부개정", "현행", "대통령령")]
 ABBR = [dict(_row("002222", "자본시장과 금융투자업에 관한 법률", "7001", "20250101", "20241201", "9004",
                   "일부개정", "현행"), 법령약칭명="자본시장법")]
+CIVIL = [_row("001706", "민법", "9001", "20200101", "20191201", "9101", "일부개정", "현행")]  # seeded in _law_cache
 NEARBY = [_row("003333", "공영주택관리법", "8001", "20250101", "20241201", "9005", "제정", "현행")]
 
 
@@ -63,10 +64,10 @@ def tools(monkeypatch):
     from lexlink.cache import get_cache
     get_cache().invalidate()
     # history rows for the fake housing law (LID filter) come from the base fake's ROWS: extend it
-    BASE_ROWS.extend(EXACT + SUB + ABBR + NEARBY)
+    BASE_ROWS.extend(EXACT + SUB + ABBR + NEARBY + CIVIL)
     server = server_mod.create_server()
     yield lambda name: server._tool_manager.get_tool(name).fn
-    for r in EXACT + SUB + ABBR + NEARBY:
+    for r in EXACT + SUB + ABBR + NEARBY + CIVIL:
         BASE_ROWS.remove(r)
 
 
@@ -120,16 +121,16 @@ def test_abbreviation_is_accepted_with_warning(tools):
     assert out["status"] == "ok", out
     assert out["law"]["law_id"] == "002222"
     assert out["name_match"] == "exact"
-    assert any("법령약칭명" in w for w in out.get("warnings", []))
+    assert any("약칭" in c for c in out["caveats"]) and out["history_complete"] is True
 
 
 def test_unknown_name_is_law_not_found_with_candidate(tools):
     out = tools("law_as_of")(law_name="공영주택", as_of="20230101")
-    assert out["status"] == "error" and out["error_code"] == "LAW_NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
     assert out["candidates"] and out["candidates"][0]["law_id"]
     assert "가장 가까운 후보" in out["hints"][0]
     out = tools("law_as_of")(law_name="없는XYZ법", as_of="20230101")
-    assert out["error_code"] == "LAW_NOT_FOUND" and out["candidates"] == []
+    assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND" and out["candidates"] == []
 
 
 def test_exact_name_search_count_unchanged(tools):
@@ -156,4 +157,30 @@ def test_other_tools_resolve_exact_not_containment(tools, name, kwargs):
 def test_other_tools_law_not_found(tools, name):
     kw = {"law_name": "공영주택", **({"article": 1} if name == "simplify_article" else {})}
     out = tools(name)(**kw)
-    assert out["status"] == "error" and out["error_code"] == "LAW_NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
+
+
+def test_seeded_law_resolves_by_id_without_name_search(tools):
+    out = tools("law_amendment_summary")(law_name="민법", date_from="20100101")
+    assert out["status"] == "ok" and out["law_id"] == "001706"
+    assert searches() == []  # no name search at all, only the LID history query
+
+
+def test_seeded_name_with_quotes_and_spaces(tools):
+    out = tools("law_amendment_summary")(law_name="「 민법 」", date_from="20100101")
+    assert out["status"] == "ok" and out["law_id"] == "001706" and searches() == []
+
+
+def test_law_as_of_keeps_name_search_for_same_name_info(tools):
+    out = tools("law_as_of")(law_name="민법", as_of="20230101")
+    assert out["status"] == "ok" and out["law"]["law_id"] == "001706" and len(searches()) == 1
+
+
+def test_cache_miss_for_stale_id_falls_back_to_search(tools):
+    # an unknown id for the cached name (history empty) must not end in an error: fall back to the search
+    import lexlink.server as sm
+    BASE_ROWS[:] = [r for r in BASE_ROWS if r not in CIVIL]
+    out = tools("law_amendment_summary")(law_name="민법", date_from="20100101")
+    assert out["status"] == "error" and out["reason"] == "LAW_NOT_FOUND"
+    assert len(searches()) >= 1
+    BASE_ROWS.extend(CIVIL)

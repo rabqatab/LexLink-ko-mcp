@@ -41,11 +41,6 @@ class ErrorCode:
     ARTICLE_NOT_FOUND = "ARTICLE_NOT_FOUND"
     """The requested article (jo) is not present in the upstream response."""
 
-    LAW_NOT_FOUND = "LAW_NOT_FOUND"
-    """A law name resolved to no law: no row's 법령명한글 (or 법령약칭명) equals it after
-    normalization. Never a containment match; ``hints`` and ``candidates`` carry the closest
-    names with their 법령ID."""
-
     ARTICLE_UNIT_AMBIGUOUS = "ARTICLE_UNIT_AMBIGUOUS"
     """A ho (호) was requested without hang but exists under several 항: pass hang."""
 

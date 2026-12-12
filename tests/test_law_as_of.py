@@ -289,9 +289,9 @@ def test_law_by_id(as_of):
     assert not any(p.get("query") for e, p in FakeClient.calls)
 
 
-def test_unknown_law_is_law_not_found(as_of):
+def test_unknown_law_is_validation_error_with_reason(as_of):
     out = as_of(law_name="없는법령", as_of="20150101")
-    assert out["status"] == "error" and out["error_code"] == "LAW_NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
 
 
 # ------------------------------------------------------------------ output content
@@ -381,7 +381,7 @@ def test_unsubscribed_eflaw_falls_back_to_law_target(as_of, monkeypatch):
 def test_tool_registered_and_docs_point_to_it(as_of):
     server = server_mod.create_server()
     tools = {t.name: t for t in server._tool_manager.list_tools()}
-    assert len(tools) == 68 and "law_as_of" in tools
+    assert len(tools) == 70 and "law_as_of" in tools
     for name in ("eflaw_search", "eflaw_service", "eflaw_josub"):
         assert "law_as_of" in tools[name].description
     assert "law_as_of" in server.instructions

@@ -10,7 +10,7 @@
 
 ## LexLink 도구 목록
 
-도구 68개, 프롬프트 9개, 리소스 2개. 아래 표는 서버의 `list_tools()`에서 생성했습니다(필수 인자, 선택 인자와 기본값). 모든 도구는 선택 인자 `oc`를 받지만 HTTP 모드에서는 무시됩니다. 같은 모양으로 직접 확인하려면 [DEVELOPMENT.md](DEVELOPMENT.md#adding-a-tool)의 스니펫을 쓰세요.
+도구 70개, 프롬프트 9개, 리소스 2개. 아래 표는 서버의 `list_tools()`에서 생성했습니다(필수 인자, 선택 인자와 기본값). 모든 도구는 선택 인자 `oc`를 받지만 HTTP 모드에서는 무시됩니다. 같은 모양으로 직접 확인하려면 [DEVELOPMENT.md](DEVELOPMENT.md#adding-a-tool)의 스니펫을 쓰세요.
 
 ### 법령 (Laws)
 
@@ -102,6 +102,7 @@
 이 11개 도구의 공통 동작 (2026-10-31 라이브 측정):
 
 - **잘못된 인자는 호출 전에 `VALIDATION_ERROR`.** 업스트림은 존재하지 않는 날짜(`20261301`), 알 수 없는 코드(`knd=99`, `dicKndCd=999999`), 필수 날짜 누락을 조용히 0건으로 응답합니다. 0건이 "변경 없음"으로 읽히지 않도록 날짜는 달력상 실제 날짜인지, 코드는 허용 목록인지 확인하고, `lsJoHstInf_search`/`lsHstInf_search`는 날짜 없이 호출할 수 없습니다.
+- **법령명은 정확히 일치해야 합니다(이슈 #78).** `law_as_of`, `law_amendment_summary`, `chain_amendment_track`, `simplify_article`, `chain_law_system`은 법령명(공백··/ㆍ·「」·따옴표 무시)이 법령명한글과 같은 법령만 고릅니다. 이름 검색 첫 쪽(100행, 연혁 포함)에 없으면 현행만 다시 검색(`nw=3`)합니다. 약칭(법령약칭명·등록 약칭)은 안내와 함께 허용합니다. 그 밖에는 포함 일치로 다른 법령을 고르지 않고 `VALIDATION_ERROR` + `reason: LAW_NOT_FOUND`(`hints`와 `candidates`에 가장 가까운 법령명·법령ID; `law_info`/`upcoming_changes`는 `NOT_FOUND`)를 돌려줍니다. `law_as_of`의 `name_match: partial`은 더 이상 나오지 않습니다.
 - **목록은 항상 리스트.** 업스트림은 한 건이면 객체, 없으면 키 생략으로 응답합니다. `ranked_data.<목록키>`(`oldAndNew`, `thdCmp`, `law`, `licbyl`, `lstrm`)는 항상 리스트이고, 0건은 `status: ok` + `warning: "no_results"`입니다. `lsJoHstInf_search`의 `조문정보.jo`도 항상 리스트입니다. 행의 `id`는 `rank`로 바뀝니다.
 - **마지막 페이지 너머:** `lsJoHstInf_search`, `lsHstInf_search`, `delHst_search`는 업스트림이 `totalCnt: 0`으로 응답하므로, 실제 전체 건수를 다시 조회해 `warning: "page_out_of_range"`로 알립니다(0건과 구분).
 - **존재하지 않는 id**는 `NOT_FOUND`: `oldAndNew_service`, `thdCmp_service`, `lstrm_service`. `oldAndNew_service`는 "ID가 없음"과 "신구법이 없는 개정본"을 업스트림이 구분하지 않습니다.
@@ -133,6 +134,8 @@
 | `simplify_article` | law_name, article | article_branch=0, type=JSON |
 | `law_amendment_summary` | law_name | date_from=20100101, date_to, type=JSON, date_basis=announced |
 | `article_amendment_diff` | mst_old, mst_new, article | article_branch=0, type=JSON |
+| `law_info` | law_name 또는 id 또는 mst | reason_offset=0, reason_max_chars=3000 |
+| `upcoming_changes` | 공포됐으나 아직 시행되지 않은 개정(`시행일자` > 오늘(Asia/Seoul), 시행일 빠른 순), **개정본(MST)당 한 항목**. `law_amendment_summary`와 같은 이력 조회(eflaw, 법령ID 필터, nw=1,2,3)에서 고른다. 항목: `mst`, `effective_dates`(오늘 이후 시행일자 전부; 단계 시행이면 여러 개), `effective_date`(가장 빠른 것), `date`(공포일), `announcement_no`, `type`, `days_until_effective`. 이미 현행인 MST에 이후 단계가 남았으면 `partially_in_force: true`와 `already_effective_dates`. `total_upcoming`은 개정본 수. `article`을 주면 각 개정본을 **공포일자·공포번호 기준 바로 앞 개정본**과 `article_amendment_diff` 로직으로 비교해 `article_diff {has_changes, summary, changes(최대 20줄, 줄당 400자), old_text/new_text(버전당 2500자, 전체 12000자; `*_chars`는 원래 길이, `truncated`/`note`)}`를 붙인다. 최대 3개 개정본만 비교하고 나머지는 `note`. 공포일·번호가 같거나 시행일 순서가 공포 순서와 어긋나면 `article_diff.skipped`(`ambiguous_promulgation_order`/`inconsistent_order`). 이름이 정확히(또는 약칭으로) 일치하지 않으면 다른 법령 대신 `NOT_FOUND`(약칭이면 `warnings: resolved_name_differs`). 한계: 법령 단위 시행일자만 쓴다. 부칙이 조문별 시행일을 따로 정한 경우는 계산하지 않으니 `law_as_of(article=...)`로 확인한다. 아직 공포되지 않은 개정안은 업스트림에 없다. 없으면 `warning: no_upcoming`. 업스트림 호출 최대 11회(이름 검색 1~2 + 이력 3쪽 + 비교 6) |
 
 ### 체인 · 운영 (Chains, ops)
 
@@ -153,7 +156,7 @@
 | 구분 | 도구 수 | 비고 |
 |---|---|---|
 | 업스트림 API를 그대로 감싼 도구 | 54 | 신규 11개(`oldAndNew_*`, `thdCmp_*`, `lsJoHstInf_search`, `lsHstInf_search`, `delHst_search`, `lsAbrv_search`, `licbyl_search`, `lstrm_*`) 포함. `committee_*`(위원회 12개), `cgm_expc_*`(부처 39개), `special_decc_*`(심판원 4개)는 인자로 대상을 고르는 도구 |
-| LexLink 파생 도구 | 14 | `prec_status`, `law_constitutional_check`, `law_as_of`, `article_citation`, `check_precedent_odds`, `legal_resolver`, `simplify_article`, `law_amendment_summary`, `article_amendment_diff`, `chain_*` 4개, `cache_stats` |
+| LexLink 파생 도구 | 16 | `prec_status`, `law_constitutional_check`, `law_as_of`, `article_citation`, `check_precedent_odds`, `legal_resolver`, `simplify_article`, `law_amendment_summary`, `article_amendment_diff`, `law_info`, `upcoming_changes`, `chain_*` 4개, `cache_stats` |
 
 업스트림 카탈로그 195종 중 이 도구들이 다루지 않는 API는 각 절에 `NOT IMPLEMENTED`로 표시했습니다.
 
@@ -218,6 +221,8 @@ for t in asyncio.run(create_server().list_tools()):
 | `law_constitutional_check` | 헌법재판소 위헌·헌법불합치 **단서**. `law_as_of`는 시행일 데이터만 보므로 위헌결정으로 효력을 잃은 조문(형법 제241조 2015-02-26)을 감지하지 못한다. 법령명을 공식 명칭으로 확인하고(`law_search`: 정확한 이름 → 법령약칭명, 약칭 `가족관계등록법`도 됨; 확인 못 하면 `VALIDATION_ERROR`이며 깨끗한 결과로 처리하지 않음; `민법`과 `민법 시행령`은 구분), `detc_search query='"법령명 제N조"' search=2`(따옴표 구문, 1쪽 100건, 최신순)에서 후보를 모은다: ① **사건명에 법령명과 해당 조문이 있는** 결정(`관세법 제241조`, `군형법`, `제241조의2`, `민법 시행령`은 제외) ② 사건명에 법령명만 있는 결정(`민법 제1112조 등 위헌제청`이 제1118조를 판단할 수 있음) 중 **주문이나 심판대상조문에 그 조문이 있는** 것. `detc_service`로 `전문`의 `주문`을 읽고 위헌 / 헌법불합치 / 한정위헌 / 합헌 / 각하 / 기각으로 분류한다. 주문은 조문 앞 문맥으로 문장 안에서 나눈다(`제1조는 합헌이나 제2조는 위헌`, `제269조 제1항, 제270조 제1항 … 헌법에 합치되지 아니한다`). 조문을 지목하지 못한 위헌·헌법불합치 주문은 `adverse`가 아니라 `needs_review`다. `decision_status`: `adverse_decision_found` / `needs_review` / `incomplete_search`(목록이 잘렸거나 `max_scan`을 넘어 읽지 못했거나 본문이 없는 후보) / `no_adverse_decision_in_searched_set`(완전하게 읽은 경우만). 사건명만으로 찾던 이전 방식은 형법 제270조(2017헌바127, 사건명 `형법 제269조 제1항 등`), 민법 제1118조(2020헌가4, `민법 제1112조 등`), 민법 제815조(2018헌바115, `민법 제809조 제1항 등`), `가족관계등록법`(약칭이라 0건; 2015헌마924)을 모두 놓쳤고, 지금은 이 4개와 형법 제241조, 민법 제847조·제809조·제844조(총 8개)에서 모두 해당 위헌·헌법불합치 결정을 찾는다(재현율 8/8, 읽은 결정 1~8건). 따옴표 구문 목록과 따옴표 없는 목록은 7개 조문에서 사건명 일치가 같아 따옴표 없는 목록은 쓰지 않는다. 확인한 조문: 형법 제241조(2009헌바17 위헌 2015-02-26, 2007헌가17 합헌 2008-10-30, 나머지 각하), 민법 제847조 제1항(95헌가14 헌법불합치 1997-03-27, 2012헌바357 합헌 2015-03-26), 민법 제809조(95헌가6 헌법불합치 1997-07-16, 2018헌바115 합헌 2022-10-27이며 같은 주문의 제815조 제2호는 헌법불합치로 제809조와 구분됨), 민법 제844조(2013헌마623 헌법불합치 2015-04-30). `in_force`는 바꾸지 않으며 효력 시점(형벌조항 소급효), 헌법불합치의 잠정적용·개선입법 시한, 이후 개정은 계산하지 않는다. 현행 조문은 결정 이후 개정되었을 수 있다(헌법불합치에 따른 개선입법, 위헌 조문의 삭제 등)는 `caveats`에 적고 `law_as_of`/`law_amendment_summary` 확인을 안내한다. 사건명에 법령명이 없는 결정, 구법 명칭으로만 쓰인 결정은 놓칠 수 있고, 결과 없음은 위헌 판단이 없었다는 뜻이 아니다. 업스트림 호출: 법령명 확인 1 + 검색 1 + 결정 본문 `max_scan`(기본 8, 최대 12) |
 | `law_amendment_summary` | 법령의 개정 이력. `date_from`/`date_to`는 기본으로 공포일 기준, `date_basis="effective"`면 시행일 기준(`date_from` 당시 시행 중이던 개정본 포함) |
 | `article_amendment_diff` | 두 MST의 한 조문(항/호/목 포함)을 줄 단위로 비교 |
+| `law_info` | 한 개정본의 소관부처, 연락부서·전화, 제개정구분, 공포번호·일자, 시행일자, **제개정이유**. 업스트림(`lawService.do`, target=law)은 `JO` 없이 법령 전체를 요청할 때만 최상위 `제개정이유`를 주므로(민법 약 1.2MB) 법령 전체를 읽고 위 필드만 돌려준다(조문 제외). 이유는 `reason_max_chars`(200~20000, 기본 3000)자씩 `reason_excerpt`로 나오고 `reason_chars`(전체 길이), `reason_truncated`, `reason_next_offset`(다음 `reason_offset`)을 함께 준다. `law_name`/`id`는 현행본, `mst`는 그 개정본(시행예정 포함). 제정·폐지 등 이유가 없으면 `reason_available: false`. `타법개정`·`타법폐지`는 이유가 이 법이 아니라 고친 다른 법률의 것일 수 있다(`reason_note`). 연락부서가 여럿이면 `contact_depts`에 모두, `contact_dept`/`phone`은 첫째. 기존 도구의 응답은 바꾸지 않았다. 업스트림 호출 최대 3회(`law_name`: 이름 검색 1~2 + 본문 1, `id` 2회, `mst` 1회). 이름이 정확히(또는 약칭으로) 일치하는 법령이 없으면 다른 법령 대신 `NOT_FOUND`. `reason_applies_to_this_law`는 타법개정·타법폐지에서 false. 식별자를 여럿 주면 mst > id > law_name 순이고 `conflicting_identifiers` 경고 |
+| `upcoming_changes` | 공포됐으나 아직 시행되지 않은 개정(`시행일자` > 오늘, 오래된 순). `law_amendment_summary`와 같은 이력 조회(eflaw, 법령ID 필터, nw=1,2,3)에서 고르므로 업스트림 `현행연혁코드`가 `시행예정`인 행과 같은 집합이다. 각 항목에 `mst`, `effective_date`, `date`(공포일), `announcement_no`, `type`, `days_until_effective`. `article`을 주면 시행예정 버전마다 바로 앞 버전(현행 또는 앞선 시행예정)과 그 조문을 `article_amendment_diff` 로직으로 비교해 `article_diff {has_changes, summary, changes, old_text, new_text}`를 붙인다(최대 5건). 한계: 법령 단위 시행일자만 쓴다. 부칙이 조문별 시행일을 따로 정한 경우는 계산하지 않으니 `law_as_of(article=...)`로 확인한다. 아직 공포되지 않은 개정안은 업스트림에 없다. 없으면 `warning: no_upcoming` |
 | `check_precedent_odds` | 판례의 주문만으로 결과를 분류한 분포. 라벨: 파기환송, 파기자판, 파기, 상고기각, 항소기각, 항고기각, 원판결변경, 일부인용, 인용, 기각, 각하, 취소, 무죄, 유죄, 공소기각, 불명. 승소율이 아님(`outcome_note`). 본문이 없는 판례는 건너뛰고 `unavailable_cases`로 보고. 질의의 핵심 단어(흔한 단어 제외)가 사건명·판시사항·판결요지에 있는 판례만 `representative_cases`와 통계에 집계하고 나머지는 결과 없이 `uncounted_cases`에 둠. 집계가 없거나 비교할 단어가 없으면 통계를 비우고 `low_relevance:` 경고, 3건 미만은 `small_sample`, 모두 불명이면 `outcome_unclear:`. `sample`/`statistics_note`가 표본을 밝히며 승소 확률이 아님. 본문 조회는 `type`과 무관하게 JSON/XML로 함 |
 | `legal_resolver` | 상황 설명에서 법령, 판례, 해석례, 인용을 한 번에 조회. 인용 실패는 `warnings`. 각 조문에 `matched_query_terms`/`low_relevance`/`upstream_rank`: 질의의 핵심 단어가 법령명·조문제목·본문에 하나도 없다는 참고 표시(`relevance_basis: term_overlap`, 양방향 오류 가능, 관련성 판단 아님). 순서를 바꾸거나 조회를 건너뛰지 않으며 인용은 항상 1순위 조문에 실행. 판례는 질의 단어로 먼저 검색(`search_basis: situation_terms`)하고 3건 미만이면 법령명으로 검색(`law_name`); 법령명으로만 찾고 사건명에 질의 단어가 없으면 `relevance_unverified: true`. 사건번호 중복 제거. 어디에도 없는 질의 단어는 `query_terms_not_found` |
 | `simplify_article` | 조문(항/호/목 포함) 원문만 반환. 본문은 쉽게 바꾸지 않고(`text_simplified: false`, `simplified_text`는 `original_text`와 같음) 용어 해설도 주지 않음(`term_glossary`는 항상 빈 목록, `glossary_status: withheld`). 용어 조회를 하지 않음 |
