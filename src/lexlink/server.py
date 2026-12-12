@@ -5968,7 +5968,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D and returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
+        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D. Returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
 
         law.go.kr has no "in force on D" query: its ef_yd arguments are a 시행일 range
         filter (search) or a revision selector that must equal one of an MST's own 시행일
