@@ -166,3 +166,52 @@ def test_narrowed_unit_reflected(tool, t):
     items = r["article"]["paragraphs"][0]["items"]
     assert [i["label"] for i in items] == ["제6호"]
     assert r["article"]["unit"] == "제6호" and "제6호" in r["statement"] and "호 1개" in r["statement"]
+
+
+@pytest.mark.unit
+def test_effective_date_is_version_date_and_article_date_separate():
+    raw = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법", "시행일자": "20270812", "공포번호": "123", "공포일자": "20260811"},
+                              "조문": {"조문단위": {"조문번호": "2", "조문시행일자": "20261112", "조문내용": "제2조(정의) 본문"}}}}, ensure_ascii=False)
+    s = build_article_struct(raw, "JSON")
+    assert s["article"]["effective_date"] == "2027-08-12" and s["article"]["text_effective_date"] == "2026-11-12"
+    assert "2027-08-12 시행" in s["statement"]
+    assert s["source_url"].endswith("/%EC%A0%9C2%EC%A1%B0")   # no mst given: the current-law article link
+    v = build_article_struct(raw, "JSON", mst="288701", ef_yd="20270812")
+    assert v["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
+    assert "source_url_note" not in v
+    m = build_article_struct(raw, "JSON", mst="288701")
+    assert m["source_url"].endswith("efYd=20270812") and "article.effective_date" in m["source_url_note"]
+    assert "source_url_note" not in build_article_struct(raw, "JSON")   # falls back to the version 시행일자
+
+
+@pytest.mark.unit
+def test_mok_branch_label():
+    raw = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"}, "조문": {"조문단위": {"조문번호": "1", "조문내용": "제1조", "항": {"호": {"호번호": "1.", "호내용": "1. a", "목": [{"목번호": "가의2.", "목내용": "가의2. x"}, {"목번호": "나.", "목내용": "나. y"}]}}}}}}, ensure_ascii=False)
+    subs = build_article_struct(raw, "JSON")["article"]["paragraphs"][0]["items"][0]["subitems"]
+    assert [m["label"] for m in subs] == ["가목의2", "나목"]
+
+
+@pytest.mark.unit
+def test_truncated_view_gets_note_instead_of_silent_absence(monkeypatch):
+    class C(_Client):
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "x", "upstream_type": "JSON", "truncated": True,
+                    "raw_content": json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"}, "조문": {"조문단위": {"조문번호": "9", "조문내용": "제9조"}}}})}
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    get_cache().invalidate()
+    srv = server_mod.create_server()
+    r = srv._tool_manager.get_tool("law_service").fn(id="001706", jo=840)
+    assert "article" not in r and any("not built" in n for n in r["notes"])
+    get_cache().invalidate()
+
+
+@pytest.mark.unit
+def test_tool_links_requested_revision(tool):
+    r = tool("eflaw_josub", mst="288701", ef_yd="20270812", jo=840)
+    assert r["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
+    r = tool("law_josub", id="001706", mst="288701", jo=840)   # id wins upstream: current law
+    assert "lsInfoP" not in r["source_url"]
+    r = tool("law_service", mst="288701", jo=840)
+    assert r["source_url"].startswith("https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=") and "source_url_note" in r
+    assert "source_url_note" not in tool("eflaw_josub", mst="288701", ef_yd="20270812", jo=840)

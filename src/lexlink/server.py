@@ -532,7 +532,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         )
 
     def _attach_article_struct(result: dict, response_type: str, jo_code, hang_c=None, ho_c=None,
-                               mok_c=None) -> dict:
+                               mok_c=None, mst=None, ef_yd=None) -> dict:
         """Additive (#64): statement / article / deleted_units / source_url for an article response.
         Never changes an existing field and never fails the call; skipped for errors, HTML,
         a page that does not hold the requested article and anything that does not parse as one article. Built from the final
@@ -551,11 +551,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if state == "filtered" and new_raw:
                     data = json.loads(new_raw)
             struct = build_article_struct(None, response_type, unit_label=unit_label, data=data,
-                                          jo_code=jo_code)
+                                          jo_code=jo_code, mst=mst, ef_yd=ef_yd)
         except Exception:
             logger.debug("article struct skipped", exc_info=True)
             return result
         if not struct:
+            if data is not None and (result.get("truncated") or result.get("next_offset") is not None):
+                note = ("statement/article not built: this size-limited view (sections/offset/max_chars) does not hold the "
+                        "whole requested article; call without sections to get it (크기 제한 응답에는 요청 조문 전체가 없어 구조화 필드를 만들지 못했습니다)")
+                return {**result, "notes": list(result.get("notes") or []) + [note]}
             return result
         return {**result, **struct}
 
@@ -1013,7 +1017,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _attach_article_struct(result, type, jo)
+        return _attach_article_struct(result, type, jo, mst=(None if id else mst), ef_yd=ef_yd)
 
     # ==================== TOOL 4: law_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1106,7 +1110,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _attach_article_struct(result, type, jo)
+        return _attach_article_struct(result, type, jo, mst=(None if id else mst))
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1195,7 +1199,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             get_client=_get_client, target=snake_params["target"],
             snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
             response_type=type))
-        return _attach_article_struct(result, type, jo, hang, ho, mok)
+        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst), ef_yd=ef_yd)
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1270,7 +1274,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             get_client=_get_client, target=snake_params["target"],
             snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
             response_type=type))
-        return _attach_article_struct(result, type, jo, hang, ho, mok)
+        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst))
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -2003,7 +2007,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             sort: Sort order - "lasc"|"ldes"|"dasc"|"ddes"|"nasc"|"ndes" (a sort disables the relevance re-ranking)
             org: Court type code (400201=Supreme Court, 400202=lower courts)
             curt: Court name (대법원, 서울고등법원, etc.)
-            jo: Referenced law name (형법, 민법, etc.)
+            jo: Referenced law name (형법, 민법, etc.), optionally with an article ("민법 제840조"). A 가지조문
+                ("민법 제839조의2") is sent as "민법 제839조의 2" (the plain form returns 0 upstream); the upstream matches
+                it by token, not exactly, so rows may cite another article (see `notes`, `filters_applied.jo`)
             gana: Dictionary search (ga, na, da, ...)
             date: Decision date (YYYYMMDD). The upstream ignores `date`, so it is sent as
                 prnc_yd=D~D and echoed in `filters_applied`; combining it with a different prnc_yd is an error.
@@ -2060,6 +2066,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if routed_nb:
                 nb = guards.normalize_case_number(routed_nb)
                 query = "*"
+        jo_sent, jo_info = prec_extras.normalize_ref_jo(jo)
+        if query != "*":
+            jo_sent = jo  # upstream ignores JO when a query is sent: do not rewrite it (decided after nb routing)
         constitutional_hint = (not nb and search in (None, 1) and prec_extras.is_constitutional_case_number(query))
         search_defaulted = False
         if search is None and query != "*":
@@ -2074,7 +2083,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if sort: snake_params["sort"] = sort
         if org: snake_params["org"] = org
         if curt: snake_params["curt"] = curt
-        if jo: snake_params["jo"] = jo
+        if jo:
+            snake_params["jo"] = jo_sent
+            if query == "*":
+                # measured 2026-12-13: with any `query` (even "*") the upstream ignores JO and reads the query as a
+                # 참조법령 name (JO="민법 제840조" + query="*" -> all 176,256 rows; JO alone -> 367). JO filters only
+                # when no query is sent at all.
+                snake_params.pop("query", None)
         if gana: snake_params["gana"] = gana
         if prnc_yd: snake_params["prnc_yd"] = prnc_yd
         if nb: snake_params["nb"] = nb
@@ -2091,6 +2106,29 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         guards.attach_filters_applied(response, date_applied)
         guards.check_nb_exactness(response, nb)
         if isinstance(response, dict) and response.get("status") == "ok":
+            if jo:
+                applied = query == "*"
+                # applied = sent upstream (not "matched"); the upstream filter is a token match
+                fa = {"requested": jo, "sent": jo_sent if applied else None, "applied": applied,
+                      "branch_article": jo_info["article"] if applied and jo_info and jo_info["branch"] else None,
+                      "match": "upstream token match, not exact (superset possible)" if applied and jo_info else None}
+                guards.attach_filters_applied(response, {"jo": fa})
+                if not applied:
+                    guards.add_warnings(response, f"jo={jo!r}는 적용되지 않았습니다: 업스트림은 query가 있으면 JO를 무시하고 query를 참조법령명으로 "
+                                        "읽습니다(JO와 키워드 query의 AND 검색은 없음). 키워드를 빼고(query 비움 또는 \"*\") jo만 쓰거나, "
+                                        "query='\"제N조\"', search=2 처럼 따옴표 조문 구문으로 본문 검색하세요")
+                else:
+                    if jo_info:
+                        guards.add_notes(response, *prec_extras.ref_jo_notes(jo_info))
+                    if not _ranked_prec_count(response):
+                        if jo_info:
+                            art = f"{jo_info['law']} {jo_info['article']}".strip()
+                            hint = (f"0건: jo는 '법령명 제N조' 형태만 안정적으로 걸러집니다. 항·호를 빼고 jo={art!r}로 다시 시도하거나, "
+                                    f"query='\"{jo_info['article']}\"', search=2 로 본문 검색하세요")
+                        else:
+                            hint = (f"0건: jo={jo!r}에 해당하는 참조법령이 없습니다. 법령명을 공식 명칭(예: '민법', '근로기준법')으로 "
+                                    "쓰고 약칭·띄어쓰기를 확인하세요")
+                        response["hints"] = list(response.get("hints") or []) + [hint]
             if search:
                 response["search_applied"] = {
                     "search": search, "scope": {1: "사건명", 2: "본문 전문검색", 3: "참조판례"}[search],
@@ -2130,6 +2168,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         sections: Optional[str] = None,
         offset: Optional[int] = None,
         max_chars: Optional[int] = None,
+        check_overruled: bool = False,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
@@ -2159,6 +2198,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             Size fields (summary, brief, paged results): `full_chars` (all text), `full_body_chars` (판례내용),
                 `full_opinions` (absent: no separate opinions; object: counts and `chars` after the majority
                 end; null: mentioned but not mappable) - all in characters, not bytes.
+            check_overruled: Default false (response unchanged, no extra upstream calls). When true, runs the
+                `prec_status` scan for this precedent and adds `overruled_check` {verdict (overruled_found /
+                possible_overruling_needs_review / not_found_in_scan / incomplete_search / unknown /
+                unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
+                id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
+                same keys in every outcome. 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
+                is not "never overruled". On a failed check the precedent is still returned with verdict
+                "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -2195,7 +2242,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                           summary_required_fields=["판시사항", "판결요지"],
                           body_fields=["판시사항", "판결요지", "판례내용"])
         out = guards.add_notes(dict(response), guards.LM_NOT_SENT_NOTE if lm else None)
-        return guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        out = guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        if check_overruled and out.get("status") == "ok" and not offset:
+            from .precedent_status import run_overruled_check
+            out["overruled_check"] = run_overruled_check(get_client=_get_client, oc=resolved_oc, prec_id=id)
+        return out
 
     # ==================== prec_status (precedent citator) ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -4313,7 +4364,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from ._helpers import ToolValidationError, slim_enabled
     from .as_of import (
         normalize_as_of, build_candidates, select_as_of, describe, day_before, is_repeal,
-        is_deleted_article, bupchik_units, scan_bupchik, expired_unknown,
+        is_deleted_article, bupchik_units, scan_bupchik, transitional_provisions, unit_key, scan_is_complete, _int, expired_unknown,
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date,
     )
@@ -6100,12 +6151,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         period_after: Annotated[Optional[Union[str, int]], Field(description=(
             "기간 조회 이어받기(선택, as_of_end와 함께). 직전 응답 period.next_cursor(시행일 YYYYMMDD)를 그대로 넣으면 "
             "그 시행일 이후의 개정본부터 이어서 반환. Continue a truncated period query."))] = None,
+        include_transitional: Annotated[bool, Field(description=(
+            "article과 함께: 기준일 이후 공포된 개정의 부칙 중 이 조문을 언급한 적용례·경과조치를 "
+            "transitional_provisions로 추가(업스트림 호출 +1회, 기본 false). partial_effect에는 영향 없음."))] = False,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
         """
-        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D and returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
+        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D. Returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
 
         law.go.kr has no "in force on D" query: its ef_yd arguments are a 시행일 range
         filter (search) or a revision selector that must equal one of an MST's own 시행일
@@ -6120,6 +6174,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             article_branch: Branch number when article is a plain number (3 for 제N조의3)
             as_of_end: Optional end of a period; returns every revision in force between as_of and as_of_end
             period_after: Optional cursor (period.next_cursor of a truncated response) to continue a period query
+            include_transitional: With article: add transitional_provisions (적용례·경과조치 of later amendments' 부칙
+                that name the article; +1 upstream call). Default false; partial_effect is unaffected
             oc: Optional OC override
             type: "JSON" (default) or "XML"
 
@@ -6693,27 +6749,97 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 else:
                     # article-level staged enforcement lives in 부칙 only (no separate eflaw row)
                     staged_checked, staged, settled = False, [], []
+                    own_units, scan_complete = None, False
                     try:
                         full = run_service(
                             get_client=_get_client, target="eflaw", response_type=fmt,
                             snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
                                           "mst": mst, "ef_yd": eff}, sections="full")
                         if full.get("status") == "ok":
+                            own_units = bupchik_units(parse_law_payload(full.get("raw_content", ""), fmt))
                             staged_all = scan_bupchik(
-                                bupchik_units(parse_law_payload(full.get("raw_content", ""), fmt)),
+                                own_units,
                                 wanted[0], wanted[1], d,
                                 own=(chosen["row"].get("공포일자", ""), chosen["row"].get("공포번호", "")))
                             staged = [m_ for m_ in staged_all if not m_.get("settled_unresolved")]
                             settled = [m_ for m_ in staged_all if m_.get("settled_unresolved")]
                             staged_checked = True
+                            scan_complete = scan_is_complete(own_units, staged_all)
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
+                    # opt-in, additive: 적용례·경과조치 of later amendments that name this article
+                    # (never feeds partial_effect / in_force; computed after the scan above)
+                    if include_transitional:
+                        try:
+                            if own_units is None:
+                                raise RuntimeError("chosen version's 부칙 unavailable")
+                            latest_c = cands[-1]
+                            if latest_c["mst"] == mst:
+                                later_units = []
+                            else:
+                                lfull = run_service(
+                                    get_client=_get_client, target="eflaw", response_type=fmt,
+                                    snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
+                                                  "mst": latest_c["mst"], "ef_yd": latest_c["effective_date"]},
+                                    sections="full")
+                                if lfull.get("status") != "ok":
+                                    raise RuntimeError("later 부칙 unavailable")
+                                later_units = bupchik_units(parse_law_payload(lfull.get("raw_content", ""), fmt))
+                            trans = transitional_provisions(
+                                later_units, wanted[0], wanted[1], own_keys={unit_key(u_) for u_ in own_units})
+                            numbering_doubt = any(
+                                w_.get("code") in ("ARTICLE_MISSING_BUT_PRESENT_IN_NEIGHBOURS",
+                                                   "ARTICLE_DIFFERS_FROM_INVERTED_VERSION") for w_ in data_warnings)
+                            if numbering_doubt and trans:
+                                out["transitional_provisions"] = []
+                                out["transitional_total"] = len(trans)
+                                out["transitional_truncated"] = True
+                                caveats.append(
+                                    f"{label}: 이후 개정 부칙에 이 조문을 언급한 규정이 {len(trans)}건 있으나, 조문 번호가 "
+                                    "바뀌었을 가능성(data_warnings)이 있어 목록을 싣지 않았습니다. 해당 부칙 원문을 직접 확인하세요.")
+                            else:
+                                eff_by_key: dict = {}
+                                for c_ in cands:
+                                    k_ = (str(c_["row"].get("공포일자", "") or ""), str(_int(c_["row"].get("공포번호")) or ""))
+                                    eff_by_key.setdefault(k_, set()).add(c_["effective_date"])
+                                for it in trans:
+                                    efs_ = sorted(eff_by_key.get((it["announced_date"], str(_int(it["announcement_no"]) or "")), ()))
+                                    if efs_:
+                                        it["amendment_effective_date"] = efs_[0]   # earliest of several
+                                        it["amendment_effective_dates"] = efs_
+                                        it["pending"] = any(e_ > today for e_ in efs_)
+                                    else:
+                                        it["pending"] = None   # amendment not found in the version list: unknown
+                                cap = 3 if slim else 8
+                                shown = trans[:cap]
+                                out["transitional_provisions"] = shown
+                                out["transitional_total"] = len(trans)
+                                out["transitional_truncated"] = len(trans) > len(shown)
+                                if len(trans) > len(shown):
+                                    omitted.append(f"transitional_provisions[{cap}:] ({len(trans) - len(shown)}건)")
+                                    caveats.append(
+                                        f"{label}: 적용례·경과조치가 {len(trans)}건이며 최신순 {len(shown)}건만 "
+                                        f"실었습니다(transitional_total={len(trans)}).")
+                                if trans:
+                                    caveats.append(
+                                        f"{label}: 기준일({d}) 이후 개정의 부칙에 이 조문을 언급한 적용례·경과조치가 "
+                                        f"{len(trans)}건 있습니다(transitional_provisions, 원문 발췌, 최신순). 이후 부칙은 개정 후 "
+                                        "조문 번호를 쓰므로 전부개정·조문 이동이 있었다면 같은 조문인지 확인하세요. "
+                                        "기준일 당시 적용 여부는 각 부칙 원문으로 확인하세요.")
+                                    sec_ = [(i_["bupchik"], i_["section"]) for i_ in shown]
+                                    if len(set(sec_)) < len(sec_):
+                                        caveats.append("transitional_provisions의 일부 항목은 같은 부칙 조(여러 항)에서 나왔습니다. "
+                                                       "같은 section의 항목은 함께 읽으세요.")
+                        except Exception:  # best effort, additive only
+                            out["transitional_provisions"] = None
+                            caveats.append("이후 개정의 부칙을 조회하지 못해 적용례·경과조치(transitional_provisions)를 확인하지 못했습니다.")
                     pe = out["partial_effect"]
                     if slim and len(staged) > 2:
                         omitted.append("partial_effect.article_scan.matches[2:]")
                     pe["article_scan"] = {
                         "checked": staged_checked,
                         "article_staged_enforcement_found": bool(staged),
+                        "scan_complete": scan_complete,
                         "matches": staged[:2] if slim else staged,
                     }
                     if not staged_checked:

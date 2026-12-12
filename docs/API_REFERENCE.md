@@ -46,7 +46,7 @@
 | Tool | 필수 인자 | 선택 인자 (기본값) |
 |---|---|---|
 | `prec_search` | - | query=*, display=20, page=1, type=JSON, search(기본 2=본문), sort, org, curt, jo, gana, date, prnc_yd, nb, dat_src_nm, pop_yn, case_type |
-| `prec_service` | id | lm, sections, offset, max_chars, type=JSON |
+| `prec_service` | id | lm, sections, offset, max_chars, check_overruled=false, type=JSON |
 | `prec_status` | - (case_number 또는 id 중 하나) | case_number, id, max_scan=5 |
 | `law_constitutional_check` | law_name, article | article_branch=0, max_scan=6 |
 | `citation_verdicts` | - (citations 또는 text 중 하나) | citations(최대 50건), text, as_of=오늘, check_constitutional=true, check_overruling=true |
@@ -341,7 +341,7 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=eflaw&query=자동차관리
 > **LexLink `jo` 정규화 (v2.2.0):** `eflaw_service`, `law_service`, `eflaw_josub`, `law_josub`은 `35`, `35의5`, `제35조의5`, `35-5`, `003505`를 모두 받아 업스트림용 6자리 코드(`003505`)로 변환한다. 형식이 잘못되면 `VALIDATION_ERROR`, 해당 조문이 응답에 없으면 `ARTICLE_NOT_FOUND`.
 > **LexLink `hang`/`ho`/`mok` 정규화 (Unreleased):** `eflaw_josub`, `law_josub`은 항·호·목을 번호 그대로 받는다. `hang`: `2`, `"제2항"`, `"②"`; `ho`: `6`, `"제6호"`, `"2의2"`(= 제2호의2); `mok`: `"가"`, `"가목"`, `"가."`. 6자리 코드(`000200`, `000600`, 제2호의2 = `000202`)도 받는다. 업스트림 실측(2026-12-12): HANG/HO는 6자리(4자리 번호 + 2자리 가지번호)만 인식하고 `HO=6` 같은 값이나 없는 항·호·목은 **오류 없이 무시되어 조문 전체가 `ok`로 온다**(`HANG=②`는 `{}`). MOK은 한 글자이며 UTF-8을 한 번만 퍼센트 인코딩해야 한다(이중 인코딩·`나목`은 무시됨). `mok`은 `ho`와 함께, 항이 번호로 매겨진 조문의 `ho`/`mok`은 `hang`과 함께 써야 한다. 형식 오류·`jo` 없음·`ho` 없는 `mok`은 `VALIDATION_ERROR`, 응답에 요청한 단위만 오지 않은 경우(없는 단위)는 `ARTICLE_NOT_FOUND` + `unit {hang, ho, mok, missing_level, label}`이다(성공 응답 형태는 그대로). 업스트림이 올바른 HANG/HO/MOK를 무시하고 조문 전체를 돌려주는 경우(항 ②~④ 아래 목 등)에는 LexLink가 요청 단위를 직접 골라 `ok`로 주고 `unit_filtered_locally: true`와 `notes`를 붙인다. 항이 하나뿐이거나 없는 조문은 `hang=1`로 조회할 수 있다. `hang` 없이 `ho`만 줬는데 그 호가 여러 항에 있으면 `ARTICLE_UNIT_AMBIGUOUS`(`unit.candidate_hang_labels`에 후보 항)로 `hang` 지정을 요구한다.
 
-> **조문 구조화 필드 (Unreleased, #64):** `jo`를 준 `law_josub`/`eflaw_josub`/`law_service`/`eflaw_service`의 성공 응답(JSON·XML 모두)에 최상위 필드가 더해진다. 기존 필드와 `raw_content`는 그대로이고, 새 필드의 키는 모두 영문이다. `statement`: 한 줄 요약(예: `민법 제840조(재판상 이혼원인), 2026-03-17 시행, 항 0개(번호 없는 본문), 호 6개`; 삭제 단위가 있으면 `, 삭제 N개`). `article`: `{label, title, text, effective_date(YYYY-MM-DD), deleted, paragraphs:[{label, text, deleted, items:[{label, text, deleted, subitems:[{label, text, deleted}]}]}]}`; 번호 없는 단일 항의 `label`은 `null`, 라벨은 `제1항`, `제2호의2`, `가목`, 가지조문은 `제289조의2`. 삭제 표시("삭제 <2024.9.20>")는 `deleted: true`와 `deleted_on: "2024-09-20"`(날짜가 있을 때)이고 본문 텍스트는 그대로 남는다. `deleted_units`: 삭제된 단위의 경로 라벨(`["제1항 제2호의2"]`). `source_url`: law.go.kr 한글주소 링크(`https://www.law.go.kr/법령/<법령명>/제840조`, 경로 조각별 퍼센트 인코딩; 2026-12-13 실측으로 해당 조문 위치가 열리고 가지조문(`제4조의2`)도 열린다. 없는 법령명은 한글주소 오류 페이지). `hang`/`ho`/`mok`로 단위를 지정한 경우 구조화 필드는 좁혀진 단위만 담고 `article.unit`과 `statement`에 단위 라벨이 붙는다(XML 본문이 조문 전체로 남아도 구조화 필드는 요청 단위만). `jo`가 없는 `law_service`/`eflaw_service`, 오류 응답, HTML, 요청한 조문이 들어 있지 않은 페이지에는 붙지 않는다. 코드: `src/lexlink/article_struct.py`.
+> **조문 구조화 필드 (Unreleased, #64):** `jo`를 준 `law_josub`/`eflaw_josub`/`law_service`/`eflaw_service`의 성공 응답(JSON·XML 모두)에 최상위 필드가 더해진다. 기존 필드와 `raw_content`는 그대로이고, 새 필드의 키는 모두 영문이다. `statement`: 한 줄 요약(예: `민법 제840조(재판상 이혼원인), 2026-03-17 시행, 항 0개(번호 없는 본문), 호 6개`; 삭제 단위가 있으면 `, 삭제 N개`). `article`: `{label, title, text, effective_date(그 판본의 시행일자, YYYY-MM-DD), text_effective_date(조문시행일자, 있을 때), deleted, paragraphs:[{label, text, deleted, items:[{label, text, deleted, subitems:[{label, text, deleted}]}]}]}`; 번호 없는 단일 항의 `label`은 `null`, 라벨은 `제1항`, `제2호의2`, `가목`, 가지조문은 `제289조의2`. 삭제 표시("삭제 <2024.9.20>")는 `deleted: true`와 `deleted_on: "2024-09-20"`(날짜가 있을 때)이고 본문 텍스트는 그대로 남는다. `deleted_units`: 삭제된 단위의 경로 라벨(`["제1항 제2호의2"]`). `source_url`: law.go.kr 한글주소 링크(`https://www.law.go.kr/법령/<법령명>/제840조`(현행 호출), `mst`를 지정하면 `https://www.law.go.kr/lsInfoP.do?lsiSeq=<mst>&efYd=<efYd>`(그 판본의 시행일, 조문 위치 이동 없음. `ef_yd` 없이 `mst`만 준 경우 law.go.kr이 다른 시행일을 열 수 있어 `source_url_note`가 붙고 기준 시행일은 `article.effective_date`), 경로 조각별 퍼센트 인코딩; 2026-12-13 실측으로 해당 조문 위치가 열리고 가지조문(`제4조의2`)도 열린다. 없는 법령명은 한글주소 오류 페이지). `hang`/`ho`/`mok`로 단위를 지정한 경우 구조화 필드는 좁혀진 단위만 담고 `article.unit`과 `statement`에 단위 라벨이 붙는다(XML 본문이 조문 전체로 남아도 구조화 필드는 요청 단위만). `jo`가 없는 `law_service`/`eflaw_service`, 오류 응답, HTML, 요청한 조문이 들어 있지 않은 페이지에는 붙지 않는다. 코드: `src/lexlink/article_struct.py`.
 
 > **`ef_yd` 규칙 (LexLink 도구, Unreleased):** `ef_yd`는 해당 MST 자신의 시행일을 고르는 개정본 선택자다. `mst` 없이 `id` + `ef_yd`만 주면 `VALIDATION_ERROR`(업스트림이 무시하거나 `{}`를 돌려줌), `mst` + `ef_yd`면 `id`는 보내지 않는다(`id`를 같이 보내면 업스트림이 현재본을 반환). `mst`를 쓸 때는 `ef_yd` 또는 `id`가 필요하다. 특정 날짜에 시행 중이던 본문은 `law_as_of`를 쓴다(1.2.3절). `ef_yd`는 정수/문자열 모두 허용. `lm`은 업스트림에 대문자 `LM`으로 전송되며 `lm`만으로 조회할 수 있다.
 > **계정 신청 주의:** `eflaw` **본문**(`lawService.do?target=eflaw`)은 OC에 해당 API가 신청돼 있지 않으면 "미신청된 목록/본문에 대한 접근입니다" HTML을 반환한다 → LexLink는 `API_NOT_SUBSCRIBED` 오류로 변환하고 `law_service`/`eflaw_josub`을 대안으로 안내한다 (Appendix C). 같은 페이지가 잘못된 인자(없는 id, 해당 MST에 없는 `ef_yd`)와 본문 API만 미신청인 계정에도 나옵니다(바이트 단위로 동일). 그래서 본문(lawService) 호출에서 이 페이지가 오면 같은 target의 목록 조회를 **추가로 1회** 호출합니다(오류 경로에서만, 10초 제한): 목록도 미신청이면 `API_NOT_SUBSCRIBED`, 목록이 정상이면 원인을 알 수 없으므로(인자 거부 또는 본문 API만 미신청) `UPSTREAM_HTML_ERROR` + `may_be_not_subscribed: true`(대안 도구 안내 유지), 확인 불가면 '확인하지 못함' 힌트가 붙은 `API_NOT_SUBSCRIBED`입니다. 잘못된 `type`은 호출 전 `VALIDATION_ERROR`입니다.
@@ -522,6 +522,10 @@ http://www.law.go.kr/DRF/lawService.do?OC=test&target=lawjosub&type=XML&ID=00182
 | `false` | `AFTER_REPEAL` | 폐지(`폐지`/`타법폐지`/`일괄폐지`) 이후. `폐지제정`은 폐지가 아님 |
 | `null` | `NOT_CURRENT_UPSTREAM` | 업스트림에 현행/시행예정 버전이 없고 폐지 표시도 없는 법령(한시법 종료 등)의 마지막 버전 이후: 시행 중이었는지 알 수 없음 |
 | `null` | `ARTICLE_STAGED_DATE_UNRESOLVED` | `article`을 지정했고 부칙이 그 조문의 시행일을 계산할 수 없는 방식(`대통령령으로 정하는 날`, `이 법 시행 후 N개월이 경과한 날`, `공포 후 N개월 이내` 등, 또는 부칙 공포일 없음)으로 정한 경우: 기준일에 그 조문이 시행 중이었는지 알 수 없음. 부칙 원문은 `partial_effect.unresolved`와 `caveats` |
+
+**`partial_effect.article_scan.scan_complete`:** 부칙 스캔이 모든 단위를 읽고 5건 상한·계산 불가 날짜 없이 끝났을 때만 true(그 밖에는 false). `possible`·`article_staged_enforcement_found`는 그대로입니다.
+
+**`transitional_provisions`(이슈 #72, 더하기만):** 선택 인자 `include_transitional=true`(기본 false, 업스트림 +1회)와 `article`을 주면 선택 버전 부칙에 없는 이후 개정의 부칙 중 그 조문을 언급한 적용례·경과조치 원문(`bupchik`, `announced_date`, `announcement_no`, `section`, `kind`, `text` 700자)을 싣습니다. 최신 버전 부칙을 추가 조회하며 실패하면 `null`입니다. `partial_effect`(`possible`, `article_scan.article_staged_enforcement_found`)는 이 필드와 무관하게 선택된 버전의 부칙으로만 계산합니다.
 
 **부칙 상대일(`공포 후 6개월이 경과한 날부터 시행`):** 부칙 단위의 `부칙공포일자`로 계산합니다. 기간은 공포일 다음 날부터 기산(민법 제157조)하고 역(曆)에 따라 계산하며(제160조) 기간이 지난 다음 날이 "경과한 날"입니다(공포 2021-04-20 + 6개월 = 2021-10-21; 말일이 없는 달은 다음 달 1일). 법제처 `eflaw` 시행일자와 대조: 스토킹범죄의 처벌 등에 관한 법률 3건과 가정폭력범죄의 처벌 등에 관한 특례법 13건(공포 후 1~8개월·1년 형태), 총 16건(개정본)에서 계산값이 그 개정본의 `시행일자`와 같았습니다(같은 개정의 다른 시행일 행 1건, MST 115734는 비교 대상이 아니라 제외). `공포 후 1년 6개월이 경과한 날`(연+월)은 합산하고, `경과한 날이 속하는 달의 1일`·`경과한 날의 다음 날`은 그대로 계산하며, 그 밖의 이어지는 말(`…속하는 달의 다음 달 1일`, `…의 전날`), 일과 월·년의 혼합, `공포 6개월 후`, `공포한 날부터 N개월이 경과한 날`(기산일이 하루 다른지 실제 법령으로 확인하지 못함), `공포 후 N개월 이내`는 계산하지 않고 unresolved로 둡니다(평범한 경과일로 잘못 계산하지 않음). `각 호`로 나열한 항목(`1. 제5조: 2024년 1월 1일`)이 조문을 지목하면 그 항목 줄을 따로 평가합니다. **적용 범위:** 계산 불가(`unresolved`) 판정은 **선택된 버전 자신의 개정 부칙**(공포일자·공포번호가 같은 부칙 단위)에만 적용합니다. 더 이전 개정의 부칙에 `대법원규칙으로 정하는 날` 같은 규정이 있어도 그 뒤 개정이 이미 시행되었으므로 `in_force`는 바꾸지 않고 `partial_effect.earlier_amendment_unresolved_dates`와 `caveats`에만 적습니다(가족관계의 등록 등에 관한 법률 제14조·제15조의 2016 부칙이 2018-01-01과 2026-01-01에서 `in_force`를 영구히 null로 만들던 회귀를 막음; 13개 질의에서 null 0건). 절대일·계산된 상대일이 기준일보다 늦은 경우는 이전 개정의 부칙이어도 그대로 보고합니다. 계산된 날짜가 기준일보다 늦으면 `partial_effect.article_scan.matches[].later_dates`와 `computed_from_announcement`에 나옵니다(`in_force`는 그대로 true). 위헌·헌법불합치 단서는 `law_as_of`에 넣지 않고 `law_constitutional_check`로 따로 조회합니다.
 
@@ -962,7 +966,7 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=lnkOrg&org=3270000&type=JSO
 | page | int | 검색 결과 페이지 (default=1) |
 | org | string | 법원종류 (대법원:400201, 하위법원:400202) |
 | curt | string | 법원명 (대법원, 서울고등법원 등) |
-| JO | string | 참조법령명 (형법, 민법 등) |
+| JO | string | 참조법령명 (형법, 민법 등), "민법 제840조"처럼 조문까지 가능. **`query`를 함께 보내면(`*` 포함) 업스트림은 JO를 무시하고 query를 참조법령명으로 읽는다**(2026-12-13 실측: JO="민법 제840조"+query="*" 176,256건, JO만 367건). LexLink는 `jo`가 있고 `query="*"`이면 query를 보내지 않는다. 가지조문은 "민법 제839조의2"가 0건이고 "민법 제839조의 2"(의 뒤 공백)가 203건(`제839조`와 같은 토큰 일치, 정확 일치 아님, 뒤에 `제1항`을 붙이면 0건)이라 LexLink가 공백 형태로 바꿔 보내고 `notes`·`filters_applied.jo`에 적는다 |
 | gana | string | 사전식 검색 |
 | sort | string | 정렬옵션 (기본: ddes) |
 | date | int | 선고일자 |
@@ -1002,6 +1006,19 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=prec&type=HTML&query=담보
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=HTML
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 ```
+
+### 변경 여부 함께 확인 (`check_overruled`)
+
+`prec_service(id, check_overruled=true)`는 응답에 `overruled_check`를 붙인다(기본 false: 응답과 업스트림 호출 수 불변). `prec_status`와 같은 코드(`run_overruled_check` → `run_prec_status`, id 기준)를 쓰므로 호출이 통상 7회(최대 약 18회) 늘어난다.
+
+| 필드 | 설명 |
+|------|------|
+| `verdict` | `overruled_found` / `possible_overruling_needs_review` / `not_found_in_scan` / `incomplete_search` / `unknown`(사건번호가 색인에 없음) / `unverifiable`(확인 실패, `error` 포함) |
+| `evidence_confidence`, `partial` | 근거 문장의 최고 신뢰도(high/medium/low, 근거가 없으면 null; 판정의 확신도가 아님), 스캔이 부분적인지(목록 잘림, 읽지 못한 후보 등) |
+| `overruling_cases` | 변경 판결 목록: `case_number`, `id`, `decision_date`, `quote`(원문 그대로), `evidence`, `confidence` |
+| `upstream_calls`, `max_scan`, `searched_scope`, `note` | 논리적 호출 수(캐시 적중 포함)와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
+
+전체 30초 제한(대기와 작업 모두, 최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`이고 작업은 다음 업스트림 호출 전에 멈춘다. 동시 확인은 4건까지이며 초과분은 대기 없이 즉시 `incomplete_search`이며, 응답 뒤에도 진행 중인 호출이 끝날 때까지(클라이언트 제한 약 60초까지) 자리가 유지될 수 있다. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 

@@ -289,23 +289,23 @@ def test_court_and_date_normalization():
     assert cv.norm_article("제839조의2") == (839, 2) and cv.norm_article("839-2") == (839, 2)
 
 
-def _as_of(mst_dates, found=False, checked=True, matches=None, settled=None, reason=None, unresolved=None):
+def _as_of(mst_dates, found=False, complete=True, reason=None, truncated=False):
     pe = {"possible": len(mst_dates) > 1 or found, "mst_effective_dates": mst_dates,
-          "article_scan": {"checked": checked, "article_staged_enforcement_found": found, "matches": matches or []}}
-    if settled:
-        pe["earlier_amendment_unresolved_dates"] = settled
-    if unresolved:
-        pe["unresolved"] = unresolved
-    return {"partial_effect": pe, "reason": reason}
+          "article_scan": {"checked": True, "article_staged_enforcement_found": found, "matches": [],
+                           "scan_complete": complete}}
+    r = {"partial_effect": pe, "reason": reason}
+    if truncated:
+        r["truncated_fields"] = ["partial_effect.article_scan.matches[2:]"]
+    return r
 
 
 @pytest.mark.parametrize("r,article,law_level,complete", [
-    (_as_of(["20180320", "20180701"]), False, True, True),                 # law-level only
-    (_as_of(["20180320", "20180701"], checked=False), False, True, False),  # 부칙 not read
-    (_as_of(["20180320"], found=True, matches=[{"later_dates": ["20210701"]}]), True, False, True),
-    (_as_of(["a", "b"], matches=[{}] * 5), False, True, False),            # hit cap reached
-    (_as_of(["a", "b"], settled=[{"bupchik": "x"}]), False, True, False),   # uncomputable older date
-    (_as_of(["a"], reason="ARTICLE_STAGED_DATE_UNRESOLVED", unresolved=[{}]), True, False, False),
+    (_as_of(["20180320", "20180701"]), False, True, True),                  # law-level only
+    (_as_of(["20180320", "20180701"], complete=False), False, True, False),  # law_as_of: scan incomplete
+    (_as_of(["20180320"], found=True), True, False, True),
+    (_as_of(["a", "b"], truncated=True), False, True, False),               # SLIM cut the matches
+    (_as_of(["a"], reason="ARTICLE_STAGED_DATE_UNRESOLVED", complete=False), True, False, False),
+    ({"partial_effect": {"mst_effective_dates": ["a", "b"], "article_scan": {}}}, False, True, False),  # field absent
 ])
 def test_staged_checks(r, article, law_level, complete):
     v = cv.staged_checks(r)
