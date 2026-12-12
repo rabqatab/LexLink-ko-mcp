@@ -42,6 +42,7 @@ class FakeClient:
     law_kwargs: dict = {}
     articles: dict = {}  # mst -> article text for JO requests
     rows_override: list = None
+    ignore_query: bool = False  # upstream fuzzy search: return rows whatever the query
 
     def __init__(self, *a, **k):
         pass
@@ -54,7 +55,7 @@ class FakeClient:
                 rows = [r for r in rows if r.get("법령ID") == params["LID"]]
                 if not params.get("nw"):
                     rows = [r for r in rows if r.get("현행연혁코드") == "현행"]
-            elif params.get("query"):
+            elif params.get("query") and not FakeClient.ignore_query:
                 q = params["query"].replace(" ", "")
                 rows = [r for r in rows if q in r.get("법령명한글", "").replace(" ", "")]
             total = len(rows)
@@ -82,6 +83,7 @@ def tools(monkeypatch):
     FakeClient.law_kwargs = {}
     FakeClient.articles = {}
     FakeClient.rows_override = None
+    FakeClient.ignore_query = False
     from lexlink.cache import get_cache
     get_cache().invalidate()
     server = server_mod.create_server()
@@ -346,3 +348,39 @@ def test_inconsistent_order_note_names_manual_pair(tools):
     out = tools("upcoming_changes", law_name="시험법", article=1)
     note = {u["mst"]: u for u in out["upcoming"]}["201"]["article_diff"]["note"]
     assert "article_amendment_diff(mst_old=200, mst_new=201" in note
+
+
+def test_exact_name_not_first_in_default_search_is_found(tools):
+    only_current = [_row("100", "20260101", "20251201", "1", name="주택법", lid="000111", code="현행")]
+    longer = [_row(str(900 + i), "19900101", "19891201", str(i), name="공영주택법", lid="000222", code="연혁")
+              for i in range(3)]
+
+    orig = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawSearch.do" and params.get("target") == "eflaw" and params.get("query") and not params.get("LID"):
+            FakeClient.calls.append((endpoint, dict(params)))
+            rows = only_current if params.get("nw") == "3" else longer
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+                {"LawSearch": {"target": "eflaw", "totalCnt": str(len(rows)), "page": 1, "law": rows}}, ensure_ascii=False)}
+        return orig(self, endpoint, params, response_type)
+
+    FakeClient.get = get
+    try:
+        FakeClient.rows_override = only_current
+        out = tools("law_info", law_name="주택법")
+        assert out["status"] == "ok" and out["law_info"]["mst"] == "100"
+        out = tools("upcoming_changes", law_name="주택법")
+        assert out["status"] == "ok" and out["law_id"] == "000111"
+    finally:
+        FakeClient.get = orig
+
+
+def test_not_found_hints_carry_id_and_abbreviation_advice(tools):
+    FakeClient.rows_override = [_row("100", "20260101", "20251201", "1", name="정보통신망 이용촉진 및 정보보호 등에 관한 법률",
+                                     lid="000333", code="현행")]
+    FakeClient.ignore_query = True
+    out = tools("upcoming_changes", law_name="정보통신망법")
+    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    text = " ".join(out["hints"])
+    assert "000333" in text and "약칭일 수 있으나" in text
