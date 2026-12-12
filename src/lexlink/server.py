@@ -6595,17 +6595,18 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                     f"{label}: 이후 개정 부칙에 이 조문을 언급한 규정이 {len(trans)}건 있으나, 조문 번호가 "
                                     "바뀌었을 가능성(data_warnings)이 있어 목록을 싣지 않았습니다. 해당 부칙 원문을 직접 확인하세요.")
                             else:
-                                eff_by_key = {}
+                                eff_by_key: dict = {}
                                 for c_ in cands:
                                     k_ = (str(c_["row"].get("공포일자", "") or ""), str(_int(c_["row"].get("공포번호")) or ""))
-                                    if k_ not in eff_by_key or c_["effective_date"] < eff_by_key[k_]:
-                                        eff_by_key[k_] = c_["effective_date"]
+                                    eff_by_key.setdefault(k_, set()).add(c_["effective_date"])
                                 for it in trans:
-                                    ef_ = eff_by_key.get((it["announced_date"], str(_int(it["announcement_no"]) or "")))
-                                    if ef_:
-                                        it["amendment_effective_date"] = ef_
-                                        if ef_ > today:
-                                            it["pending"] = True
+                                    efs_ = sorted(eff_by_key.get((it["announced_date"], str(_int(it["announcement_no"]) or "")), ()))
+                                    if efs_:
+                                        it["amendment_effective_date"] = efs_[0]   # earliest of several
+                                        it["amendment_effective_dates"] = efs_
+                                        it["pending"] = any(e_ > today for e_ in efs_)
+                                    else:
+                                        it["pending"] = None   # amendment not found in the version list: unknown
                                 cap = 3 if slim else 8
                                 shown = trans[:cap]
                                 out["transitional_provisions"] = shown

@@ -86,6 +86,7 @@ def test_law_as_of_lists_transitional_for_the_article(as_of, monkeypatch):
     out = as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)
     assert out["transitional_total"] == 1 and out["transitional_truncated"] is False
     assert out["transitional_provisions"][0]["pending"] is True
+    assert out["transitional_provisions"][0]["amendment_effective_dates"] == ["20271201"]
     assert out["transitional_provisions"][0]["amendment_effective_date"] == "20271201"
     assert "transitional_provisions" not in as_of(law_name="테스트법", as_of="20200101", article=2)
     assert [x["kind"] for x in out["transitional_provisions"]] == ["적용례"]
@@ -147,3 +148,28 @@ def test_scan_complete_in_law_as_of(as_of):
     out = as_of(law_name="테스트법", as_of="20180901", article=2)
     scan = out["partial_effect"]["article_scan"]
     assert scan["article_staged_enforcement_found"] is False and scan["scan_complete"] is True
+
+
+def test_pending_uses_all_effective_dates_of_the_amendment(as_of, monkeypatch):
+    import test_law_as_of as tla
+    monkeypatch.setattr(tla, "ROWS", tla.ROWS)
+    extra = tla._row("009999", "테스트법", "500", "20261001", "20261001", "5000", "일부개정", "연혁")
+    tla.ROWS.append(extra)
+    tla.BODIES[("500", "20261001")] = dict(tla.BODIES[("500", "20271201")])
+    try:
+        monkeypatch.setitem(BUPCHIK, ("500", "20271201"), [LATER])
+        out = as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)
+    finally:
+        tla.ROWS.remove(extra)
+        tla.BODIES.pop(("500", "20261001"), None)
+    it = out["transitional_provisions"][0]
+    assert it["amendment_effective_dates"] == ["20261001", "20271201"]
+    assert it["amendment_effective_date"] == "20261001" and it["pending"] is True
+
+
+def test_pending_unknown_without_matching_version_row(as_of, monkeypatch):
+    unit = copy.deepcopy(LATER)
+    unit["부칙공포번호"] = "9999"
+    monkeypatch.setitem(BUPCHIK, ("500", "20271201"), [unit])
+    it = as_of(law_name="테스트법", as_of="20200101", article=2, include_transitional=True)["transitional_provisions"][0]
+    assert it["pending"] is None and "amendment_effective_dates" not in it
