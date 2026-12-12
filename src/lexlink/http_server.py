@@ -241,6 +241,7 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
     app = LoggingMiddleware(app, tool_schemas=tool_schemas)
     outer = BearerAuthMiddleware(app, tokens)
     outer.session_binding = binding  # introspection for tests/ops
+    outer.mcp_server = mcp
     return outer
 
 

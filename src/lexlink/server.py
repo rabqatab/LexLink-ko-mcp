@@ -258,6 +258,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         version=__version__,
         # One middleware for both protocol eras: per-request OC, upstream call count, OC masking
         middleware=[LexLinkRequestMiddleware()],
+        # No change events are ever sent: do not serve 2026-07-28 subscriptions/listen (a
+        # long-lived stream) nor advertise listChanged/subscribe (same capabilities as 2025-era)
+        subscriptions=False,
     )
 
     # Central registration wrapper: every tool result goes through the SLIM_RESPONSE size
