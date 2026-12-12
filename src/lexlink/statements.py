@@ -191,6 +191,107 @@ _CUT_RE = re.compile(r"^(?P<path>[^:]+): (?P<b>\d+)(?P<u>자|건) 중 (?P<a>\d+)
 
 
 NEXT_OFFSET_WARNING = "주의: next_offset은 잘린 부분을 건너뜀 — max_chars를 줄여 다시 호출"
+# #84: one article larger than the SLIM limit; a smaller max_chars cannot help, a smaller unit can
+ONE_UNIT_WARNING = "주의: 이 조문은 SLIM 크기 한도보다 커서 전부 받을 수 없음(next_offset은 잘린 부분을 건너뜀)"
+SKIP_WARNINGS = (NEXT_OFFSET_WARNING, ONE_UNIT_WARNING)
+_UNIT_LEVELS = {"항": 1, "paragraphs": 1, "호": 2, "items": 2, "목": 3, "subitems": 3}
+
+
+def _numbered_hang(result: dict) -> bool:
+    """True when the (first) article of the response has numbered 항 (항번호)."""
+    try:
+        from .sizing import _raw_units
+        units = _raw_units(result) or []
+    except Exception:
+        return True
+    if not units:
+        return True
+    hang = units[0].get("항")
+    items = hang if isinstance(hang, list) else [hang] if isinstance(hang, dict) else []
+    return any(isinstance(h, dict) and str(h.get("항번호") or "").strip() for h in items)
+
+
+def unit_hint(result: dict, slim_cut: list) -> str:
+    """What actually gets a cut article whole under SLIM: the josub unit arguments one level
+    below the deepest 항/호/목 list the guard cut (no hang for an article without numbered 항)."""
+    need = 0
+    for entry in slim_cut:
+        m = _CUT_RE.match(str(entry))
+        if not m:
+            continue
+        path = m.group("path")
+        if not (path.startswith("article") or _in_article_unit(path)):
+            continue
+        need = max([need] + [_UNIT_LEVELS[x] for x in path.split(".") if x in _UNIT_LEVELS])
+    if need == 0:
+        return "조문 본문 자체가 한도보다 큼 — SLIM_RESPONSE 없이 조회"
+    numbered = _numbered_hang(result)
+    if need == 1 and numbered:
+        return "law_josub/eflaw_josub에 jo와 hang을 주어 항 단위로 조회(한 항도 크면 ho까지)"
+    args = (["jo", "hang"] if numbered else ["jo"]) + ["ho"] + (["mok"] if need >= 3 else [])
+    unit = "목" if need >= 3 else "호"
+    listed = " 와 ".join(args).replace(" 와 ", "와 ") if len(args) == 2 else ", ".join(args)
+    return f"law_josub/eflaw_josub에 {listed}를 주어 {unit} 단위로 조회"
+
+
+def _warning_tail(statement: str) -> Optional[str]:
+    """The skip warning at the end of a statement (with its hint), or None."""
+    for w in SKIP_WARNINGS:
+        i = statement.find(w)
+        if i >= 0:
+            return statement[i:].rstrip(".")
+    return None
+PAGED_LISTS = ("조문단위", "lexlink_toc")  # paged item lists: a dropped item is skipped by next_offset
+
+
+def _leaf(path: str) -> str:
+    """Last path segment that is a field name (list indexes skipped)."""
+    segs = [x for x in path.split(".") if not x.isdigit()]
+    return segs[-1] if segs else path
+
+
+def _units_on_page(result: dict) -> Optional[int]:
+    try:
+        from .sizing import _raw_units
+        units = _raw_units(result)
+    except Exception:
+        return None
+    return len(units) if units is not None else None
+
+
+def _skip_warning(result: dict, slim_cut: list) -> Optional[str]:
+    """The warning a paged response needs when the guard cut what next_offset counts past:
+    whole items of 조문단위/lexlink_toc dropped, or text cut inside the page body. None when
+    there is no next page or nothing paged was cut."""
+    if result.get("next_offset") is None:
+        return None
+    toc_page = isinstance(result.get("lexlink_toc"), list)   # next_offset counts TOC entries there
+    body_leaves = {f for fields in BODY_FIELDS.values() for f in fields}
+    nested = dropped = text = False
+    for entry in slim_cut:
+        m = _CUT_RE.match(str(entry))
+        if not m:
+            continue
+        path, leaf = m.group("path"), m.group("path").split(".")[-1]
+        if path.startswith("article"):
+            continue                               # #64 structured copy of the body, not the page
+        if toc_page:
+            dropped = dropped or (leaf == "lexlink_toc" and m.group("u") == "건")
+            continue
+        if _in_article_unit(path):
+            nested = True
+        elif leaf in PAGED_LISTS and m.group("u") == "건":
+            dropped = True
+        elif m.group("u") == "자" and (leaf in body_leaves or path == "raw_content"):
+            text = True
+    if nested and not dropped and _units_on_page(result) == 1:
+        return f"{ONE_UNIT_WARNING} — {unit_hint(result, slim_cut)}"
+    return NEXT_OFFSET_WARNING if (nested or dropped or text) else None
+
+
+def _in_article_unit(path: str) -> bool:
+    """A cut inside one 조문단위 item (its text), not a drop of whole items from the list."""
+    return "조문단위" in path.split(".")[:-1]
 
 
 def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
@@ -202,10 +303,10 @@ def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
         if not m:
             continue
         leaf = m.group("path").split(".")[-1]
-        if leaf in keys or m.group("path") == "raw_content":
+        if leaf in keys or m.group("path") == "raw_content" or ("조문단위" in keys and _in_article_unit(m.group("path"))):
             body = body or m
-        elif leaf not in others:
-            others.append(leaf)
+        elif _leaf(m.group("path")) not in others:
+            others.append(_leaf(m.group("path")))
     return body, others
 
 
@@ -217,7 +318,9 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
         body, others = _slim_body_cut(slim_cut, body_name)
         if body is not None:
             leaf = body.group("path").split(".")[-1]
+            nested = _in_article_unit(body.group("path"))
             what = ("응답 본문(raw_content)" if body.group("path") == "raw_content"
+                    else f"조문단위 안 {leaf}" if nested
                     else leaf if body.group("u") == "건" else body_name)
             u, b, a = body.group("u"), int(body.group("b")), body.group("a")
             full = result.get("full_body_chars")
@@ -229,14 +332,16 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
             else:
                 head = f"{what} {_n(b)}{u} 중 {_n(a)}{u}만 남음"
             text = head + "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
-            if result.get("next_offset") is not None:
-                # next_offset was computed before the guard cut this page (separate issue)
-                text += f". {NEXT_OFFSET_WARNING}"
-            return text
+            # #84: paging fits a page to the guard, so this is the residual case (one over-size
+            # unit, a case page the shrink could not save) or the safety net
+            warn = _skip_warning(result, slim_cut)
+            return text + (f". {warn}" if warn else "")
         if not others:
             return f"{body_name} 일부만 남았을 수 있음(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
         tail = _size_tail(result, body_name, args)
-        return f"{tail}; SLIM_RESPONSE 크기 한도로 다른 필드({', '.join(others[:3])})가 잘림"
+        warn = _skip_warning(result, slim_cut)
+        return (f"{tail}; SLIM_RESPONSE 크기 한도로 다른 필드({', '.join(others[:3])})가 잘림"
+                + (f". {warn}" if warn else ""))
     full = result.get("full_body_chars")
     full_txt = f" {_n(full)}자" if isinstance(full, int) else ""
     if result.get("warning") == "empty_body":
@@ -245,6 +350,11 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
         return f"{body_name}{full_txt} 제외(sections=summary, 인용 불가)"
     if result.get("sections") == "summary_fallback":
         return f"판시사항·판결요지가 비어 {body_name} 포함(summary_fallback)"
+    if result.get("toc_total") is not None and isinstance(result.get("lexlink_toc"), list) and result.get("next_offset") is not None:
+        start = int((args or {}).get("offset") or 0)
+        end = start + len(result["lexlink_toc"])
+        return (f"목차만(조문 {_n(result['toc_total'])}개 중 {start + 1}~{end}번째, 다음 offset={result['next_offset']}; "
+                f"조문 본문{full_txt} 제외)")
     if result.get("next_offset") is not None:
         return f"{body_name}{full_txt} 중 일부 쪽(다음 offset={result['next_offset']})"
     paged = any((args or {}).get(k) is not None for k in ("offset", "max_chars"))
@@ -465,14 +575,15 @@ def _short_forms(statement: str):
         warn = []
         if "SLIM_RESPONSE" in statement and "SLIM_RESPONSE" not in head:
             warn.append("[SLIM_RESPONSE로 잘림]")
-        if NEXT_OFFSET_WARNING in statement and NEXT_OFFSET_WARNING not in head:
-            warn.append(NEXT_OFFSET_WARNING)
+        tail = _warning_tail(statement)
+        if tail and tail not in head:
+            warn.append(tail)
         text = head + "…" + ("".join(" " + w for w in warn))
         if len(text) < seen:
             seen = len(text)
             yield text
-    warn = [w for w, on in (("[SLIM_RESPONSE로 잘림]", "SLIM_RESPONSE" in statement),
-                            (NEXT_OFFSET_WARNING, NEXT_OFFSET_WARNING in statement)) if on]
+    warn = ([w for w in ("[SLIM_RESPONSE로 잘림]",) if "SLIM_RESPONSE" in statement]
+            + [w for w in (_warning_tail(statement),) if w])
     if warn and len(" ".join(warn)) < seen:
         yield " ".join(warn)
 
@@ -490,6 +601,68 @@ def prepend_within_limit(statement: str, out: dict, limit_bytes: Optional[int]) 
         if _json_size(cand) <= limit_bytes:
             return cand
     return out
+
+
+_COUNTS_RE = re.compile(r"항 \d+개(?:\(번호 없는 본문\))?, 호 \d+개(?:, 목 \d+개)?(?:, 삭제 \d+개)?")
+ARTICLE_CUT_NOTE = "항·호 수 생략(SLIM_RESPONSE 크기 한도로 조문이 잘림, truncated_fields 참조)"
+
+
+def amend_own_statement(result: dict, out: dict, slim_cut: list, limit_bytes: Optional[int]) -> dict:
+    """A tool's own statement (#64 article view, law_as_of ...) after the SLIM guard cut ``out``:
+    the 항/호 counts are replaced when the guard cut the article, and the next_offset warning is
+    appended when the cut skips part of a page. Only the statement value changes; when the
+    longer text would not fit the limit, shorter variants are tried, then the guard's output as is."""
+    from ._helpers import _json_size
+    st = out.get("statement")
+    if not isinstance(st, str):
+        return out
+    article_cut = False
+    for entry in slim_cut:
+        m = _CUT_RE.match(str(entry))
+        if m and (m.group("path").startswith("article") or _in_article_unit(m.group("path"))):
+            article_cut = True
+    base = _COUNTS_RE.sub(ARTICLE_CUT_NOTE, st, count=1) if article_cut else st
+    short = _COUNTS_RE.sub("SLIM_RESPONSE로 잘림", st, count=1) if article_cut else st
+    if article_cut and short == st:      # a statement without the counts: say it was cut
+        base, short = st + ". " + ARTICLE_CUT_NOTE, st + ". SLIM_RESPONSE로 잘림"
+    warn = _skip_warning(result, slim_cut)
+    head = st.split(", ")[0]
+    variants = []
+    if warn:  # the skip warning survives whenever anything with it fits
+        variants += [base + f". {warn}", short + f". {warn}", head + f". {warn}", warn]
+    if article_cut:
+        hint = unit_hint(result, slim_cut)
+        variants += [base + f". 전부 받으려면 {hint}", short + f". 전부 받으려면 {hint}"]
+    variants += [base, short]
+    for text in variants:
+        if text == st:
+            return out
+        cand = dict(out)
+        cand["statement"] = text
+        if limit_bytes is None or _json_size(cand) <= limit_bytes:
+            return cand
+    return out
+
+
+def toc_page_note(result: dict, out: dict, args: Optional[dict], limit_bytes: Optional[int]) -> dict:
+    """A tool's own statement (#64 article view) on a TOC page with a next page (brief + jo):
+    add which TOC entries this page holds and the next offset. Left as is when it does not fit."""
+    from ._helpers import _json_size
+    st, toc, nxt = out.get("statement"), result.get("lexlink_toc"), result.get("next_offset")
+    if not isinstance(st, str) or not isinstance(toc, list) or nxt is None:
+        return out
+    try:
+        start = int((args or {}).get("offset") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    total = result.get("toc_total")
+    note = (f"목차 {_n(total) + '개 중 ' if isinstance(total, int) else ''}{start + 1}~{start + len(toc)}번째만"
+            f"(다음 offset={nxt})")
+    cand = dict(out)
+    cand["statement"] = st.rstrip(".") + f"; {note}"
+    if limit_bytes is not None and _json_size(cand) > limit_bytes:
+        return out
+    return cand
 
 
 def with_statement(tool: str, fn, limit=None):
@@ -516,6 +689,10 @@ def with_statement(tool: str, fn, limit=None):
         if not isinstance(out, dict) or not isinstance(res, dict):
             return out
         cut = _new_cut_fields(res, out)
+        if "statement" in res and "statement" in out:
+            lim = SLIM_MAX_BYTES if slim_enabled() else None
+            out = toc_page_note(res, out, _args(a, kw), lim)
+            return amend_own_statement(res, out, cut, lim) if cut is not None else out
         st = _statement_for(tool, res, _args(a, kw), cut)
         if not st or "statement" in out:
             return out
