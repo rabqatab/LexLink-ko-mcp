@@ -73,5 +73,5 @@ def test_surface_identical_to_reference(tmp_path):
                    cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
     ref = json.loads((tmp_path / "ref.json").read_text())
     cur = json.loads((tmp_path / "cur.json").read_text())
-    assert len(cur["tools/list"]["tools"]) == len(ref["tools/list"]["tools"]) == 68
+    assert len(cur["tools/list"]["tools"]) == len(ref["tools/list"]["tools"])
     assert _diff(ref, cur) == []

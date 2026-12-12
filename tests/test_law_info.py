@@ -41,6 +41,7 @@ class FakeClient:
     calls: list = []
     law_kwargs: dict = {}
     articles: dict = {}  # mst -> article text for JO requests
+    rows_override: list = None
 
     def __init__(self, *a, **k):
         pass
@@ -48,9 +49,11 @@ class FakeClient:
     def get(self, endpoint, params, response_type="JSON"):
         FakeClient.calls.append((endpoint, dict(params)))
         if endpoint == "/DRF/lawSearch.do":
-            rows = _rows()
+            rows = FakeClient.rows_override if FakeClient.rows_override is not None else _rows()
             if params.get("LID"):
                 rows = [r for r in rows if r.get("법령ID") == params["LID"]]
+                if not params.get("nw"):
+                    rows = [r for r in rows if r.get("현행연혁코드") == "현행"]
             elif params.get("query"):
                 q = params["query"].replace(" ", "")
                 rows = [r for r in rows if q in r.get("법령명한글", "").replace(" ", "")]
@@ -74,6 +77,7 @@ def tools(monkeypatch):
     FakeClient.calls = []
     FakeClient.law_kwargs = {}
     FakeClient.articles = {}
+    FakeClient.rows_override = None
     from lexlink.cache import get_cache
     get_cache().invalidate()
     server = server_mod.create_server()
@@ -129,14 +133,30 @@ def test_law_info_validation(tools):
     assert out["status"] == "ok" and out["reason_excerpt"] == "" and "note" in out
 
 
-def test_upcoming_lists_only_future_versions(tools):
+def _row(mst, eff, pub, no, name="시험법", lid="000999", abbr="", code="시행예정", kind="일부개정"):
+    return {"현행연혁코드": code, "법령일련번호": mst, "법령명한글": name, "법령ID": lid, "법령구분명": "법률",
+            "시행일자": eff, "공포일자": pub, "공포번호": no, "제개정구분명": kind, "법령약칭명": abbr}
+
+
+def test_upcoming_one_entry_per_mst_with_staged_dates(tools):
     out = tools("upcoming_changes", law_name="저작권법")
     assert out["status"] == "ok" and out["as_of"] == TODAY
-    got = [(u["mst"], u["effective_date"]) for u in out["upcoming"]]
-    assert sorted(got) == sorted([("285693", "20261029"), ("285693", "20270101"), ("291259", "20270421")])
-    assert out["total_upcoming"] == 3 and all(u["days_until_effective"] > 0 for u in out["upcoming"])
+    assert [u["mst"] for u in out["upcoming"]] == ["285693", "291259"]
+    first = out["upcoming"][0]
+    assert first["effective_dates"] == ["20261029", "20270101"] and first["effective_date"] == "20261029"
+    assert out["total_upcoming"] == 2 and all(u["days_until_effective"] > 0 for u in out["upcoming"])
     assert out["current"]["mst"] == "283335"
-    assert "article_diff" not in out["upcoming"][0]
+    assert not any(u.get("partially_in_force") for u in out["upcoming"])
+    assert "article_diff" not in first
+
+
+def test_upcoming_partially_in_force_when_first_stage_passed(tools, monkeypatch):
+    monkeypatch.setattr(server_mod, "_today", lambda: "20261030")
+    out = tools("upcoming_changes", law_name="저작권법")
+    assert out["current"]["mst"] == "285693"
+    e = next(u for u in out["upcoming"] if u["mst"] == "285693")
+    assert e["partially_in_force"] is True and e["already_effective_dates"] == ["20261029"]
+    assert e["effective_dates"] == ["20270101"]
 
 
 def test_upcoming_none(tools, monkeypatch):
@@ -145,20 +165,128 @@ def test_upcoming_none(tools, monkeypatch):
     assert out["upcoming"] == [] and out["warning"] == "no_upcoming"
 
 
-def test_upcoming_article_diff_compares_with_previous_version(tools):
+def test_upcoming_article_diff_uses_promulgation_order(tools):
     FakeClient.articles = {"283335": "제1조(목적) 옛 문장.", "285693": "제1조(목적) 새 문장.", "291259": "제1조(목적) 새 문장."}
     out = tools("upcoming_changes", law_name="저작권법", article=1)
-    by = {}
-    for u in out["upcoming"]:
-        by.setdefault(u["mst"], u)
-    assert by["285693"]["article_diff"]["old_mst"] == "283335"
-    assert by["285693"]["article_diff"]["has_changes"] is True
-    assert by["291259"]["article_diff"]["old_mst"] == "285693"
-    assert by["291259"]["article_diff"]["has_changes"] is False
-    # one comparison per MST even though 285693 has two 시행일자
-    jo_calls = [p for e, p in FakeClient.calls if p.get("JO")]
-    assert len({p["MST"] for p in jo_calls}) == 3
+    by = {u["mst"]: u for u in out["upcoming"]}
+    assert by["285693"]["article_diff"]["old_mst"] == "283335" and by["285693"]["article_diff"]["has_changes"] is True
+    assert by["291259"]["article_diff"]["old_mst"] == "285693" and by["291259"]["article_diff"]["has_changes"] is False
+    assert len({p["MST"] for e, p in FakeClient.calls if p.get("JO")}) == 3
     assert out["article"] == "제1조"
+
+
+def test_upcoming_diff_cap_and_bounded_text(tools, monkeypatch):
+    monkeypatch.setattr(server_mod, "_today", lambda: "20261025")
+    FakeClient.rows_override = [
+        _row("100", "20260101", "20251201", "1", code="현행"),
+        *[_row(str(200 + i), f"2027{i + 1:02d}01", f"2026{i + 1:02d}01", str(10 + i)) for i in range(5)],
+    ]
+    big = "\n".join(f"제1조 {n}항 " + "가" * 200 for n in range(40))
+    FakeClient.articles = {"100": "\n".join(f"제1조 옛{n}항" for n in range(40)), **{str(200 + i): big + str(i) for i in range(5)}}
+    out = tools("upcoming_changes", law_name="시험법", article=1)
+    ups = out["upcoming"]
+    assert out["total_upcoming"] == 5 and [u["mst"] for u in ups] == ["200", "201", "202", "203", "204"]
+    compared = [u for u in ups if "has_changes" in u["article_diff"]]
+    assert len(compared) == 3 and "3건까지만" in ups[3]["article_diff"]["note"]
+    d = ups[0]["article_diff"]
+    assert d["truncated"] and len(d["new_text"]) <= 2500 and d["new_text_chars"] > 2500
+    assert len(d["changes"]) <= 20 and all(len(v) <= 401 for ch in d["changes"] for v in ch.values())
+    total = sum(len(u["article_diff"].get("old_text", "")) + len(u["article_diff"].get("new_text", "")) for u in ups)
+    assert total <= 12000
+    assert len(json.dumps(out, ensure_ascii=False)) < 60000
+
+
+def test_upcoming_ambiguous_promulgation_order_is_skipped(tools, monkeypatch):
+    FakeClient.rows_override = [
+        _row("100", "20260101", "20251201", "1", code="현행"),
+        _row("200", "20270101", "20260601", "7"),
+        _row("201", "20270201", "20260601", "7"),
+    ]
+    out = tools("upcoming_changes", law_name="시험법", article=1)
+    by = {u["mst"]: u for u in out["upcoming"]}
+    assert by["201"]["article_diff"]["skipped"] == "ambiguous_promulgation_order"
+    assert by["200"]["article_diff"]["old_mst"] == "100"
+
+
+def test_upcoming_inconsistent_effective_order_is_skipped(tools):
+    FakeClient.rows_override = [
+        _row("100", "20260101", "20251201", "1", code="현행"),
+        _row("200", "20271201", "20260601", "7"),   # promulgated first, in force later
+        _row("201", "20270201", "20260901", "9"),
+    ]
+    out = tools("upcoming_changes", law_name="시험법", article=1)
+    by = {u["mst"]: u for u in out["upcoming"]}
+    assert by["201"]["article_diff"]["skipped"] == "inconsistent_order"
+
+
+def test_name_must_match_a_law(tools):
+    out = tools("upcoming_changes", law_name="저작")
+    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    out = tools("law_info", law_name="저작")
+    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    assert tools("upcoming_changes", law_name="저작 권법")["status"] == "ok"
+
+
+def test_abbreviation_resolves_with_warning(tools):
+    FakeClient.rows_override = [_row("100", "20260101", "20251201", "1", code="현행", abbr="시험"),
+                                _row("200", "20271201", "20260601", "7", abbr="시험")]
+    out = tools("upcoming_changes", law_name="시험")
+    assert out["status"] == "ok" and any(w.startswith("resolved_name_differs") for w in out["warnings"])
+
+
+def test_middle_dot_is_normalized(tools):
+    FakeClient.rows_override = [_row("100", "20260101", "20251201", "1", name="구조ㆍ구급법", code="현행")]
+    assert tools("upcoming_changes", law_name="구조·구급법")["status"] == "ok"
+
+
+def test_conflicting_identifiers_warn(tools):
+    out = tools("upcoming_changes", law_name="저작권법", law_id="000798")
+    assert any(w.startswith("conflicting_identifiers") for w in out["warnings"])
+    out = tools("law_info", law_name="저작권법", mst="291259")
+    assert any(w.startswith("conflicting_identifiers") for w in out["warnings"]) and out["law_info"]["mst"] == "291259"
+
+
+def test_law_info_id_path_fills_mst(tools):
+    out = tools("law_info", id="000798")
+    assert out["status"] == "ok" and out["law_info"]["mst"] == "283335"
+
+
+def test_law_info_paging_through_the_tool(tools):
+    first = tools("law_info", mst="1", reason_max_chars=200)
+    assert first["reason_truncated"] is False  # short synthetic reason
+    FakeClient.law_kwargs = {}
+    from lexlink import law_info as li
+    full = li.parse_law_info(_body("1"))["reason"]
+    # force paging with a small window through the public arguments of the helper the tool uses
+    seen, off = "", 0
+    while True:
+        pg = li.page_reason(full, off, 20)
+        seen += pg["reason_excerpt"]
+        if not pg["reason_truncated"]:
+            break
+        off = pg["reason_next_offset"]
+    assert seen == full
+
+
+def test_today_is_asia_seoul(monkeypatch):
+    import datetime as real
+    import types
+
+    class FakeDT(real.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real.datetime(2026, 12, 12, 16, 0, tzinfo=real.timezone.utc).astimezone(tz)
+
+    fake = types.SimpleNamespace(datetime=FakeDT, timezone=real.timezone, timedelta=real.timedelta, date=real.date)
+    monkeypatch.setattr(server_mod, "datetime", fake)
+    assert server_mod._today() == "20261213"  # 01:00 KST; UTC date would be 20261212
+
+
+def test_reason_applies_flag(tools):
+    assert tools("law_info", mst="1")["reason_applies_to_this_law"] is True
+    FakeClient.law_kwargs = {"kind": "타법개정"}
+    out = tools("law_info", mst="2")
+    assert out["reason_applies_to_this_law"] is False and "reason_note" in out
 
 
 def test_upcoming_requires_law(tools):
