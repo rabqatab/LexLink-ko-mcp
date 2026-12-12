@@ -8,6 +8,10 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### Structured article fields: `statement`, `article`, `deleted_units`, `source_url` (issue #64)
+- New, additive: successful `law_josub`, `eflaw_josub`, `law_service` and `eflaw_service` responses that were given a `jo` (JSON and XML) carry four more top-level fields; `raw_content` and every existing field are unchanged, and the new keys are English only. `statement` is one Korean line ("민법 제840조(재판상 이혼원인), 2026-03-17 시행, 항 0개(번호 없는 본문), 호 6개"). `article` is `{label, title, text, effective_date, deleted, paragraphs[{label, text, deleted, items[{label, text, deleted, subitems[...]}]}]}` with the upstream dict-or-list shapes normalized: an unnumbered single 항 has `label: null`, labels read `제1항` / `제2호의2` / `가목` / `제289조의2`, and a "삭제 <2024.9.20>" placeholder gives `deleted: true` and `deleted_on: "2024-09-20"` (text kept). `deleted_units` lists the deleted units by path (`["제1항 제2호의2"]`). `source_url` is the human law.go.kr link `https://www.law.go.kr/법령/<law>/제840조` (percent-encoded; checked live 2026-12-13: it opens the law at that article, also for 가지조문; an unknown law name gives the 한글주소 error page).
+- With `hang`/`ho`/`mok` the structured fields hold only the selected unit (also when an XML body stays whole), with `article.unit` and the unit in `statement`. Not added without `jo`, on errors, on HTML, or when the page does not contain the requested article. Parsing lives in `src/lexlink/article_struct.py` (reused by the planned citation verifier, #65).
+
 #### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
 - Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
 - New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
@@ -762,6 +766,10 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 조문 구조화 필드: `statement`, `article`, `deleted_units`, `source_url` (이슈 #64)
+- 신규(추가만): `jo`를 준 `law_josub`, `eflaw_josub`, `law_service`, `eflaw_service` 성공 응답(JSON·XML)에 최상위 필드 4개를 더한다. `raw_content`와 기존 필드는 그대로이고 새 키는 모두 영문이다. `statement`는 한국어 한 줄 요약("민법 제840조(재판상 이혼원인), 2026-03-17 시행, 항 0개(번호 없는 본문), 호 6개"), `article`은 `{label, title, text, effective_date, deleted, paragraphs[{label, text, deleted, items[{label, text, deleted, subitems[...]}]}]}`이며 업스트림의 dict/list 혼용 형태를 정규화한다. 번호 없는 단일 항은 `label: null`, 라벨은 `제1항`/`제2호의2`/`가목`/`제289조의2`, "삭제 <2024.9.20>"은 `deleted: true`와 `deleted_on: "2024-09-20"`(본문 텍스트 유지)이다. `deleted_units`는 삭제 단위의 경로(`["제1항 제2호의2"]`), `source_url`은 사람용 law.go.kr 링크 `https://www.law.go.kr/법령/<법령명>/제840조`(퍼센트 인코딩; 2026-12-13 실측으로 해당 조문 위치가 열리고 가지조문도 열림, 없는 법령명은 한글주소 오류 페이지)이다.
+- `hang`/`ho`/`mok`를 주면 구조화 필드는 고른 단위만 담고(XML 본문이 전체로 남아도 동일) `article.unit`과 `statement`에 단위가 표시된다. `jo`가 없거나 오류·HTML이거나 요청한 조문이 없는 페이지에는 붙지 않는다. 파싱은 `src/lexlink/article_struct.py`에 있고 인용 검증기(#65)가 재사용할 예정이다.
 
 #### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
 - 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.
