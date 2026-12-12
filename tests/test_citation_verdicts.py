@@ -749,3 +749,23 @@ def test_queued_request_is_not_sent_after_its_caller_gave_up(monkeypatch):
     release.set()
     pool.shutdown(wait=True)
     assert hits == []                      # the queued job saw it was abandoned and never sent
+
+
+def test_worker_read_timeout_is_min_of_remaining_and_30s():
+    import time as _t
+    import httpx
+    from lexlink import client as client_mod
+    from lexlink import upstream_count as uc
+
+    assert client_mod.WORKER_READ_TIMEOUT_S == 30.0
+    seen = []
+    c = client_mod.LawAPIClient(base_url="http://law.test", timeout=60)
+    c.client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: seen.append(r.extensions["timeout"]["read"]) or httpx.Response(200, text="{}", request=r)))
+    c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")
+    token = uc.set_deadline(_t.monotonic() + 5)
+    try:
+        c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")
+    finally:
+        uc.reset_deadline(token)
+    assert seen[0] == 30.0 and 4 < seen[1] <= 5

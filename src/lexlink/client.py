@@ -528,7 +528,7 @@ class DeadlineTimeout(httpx.TimeoutException):
 # An abandoned worker ends at its next read (at most WORKER_READ_TIMEOUT_S per read), so it holds
 # a thread and a connection for at most that long after its caller gave up; interpreter shutdown
 # waits for running workers by the same bound.
-WORKER_READ_TIMEOUT_S = 15.0
+WORKER_READ_TIMEOUT_S = 30.0
 _REQUEST_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="lexlink-http")
 
 
