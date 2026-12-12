@@ -605,7 +605,9 @@ def test_article_inside_a_just_cited_family_range_is_the_parent_law(monkeypatch,
            for c in out["citations"]]
     assert got == [("external", "근로기준법", 60, None), ("external", "근로기준법", 61, None),
                    ("external", "근로기준법", 62, None), ("external", "근로기준법", 60, 2)]
-    assert "warnings" not in out
+    # the decree has a 제60조 too: kept with the 근로기준법 range, but flagged (round 4)
+    (w,) = out["warnings"]
+    assert "'제60조 제2항'는 같은 문장에서 방금 인용한 근로기준법 조문 범위" in w
 
 
 @pytest.mark.unit
@@ -672,3 +674,46 @@ def test_no_date_note_on_a_failed_extraction(monkeypatch):
     fn = server_mod.create_server()._tool_manager.get_tool("article_citation").fn
     out = asyncio.run(fn(mst="286771", law_name="근로기준법", article=23))
     assert "version_note" not in out and "warnings" not in out
+
+
+# ------------------------------------------------------------ fourth review: S1, S2
+
+@pytest.mark.unit
+def test_just_cited_range_respects_junyong_and_warns_when_source_has_it(monkeypatch, ex):
+    # "법 제60조부터 제62조까지 … 제61조를 준용한다": 준용 of the decree's own 제61조
+    art = ('<p>' + L("sfon1", "법") + ' ' + L("sfon2", "제60조부터 제62조") + '까지의 규정에 따른 휴가에 관하여는 '
+           + L("sfon2", "제61조") + '를 준용한다</p>')
+    out = _decree(monkeypatch, ex, {7: art}, 7, extra=(61,))
+    assert [(c["type"], c.get("target_article")) for c in out["citations"]][-1] == ("internal", 61)
+    assert "warnings" not in out
+    # without 준용 the range rule applies; the decree also has 제61조, so it warns
+    art2 = art.replace("를 준용한다", "에 따른 기준")
+    out = _decree(monkeypatch, CitationExtractor(request_delay=0), {7: art2}, 7, extra=(61,))
+    assert out["citations"][-1]["type"] == "external" and out["citations"][-1]["target_law_name"] == "근로기준법"
+    (w,) = out["warnings"]
+    assert "방금 인용한 근로기준법 조문 범위" in w and "수도 있으니 조문 본문으로 확인하세요" in w
+
+
+@pytest.mark.unit
+def test_same_article_number_with_junyong_stays_internal(monkeypatch, ex):
+    art = ('<p>' + L("sfon1", "법") + ' ' + L("sfon2", "제14조") + '에 따른 신고에 관하여는 '
+           + L("sfon2", "제14조") + '를 준용한다</p>')
+    out = _decree(monkeypatch, ex, {9: art}, 9, extra=(14,))
+    assert [(c["type"], c.get("target_law_name"), c.get("target_article")) for c in out["citations"]] == [
+        ("external", "근로기준법", 14), ("internal", None, 14)]
+    assert "warnings" not in out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("html,expected", [
+    ('<p>' + L("sfon1", "「민법」") + ' ' + L("sfon2", "제1조") + ' 및 부칙 ' + L("sfon2", "제3조") + '</p>',
+     [("external", "민법", 1), ("external", "민법 부칙", 3)]),
+    ('<p>' + L("sfon1", "「민법」") + ' 부칙 ' + L("sfon2", "제2조") + ' 및 부칙 ' + L("sfon2", "제3조") + '</p>',
+     [("external", "민법 부칙", 2), ("external", "민법 부칙", 3)]),
+    ('<p>' + L("sfon2", "제1조") + ' 및 부칙 ' + L("sfon2", "제3조") + '</p>',
+     [("internal", None, 1), ("internal", "근로기준법 부칙", 3)]),
+])
+def test_listed_buchik_follows_the_current_law(html, expected):
+    ex = CitationExtractor(request_delay=0)
+    cits = ex.consolidate_citations(ex.parse_citations(html, "근로기준법"))
+    assert [(c.citation_type, c.target_law_name, c.target_article) for c in cits] == expected

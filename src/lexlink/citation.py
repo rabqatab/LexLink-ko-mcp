@@ -56,6 +56,8 @@ class Citation:
     family: bool = False                      # a bare 법/영/규칙 link mapped to a related law (parsing aid)
     buchik: bool = False                      # article of a 부칙, not of a main body (parsing aid)
     after_family: Optional[str] = None        # related law named earlier in the same sentence (parsing aid)
+    range_guess: bool = False                 # put in a related law's just-cited range (parsing aid)
+    gap_after: str = ""                       # plain text right after the link (parsing aid)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -386,6 +388,12 @@ class CitationExtractor:
         for c in citations:
             if c.citation_type == "external" and c.target_law_name in related:
                 last_related = c.target_law_name
+                if c.range_guess and (c.target_article, c.target_article_branch or 0) in anchors:
+                    label = f"제{c.target_article}조" + (f"의{c.target_article_branch}" if c.target_article_branch else "")
+                    warnings.append(
+                        f"{article_display}의 '{c.target_text}'는 같은 문장에서 방금 인용한 {c.target_law_name} 조문 범위에 "
+                        f"들어 있어 {c.target_law_name}의 조문으로 적었습니다. 이 법령에도 {label}가 있어 이 법령의 조문일 "
+                        "수도 있으니 조문 본문으로 확인하세요")
                 continue
             if c.citation_type != "internal" or c.buchik or c.target_article is None:
                 continue
@@ -492,6 +500,7 @@ class CitationExtractor:
             if not citation:
                 continue
             citation.gap_before = self._gap_before(link)
+            citation.gap_after = self._gap_after(link)
             block = link.find_parent(['p', 'li', 'td'])
             citation.block = id(block if block is not None else link.parent)
 
@@ -665,6 +674,21 @@ class CitationExtractor:
             citation.target_law_name = f"{source_law_name} 부칙"
 
     @staticmethod
+    def _gap_after(link) -> str:
+        """Plain text after this link, up to the next link."""
+        parts = []
+        for sib in link.next_siblings:
+            if getattr(sib, 'name', None) == 'a':
+                break
+            parts.append(sib.get_text() if hasattr(sib, 'get_text') else str(sib))
+        return "".join(parts)
+
+    @staticmethod
+    def _junyong(citation: Citation) -> bool:
+        """"제61조를 준용한다" / "…준용하는 제9조": a 준용 anchor next to the article."""
+        return '준용' in citation.gap_before or '준용' in citation.gap_after[:20]
+
+    @staticmethod
     def _gap_before(link) -> str:
         """Plain text between the previous citation link and this one."""
         parts = []
@@ -804,6 +828,12 @@ class CitationExtractor:
                     last.buchik = True
                     citation = last
                 else:
+                    gap0 = citation.gap_before.strip()
+                    if (current_external_law and citation.citation_type == "internal"
+                            and re.fullmatch(r'(?:,|및|또는|ㆍ|와|과)\s*부칙', gap0)):
+                        # "「민법」 제1조 및 부칙 제3조": the 부칙 of the law being listed
+                        citation.citation_type = "external"
+                        citation.target_law_name = re.sub(r'\s*부칙$', '', current_external_law) + " 부칙"
                     consolidated.append(citation)
                 if citation.citation_type == "external":
                     current_external_law, current_internal_article_idx = citation.target_law_name, None
@@ -876,7 +906,7 @@ class CitationExtractor:
                             continue
                         # Else: external law already has article, treat as new internal
 
-                if family_ctx and citation.target_article is not None:
+                if family_ctx and citation.target_article is not None and not self._junyong(citation):
                     just_cited = {(c.target_article, c.target_article_branch or 0)
                                   for c in consolidated[family_start:]
                                   if c.citation_type == "external" and c.target_law_name == family_ctx[0]}
@@ -885,12 +915,13 @@ class CitationExtractor:
                         # related law's articles just cited in this sentence (#83 review SF-1)
                         citation.citation_type = "external"
                         citation.target_law_name = family_ctx[0]
+                        citation.range_guess = True  # _check_internal_targets warns if the source has it too
                         consolidated.append(citation)
                         current_external_law = family_ctx[0]
                         current_internal_article_idx = None
                         continue
                 if (family_ctx and citation.target_article is not None
-                        and '준용' not in citation.gap_before):
+                        and not self._junyong(citation)):
                     # a bare article in the same sentence after "법 제N조 …" in a subordinate
                     # law: the source's own article or the related law's. _check_internal_targets
                     # decides with the source body (#83 review); measured on 건축법 시행령, most
@@ -988,6 +1019,7 @@ class CitationExtractor:
             k = key(c)
             first = seen.get(k)
             if first is not None and (c.range_text or first.range_text) and c.target_article is not None:
+                first.range_guess = first.range_guess or c.range_guess  # keep the "maybe own article" check
                 if c.range_text and not first.range_text:
                     first.range_text = c.range_text
                     first.range_note = first.range_note or c.range_note
