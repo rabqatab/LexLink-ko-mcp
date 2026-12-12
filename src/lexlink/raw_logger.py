@@ -342,7 +342,7 @@ def _tool_payload(result: dict) -> Optional[dict]:
     return None
 
 
-_CODE_RE = re.compile(r"^[a-z0-9_]{2,40}$")
+_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 _DICT_CODE_RE = re.compile(r"^[A-Za-z0-9_]{2,40}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_CODES = 10

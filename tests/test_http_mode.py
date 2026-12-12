@@ -1652,3 +1652,15 @@ def test_unknown_session_404_body_has_marker():
     sent = asyncio.run(call(SessionBindingMiddleware(json_app({"x": 1}, status=404)),
                             make_scope(headers=[("mcp-session-id", "a" * 32)]), b"{}"))
     assert b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body") == b'{"x": 1}'
+
+
+def test_real_stack_unknown_session_404_has_marker(monkeypatch):
+    _two_token_env(monkeypatch)
+    with TestClient(http_server.create_app()) as c:
+        h = _hdr("0" * 32)
+        for method in ("POST", "GET", "DELETE"):
+            r = c.request(method, "/mcp", headers=h, json=LIST if method == "POST" else None)
+            assert r.status_code == 404, method
+            data = r.json()
+            assert data["error"]["data"]["error_code"] == "session_not_found"
+            assert int(r.headers["content-length"]) == len(r.content)

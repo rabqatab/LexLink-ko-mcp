@@ -418,12 +418,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         )
 
     def _check_article_present_suggest(response: dict, jo_code: Optional[str], response_type: str,
-                                       probe) -> dict:
+                                       probe, raw_jo=None) -> dict:
         """_check_article_present, plus: when a 6-digit jo decoded to a missing article,
         probe plausible alternative readings (probe(code) -> response) and add a hint for
         the ones that exist. Only runs on the error path; probe failures are ignored."""
         result = _check_article_present(response, jo_code, response_type)
         if result is response or not jo_code or result.get("status") != "error":
+            return result
+        # Only a bare 6-digit string can be a mistyped code; "제10조의10" etc. were read as written.
+        if not re.fullmatch(r"[0-9]{6}", str(raw_jo).strip()):
             return result
         found = []
         for cand in jo_alternative_codes(jo_code):
@@ -437,7 +440,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             hints = list(result.get("hints") or [])
             for cand in found:
                 art = str(int(cand[:4]))
-                hints.insert(0, f'{describe_jo(cand)}을(를) 뜻했다면 jo="{cand}" 또는 jo="{art}"로 조회하세요. '
+                hints.insert(0, f'뜻한 조문이 {describe_jo(cand)}라면 jo="{cand}" 또는 jo="{art}"로 조회하세요. '
                                 f'If you meant {describe_jo(cand)}, use jo="{cand}" or jo="{art}".')
             result = dict(result)
             result["hints"] = hints
@@ -821,7 +824,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Retrieve specific article (RECOMMENDED):
-            >>> eflaw_service(mst="279823", jo="017400", type="XML")  # 자본시장법 제174조
+            >>> eflaw_service(mst="279823", jo="174", type="XML")  # 자본시장법 제174조 (6-digit "017400" also accepted)
 
             Retrieve full law (WARNING: large response for some laws):
             >>> eflaw_service(id="1747", type="XML")
@@ -850,6 +853,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if id and mst and ef_yd:
             id = None  # with ID present upstream ignores MST/efYd (returns {} or the current text)
         sections, offset, max_chars = guards.validate_size_args(sections, offset, max_chars, type, "law")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "eflaw", "type": type}
         if id: snake_params["id"] = id
@@ -863,10 +867,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
         return _check_article_present_suggest(
-            response, jo, type,
+            response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
-                                  snake_params={**snake_params, "jo": c}, response_type=type,
-                                  size_mode="law", has_jo=True))
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 4: law_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -927,7 +930,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Retrieve specific article (RECOMMENDED):
-            >>> law_service(mst="279823", jo="017400", type="XML")  # 자본시장법 제174조
+            >>> law_service(mst="279823", jo="174", type="XML")  # 자본시장법 제174조 (6-digit "017400" also accepted)
 
             Retrieve full law (WARNING: large response for some laws):
             >>> law_service(id="009682", type="XML")
@@ -941,6 +944,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if not id and not mst and not lm:
             raise ValueError("One of 'id', 'mst' or 'lm' parameter is required")
         sections, offset, max_chars = guards.validate_size_args(sections, offset, max_chars, type, "law")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "law", "type": type}
         if id: snake_params["id"] = id
@@ -955,10 +959,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
         return _check_article_present_suggest(
-            response, jo, type,
+            response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
-                                  snake_params={**snake_params, "jo": c}, response_type=type,
-                                  size_mode="law", has_jo=True))
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1004,7 +1007,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Query 자본시장법 제174조:
-            >>> eflaw_josub(mst="279823", jo="017400", type="XML")
+            >>> eflaw_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
             >>> eflaw_josub(mst="276925", jo="000300", hang="000100", type="XML")
@@ -1021,6 +1024,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             )
         if id and mst and ef_yd:
             id = None  # with ID present upstream ignores MST/efYd (returns {} or the current text)
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "eflawjosub", "type": type}
         if id: snake_params["id"] = id
@@ -1033,7 +1037,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         response = run_service(get_client=_get_client, target="eflawjosub",
                                snake_params=snake_params, response_type=type)
         return _check_article_present_suggest(
-            response, jo, type,
+            response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
 
@@ -1076,7 +1080,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Query 자본시장법 제174조:
-            >>> law_josub(mst="279823", jo="017400", type="XML")
+            >>> law_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
             >>> law_josub(mst="276925", jo="000300", hang="000100", type="XML")
@@ -1085,6 +1089,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         resolved_oc = resolve_oc(override_oc=oc)
         if not id and not mst:
             raise ValueError("Either 'id' or 'mst' parameter is required")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "lawjosub", "type": type}
         if id: snake_params["id"] = id
@@ -1096,7 +1101,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         response = run_service(get_client=_get_client, target="lawjosub",
                                snake_params=snake_params, response_type=type)
         return _check_article_present_suggest(
-            response, jo, type,
+            response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
 
@@ -3527,7 +3532,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             >>> jo_rlt_lstrm_search(query="저작권법", jo="35의5")
-            >>> jo_rlt_lstrm_search(law_id="001823", jo="003505")
+            >>> jo_rlt_lstrm_search(law_id="001823", jo="3")  # "003505" (제35조의5) also accepted
         """
         from ._helpers import ToolValidationError
         from .linkage import attach_parsed_data, normalize_jo_code
