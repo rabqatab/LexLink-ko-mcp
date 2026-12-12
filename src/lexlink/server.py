@@ -4690,7 +4690,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             # "full" = only when the previous page was truncated (nothing more to find otherwise) |
             # "first_full" = only when the first search's page 1 was truncated (page 2 exists).
             exact_retry_requested = exact_retry
-            if exact_retry and get_resolver().resolve(law_name) != law_name:
+            if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
             stages: list = [({}, "first")]
             if include_repealed:
@@ -4734,12 +4734,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     break
             if kind is None:
                 # a registered alias (자통법 → 자본시장과 금융투자업에 관한 법률) the search rewrote to the official name
-                official = get_resolver().resolve(law_name)
-                if official and official != law_name and law_name_match_kind(searched_rows, official) == "exact":
+                # the cleaned name (#86: "「근기법」" resolves like "근기법"; quoting never changes the result)
+                official = get_resolver().resolve(query_name)
+                if official and official != query_name and law_name_match_kind(searched_rows, official) == "exact":
                     rows = select_law_rows(searched_rows, official, strict=True)
                     # #86: only the static seed table is "alias"; a learned 법령약칭명 is "abbreviation", the
                     # same value (and caveat) the cold lsAbrv/target=law lookup below gives
-                    if get_resolver().is_seed_alias(law_name):
+                    if get_resolver().is_seed_alias(query_name):
                         kind = "alias"
                         name_warnings.append(
                             f"입력값 '{law_name}'은(는) 약칭입니다. 정식 법령명 "
@@ -4758,7 +4759,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if not rows and _abbrev_lookup:
                 # #81: target=eflaw does not search 법령약칭명, so a registered 약칭 that is not in the local
                 # alias table (성폭력처벌법, 집시법) is looked up once (cached lsAbrv list, else target=law)
-                official = _registered_abbreviation(law_name, resolved_oc)
+                official = _registered_abbreviation(query_name, resolved_oc)
                 if isinstance(official, dict):
                     return official   # upstream failure: never LAW_NOT_FOUND
                 if official and normalize_law_name(official) != normalize_law_name(law_name):
@@ -4787,7 +4788,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         # only law_as_of / law_info / upcoming_changes take a 법령ID; only for the same name
                         # spelled differently (#86: never 민법 시행령 -> 난민법 시행령, a mere similar name)
                         hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
-                    if wn not in cn and cn not in wn:
+                    wd, cd = wn.replace("ㆍ", ""), cn.replace("ㆍ", "")   # a dropped ㆍ is the same name (#86)
+                    if wd not in cd and cd not in wd:
                         hints.append(f"'{law_name}'은(는) 약칭일 수 있으나 약칭표에 없습니다. 전체 공식 명칭"
                                      "(예: '정보통신망 이용촉진 및 정보보호 등에 관한 법률')으로 다시 호출하세요.")
                 # VALIDATION_ERROR + reason LAW_NOT_FOUND (+ closest candidates) for every caller (same as #65)
