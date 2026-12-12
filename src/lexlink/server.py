@@ -43,6 +43,7 @@ from .law_extras import (
 from .ranking import detect_query_language, should_apply_ranking, rank_search_results
 from .resolver import get_resolver
 from .tool_policy import policy_meta
+from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
 from ._helpers import (
     LexLinkRequestMiddleware, install_sdk_log_masking,
@@ -506,6 +507,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         """Add a law to the cache (called after search results are ranked)."""
         if not full_name or not law_id:
             return
+        if oc_contains_secret(full_name, law_id, abbrev, law_type):
+            return  # shared by every caller (lexlink://laws/frequently-used): never learn an OC
         entry = {
             "id": str(law_id),
             "full_name": full_name,

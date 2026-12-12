@@ -52,7 +52,7 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 - `Accept`가 없거나 `Accept: */*`인 요청도 처리합니다(이전 406).
 - 세션 요청에 핸드셰이크 버전이 아닌 `MCP-Protocol-Version`(예: `2026-07-28`, 잘못된 값)을 붙이면 2026 경로로 가서 HTTP 400 `-32602`입니다(이전 400 `-32600` "Unsupported protocol version").
 
-공유 응답 캐시: 호출자 자신의 `X-LexLink-OC`가 응답 본문에 글자 그대로 들어 있으면(업스트림이 자유 문장에 OC를 되풀이하는 경우 등) 그 응답은 그 호출자에게만 마스킹해 돌려주고 캐시에 넣지 않습니다. 아주 짧거나 흔한 문자열인 OC는 그만큼 캐시 적중이 줄어듭니다.
+공유 응답 캐시: 호출자 자신의 `X-LexLink-OC`가 응답 본문에 글자 그대로 들어 있으면(업스트림이 자유 문장에 OC를 되풀이하는 경우 등) 그 응답은 그 호출자에게만 마스킹해 돌려주고 캐시에 넣지 않습니다. 아주 짧거나 흔한 문자열인 OC는 그만큼 캐시 적중이 줄어듭니다. 같은 이유로 서버 OC나 호출자 OC가 들어 있는 검색 결과 행은 모든 호출자가 함께 보는 법령명 캐시(`lexlink://laws/frequently-used`)와 약칭 맵에 학습하지 않습니다.
 
 타이머와 상한(하나씩만 적용):
 - 세션 유휴 만료는 `LEXLINK_SESSION_IDLE_TTL_SEC`(기본 3600초) 하나뿐입니다. SDK 자체의 `session_idle_timeout`(SDK 기본 1800초)은 끕니다.

@@ -321,3 +321,41 @@ def test_resource_read_uses_its_own_request_oc_not_the_session_creators(monkeypa
         seen.clear()
         _call(c, h, "law_search", {"query": "형법"}, rid=53)
         assert {o for _, o in seen} == {ENV_OC}
+
+
+@pytest.mark.parametrize("tool", ["law_search", "eflaw_search"])
+def test_learned_law_names_never_carry_another_callers_oc(monkeypatch, app_env, tool):
+    """alice's OC echoed by the upstream in 법령명한글 must not be learned into the process-global
+    law-name cache (lexlink://laws/frequently-used) or the resolver aliases bob reads."""
+    from lexlink.resolver import get_resolver
+    seen, mode, tmp = app_env
+    _flag(monkeypatch)
+    mode["echo_free_text"] = True
+    with TestClient(http_server.create_app()) as c:
+        alice = _session(c)
+        _, text = _call(c, alice, tool, {"query": "민법"}, HDR_OC)
+        assert "echo" in text and HDR_OC not in text
+        mode["echo_free_text"] = False
+        bob = _session(c)
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 60, "method": "resources/read",
+                                 "params": {"uri": "lexlink://laws/frequently-used"}},
+                   headers={**bob, "X-LexLink-OC": HDR_OC2})
+        assert r.status_code == 200 and "민법" in r.text
+        assert HDR_OC not in r.text and "echo" not in r.text
+        assert HDR_OC not in _read_resource(c, bob, "민법 echo", oc=HDR_OC2, rid=61)
+    res = get_resolver()
+    assert HDR_OC not in repr(res._aliases) and HDR_OC not in repr(res._name_to_id)
+    assert HDR_OC not in _logs(tmp)
+
+
+def test_contains_secret_oc(monkeypatch):
+    from lexlink import oc_context
+    monkeypatch.setenv("OC", ENV_OC)
+    monkeypatch.setenv("LEXLINK_ACCEPT_OC_HEADER", "true")
+    assert oc_context.contains_secret_oc(f"x {ENV_OC}") and not oc_context.contains_secret_oc("민법", None)
+    token = oc_context.begin_request_oc({oc_context.OC_HEADER: HDR_OC})
+    try:
+        assert oc_context.contains_secret_oc({"a": [f"{HDR_OC}"]})
+        assert not oc_context.contains_secret_oc({"a": ["민법"]})
+    finally:
+        oc_context.end_request_oc(token)

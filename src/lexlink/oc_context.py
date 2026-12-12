@@ -89,3 +89,29 @@ def secret_ocs() -> list[str]:
         if v and v not in out:
             out.append(v)
     return out
+
+
+def contains_secret_oc(*values: Any) -> bool:
+    """True when the server env OC or the current request OC occurs literally in any of
+    ``values`` (strings, or dicts/lists checked through their JSON form).
+
+    Used before learning into process-global stores (law-name cache, resolver aliases) that are
+    shared by every caller: such a row is simply not learned.
+    """
+    secrets = secret_ocs()
+    if not secrets:
+        return False
+    import json
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                return True  # cannot check: do not learn
+        if any(oc in text for oc in secrets):
+            return True
+    return False
