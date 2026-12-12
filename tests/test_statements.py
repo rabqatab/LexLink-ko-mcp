@@ -310,3 +310,33 @@ def test_slim_cut_list_body_names_the_unit():
     assert t.startswith("조문단위 463건 중 13건만 남음(SLIM_RESPONSE")
     other = _size_tail({}, "판례내용", {}, ["raw_content.PrecService.판결요지: 900자 중 300자만 표시"])
     assert other == "판례내용 전체; SLIM_RESPONSE 크기 한도로 다른 필드(판결요지)가 잘림"
+
+
+def test_slim_cut_of_a_brief_names_the_full_body():
+    from lexlink.statements import _size_tail
+    t = _size_tail({"full_body_chars": 34834, "truncated": True}, "판례내용", {},
+                   ["raw_content.PrecService.판례내용: 5252자 중 3546자만 표시"])
+    assert t.startswith("판례내용 34,834자 중 brief 5,252자, 그중 3,546자만 남음(SLIM_RESPONSE")
+
+
+def test_slim_cut_of_a_page_warns_about_next_offset():
+    from lexlink.statements import NEXT_OFFSET_WARNING, _size_tail
+    t = _size_tail({"next_offset": 57}, "조문 본문", {"max_chars": 20000},
+                   ["raw_content.법령.조문.조문단위: 40건 중 12건만 표시"])
+    assert t.startswith("조문단위 40건 중 12건만 남음(") and t.endswith(NEXT_OFFSET_WARNING)
+
+
+def test_shortening_cuts_at_a_clause_and_keeps_the_slim_warning():
+    from lexlink._helpers import _json_size
+    from lexlink.statements import NEXT_OFFSET_WARNING, prepend_within_limit
+    st = ("대법원 2022-08-19 선고 2021도3451 판결(강제추행): 조문단위 40건 중 12건만 남음"
+          "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조). " + NEXT_OFFSET_WARNING)
+    base = ok({"x": 1})
+    full = _json_size({"statement": st, **base})
+    room = full - 10
+    out = prepend_within_limit(st, base, room)
+    assert out["statement"] != st and _json_size(out) <= room < full
+    assert "…" in out["statement"] and out["statement"].endswith(NEXT_OFFSET_WARNING)
+    assert "[SLIM_RESPONSE로 잘림]" in out["statement"]
+    head = out["statement"].split("…")[0]
+    assert st.startswith(head) and st[len(head)] in " "  # cut right after a boundary

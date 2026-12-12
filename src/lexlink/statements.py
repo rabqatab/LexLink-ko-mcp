@@ -5,7 +5,8 @@ is renamed, moved, reshaped or removed. A result that already carries a ``statem
 prec_status, law_constitutional_check, article views from #64) is returned as is, and so are
 errors, non-dict results and anything the builder cannot read. The statement only reports what
 the response itself holds (counts, the case/rule/law it names, whether the body is whole); it
-never adds a legal conclusion.
+never adds a legal conclusion. Under SLIM_RESPONSE the statement may be shortened at a clause
+boundary or left out when the response has no room for it (prepend_within_limit).
 
 It is applied by the tool registration wrapper in ``server.py`` to the MCP-facing call only, so
 results that one tool embeds from another stay unchanged.
@@ -189,6 +190,9 @@ BODY_FIELDS = {"판례내용": ("판례내용",), "전문": ("전문",), "이유
 _CUT_RE = re.compile(r"^(?P<path>[^:]+): (?P<b>\d+)(?P<u>자|건) 중 (?P<a>\d+)(?:자|건)만 표시")
 
 
+NEXT_OFFSET_WARNING = "주의: next_offset은 잘린 부분을 건너뜀 — max_chars를 줄여 다시 호출"
+
+
 def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
     """(entry describing the body cut or None, leaf names of the other cut fields)."""
     keys = BODY_FIELDS.get(body_name, (body_name,))
@@ -215,8 +219,20 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
             leaf = body.group("path").split(".")[-1]
             what = ("응답 본문(raw_content)" if body.group("path") == "raw_content"
                     else leaf if body.group("u") == "건" else body_name)
-            return (f"{what} {_n(body.group('b'))}{body.group('u')} 중 {_n(body.group('a'))}{body.group('u')}만 남음"
-                    "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)")
+            u, b, a = body.group("u"), int(body.group("b")), body.group("a")
+            full = result.get("full_body_chars")
+            paged = result.get("next_offset") is not None or any(
+                (args or {}).get(k) is not None for k in ("offset", "max_chars"))
+            if u == "자" and what == body_name and isinstance(full, int) and full > b:
+                view = "이 쪽" if paged else "brief"
+                head = f"{body_name} {_n(full)}자 중 {view} {_n(b)}자, 그중 {_n(a)}자만 남음"
+            else:
+                head = f"{what} {_n(b)}{u} 중 {_n(a)}{u}만 남음"
+            text = head + "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
+            if result.get("next_offset") is not None:
+                # next_offset was computed before the guard cut this page (separate issue)
+                text += f". {NEXT_OFFSET_WARNING}"
+            return text
         if not others:
             return f"{body_name} 일부만 남았을 수 있음(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
         tail = _size_tail(result, body_name, args)
@@ -424,20 +440,55 @@ def _new_cut_fields(before: dict, after: dict) -> Optional[list]:
     return [str(e) for e in new[len(old):]] if new[:len(old)] == old else [str(e) for e in new]
 
 
+def _clause_ends(text: str) -> list:
+    """Indexes just after a sentence/clause mark (. ; , : or a closing parenthesis) that is
+    outside parentheses and followed by a space."""
+    ends, depth = [], 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in ".;,:)" and i + 1 < len(text) and text[i + 1] == " ":
+            ends.append(i + 1)
+    return ends
+
+
+def _short_forms(statement: str):
+    """Shorter statements, longest first: cut at a sentence/clause boundary outside parentheses,
+    keeping the SLIM notice and the next_offset warning when the statement had them."""
+    seen = len(statement)
+    for end in sorted(_clause_ends(statement), reverse=True):
+        head = statement[:end].rstrip()
+        if len(head) < STATEMENT_MIN_CHARS:
+            break
+        warn = []
+        if "SLIM_RESPONSE" in statement and "SLIM_RESPONSE" not in head:
+            warn.append("[SLIM_RESPONSE로 잘림]")
+        if NEXT_OFFSET_WARNING in statement and NEXT_OFFSET_WARNING not in head:
+            warn.append(NEXT_OFFSET_WARNING)
+        text = head + "…" + ("".join(" " + w for w in warn))
+        if len(text) < seen:
+            seen = len(text)
+            yield text
+    warn = [w for w, on in (("[SLIM_RESPONSE로 잘림]", "SLIM_RESPONSE" in statement),
+                            (NEXT_OFFSET_WARNING, NEXT_OFFSET_WARNING in statement)) if on]
+    if warn and len(" ".join(warn)) < seen:
+        yield " ".join(warn)
+
+
 def prepend_within_limit(statement: str, out: dict, limit_bytes: Optional[int]) -> dict:
-    """``{"statement": statement, **out}``; under a byte limit the statement is shortened (or left
-    out) so the rest of ``out`` is never cut for it."""
+    """``{"statement": statement, **out}``. Under a byte limit (SLIM_RESPONSE) the statement is
+    shortened at a clause boundary, keeping the SLIM warning when possible, or left out entirely
+    when even that does not fit: the rest of ``out`` is never cut for it."""
     from ._helpers import _json_size
     cand = {"statement": statement, **out}
     if limit_bytes is None or _json_size(cand) <= limit_bytes:
         return cand
-    text = statement
-    while len(text) > STATEMENT_MIN_CHARS:
-        text = text[:max(STATEMENT_MIN_CHARS, int(len(text) * 0.8))].rstrip() + "…"
+    for text in _short_forms(statement):
         cand = {"statement": text, **out}
         if _json_size(cand) <= limit_bytes:
             return cand
-        text = text[:-1]
     return out
 
 
