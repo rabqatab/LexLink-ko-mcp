@@ -719,3 +719,33 @@ def test_client_deadline_is_hard_after_a_stall():
     finally:
         assert uc.end_counter(counter) == 1   # the unsent request is not counted
         uc.reset_deadline(token)
+
+
+# ---- re-review 3 (57f883e) -------------------------------------------------------------------------
+
+def test_bound_with_space_or_particle():
+    t = "6개월 내에 신청하고 20일 내에 결정하며 6개월을 초과하는 경우"
+    assert _nums(["6개월 이내", "20일 이내", "6개월 초과", "20일 이상"], t) == \
+        ["match", "match", "match", "bound_mismatch"]
+
+
+def test_queued_request_is_not_sent_after_its_caller_gave_up(monkeypatch):
+    import concurrent.futures as cf
+    import threading
+    import time as _t
+    import httpx
+    from lexlink import client as client_mod
+
+    pool = cf.ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(client_mod, "_REQUEST_POOL", pool)
+    release = threading.Event()
+    pool.submit(release.wait, 5)          # the only worker is busy
+    hits = []
+    c = client_mod.LawAPIClient(base_url="http://law.test", timeout=0.3)
+    c.client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: hits.append(1) or httpx.Response(200, text='{"LawSearch": {"totalCnt": "0"}}', request=r)))
+    out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")
+    assert out["error_code"] == "TIMEOUT"
+    release.set()
+    pool.shutdown(wait=True)
+    assert hits == []                      # the queued job saw it was abandoned and never sent

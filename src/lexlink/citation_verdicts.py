@@ -80,7 +80,7 @@ _CALENDAR_BEFORE_RE = re.compile(r"(?:매년|매월|매해|해마다|올해|금�
 # "N년 M개월" is one quantity (18개월), never 1년 and 6개월 separately
 _COMPOUND_RE = re.compile(rf"(?<![0-9.,])({_DIGITS}|{_KO_NUM})\s*년\s*({_DIGITS}|{_KO_NUM})\s*개월")
 _BOUND_WORDS = {"이상": "ge", "초과": "gt", "이하": "le", "이내": "le", "내": "le", "미만": "lt"}
-_BOUND_AFTER_RE = re.compile(r"^\s*(이상|이하|이내|미만|초과)|^(내)(?:(?![가-힣])|(?=에))")
+_BOUND_AFTER_RE = re.compile(r"^\s*(?:(?:을|를|이|가)\s*)?(이상|이하|이내|미만|초과)|^\s*(내)(?:(?![가-힣])|(?=에))")
 _QUOTE_HEAD_RE = re.compile(r"^(?:징역|벌금|금고|구류|자격정지|과태료)\s*")
 _QUOTE_BOUND_RE = re.compile(r"\s*(이상|이하|이내|미만|초과)(?=\s*(?:의)?\s*(?:징역|벌금|금고|구류|자격정지|과태료)?\s*$)")
 _QUOTE_TAIL_RE = re.compile(r"(?:\s*의)?(?:\s*(?:징역|벌금|금고|구류|자격정지|과태료))?\s*$")

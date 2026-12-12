@@ -6,6 +6,7 @@ error normalization, and request logging.
 """
 
 import concurrent.futures
+import contextvars
 import json
 import logging
 import threading
@@ -523,7 +524,11 @@ class DeadlineTimeout(httpx.TimeoutException):
         self.by_context = by_context
 
 
-# worker threads that run requests so a total deadline can be enforced (see LawAPIClient._get)
+# Worker threads that run requests so a total deadline can be enforced (see LawAPIClient._get).
+# An abandoned worker ends at its next read (at most WORKER_READ_TIMEOUT_S per read), so it holds
+# a thread and a connection for at most that long after its caller gave up; interpreter shutdown
+# waits for running workers by the same bound.
+WORKER_READ_TIMEOUT_S = 15.0
 _REQUEST_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="lexlink-http")
 
 
@@ -564,9 +569,15 @@ class LawAPIClient:
                                   "request not sent", by_context=True)
         count_upstream_call()
         abandoned = threading.Event()
-        timeout = httpx.Timeout(max(0.1, deadline - now))
 
         def fetch() -> httpx.Response:
+            # a queued job must not start once its caller gave up or its deadline passed
+            remaining = deadline - time.monotonic()
+            if abandoned.is_set() or remaining <= 0:
+                raise DeadlineTimeout("LexLink: request abandoned before it was sent", by_context=by_context)
+            # per-phase timeouts are short so an abandoned, stalled worker frees its thread and
+            # connection soon after the caller's deadline (not after another full cap)
+            timeout = httpx.Timeout(max(0.1, min(remaining, WORKER_READ_TIMEOUT_S)))
             with self.client.stream("GET", url, timeout=timeout, **kwargs) as r:
                 chunks = []
                 for chunk in r.iter_bytes():   # decoded bytes; the encoding headers are dropped below
@@ -577,7 +588,7 @@ class LawAPIClient:
                            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
                 return httpx.Response(r.status_code, headers=headers, content=b"".join(chunks), request=r.request)
 
-        future = _REQUEST_POOL.submit(fetch)
+        future = _REQUEST_POOL.submit(contextvars.copy_context().run, fetch)
         try:
             return future.result(timeout=max(0.05, deadline - time.monotonic()))
         except concurrent.futures.TimeoutError:
