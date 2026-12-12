@@ -46,7 +46,7 @@
 | Tool | 필수 인자 | 선택 인자 (기본값) |
 |---|---|---|
 | `prec_search` | - | query=*, display=20, page=1, type=JSON, search(기본 2=본문), sort, org, curt, jo, gana, date, prnc_yd, nb, dat_src_nm, pop_yn, case_type |
-| `prec_service` | id | lm, sections, offset, max_chars, type=JSON |
+| `prec_service` | id | lm, sections, offset, max_chars, check_overruled=false, type=JSON |
 | `prec_status` | - (case_number 또는 id 중 하나) | case_number, id, max_scan=5 |
 | `law_constitutional_check` | law_name, article | article_branch=0, max_scan=6 |
 | `detc_search` | - | query=*, display=20, page=1, type=JSON, search (키워드 기본 2), gana, sort, date, ed_yd, nb (문자열), pop_yn |
@@ -998,6 +998,19 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=prec&type=HTML&query=담보
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=HTML
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 ```
+
+### 변경 여부 함께 확인 (`check_overruled`)
+
+`prec_service(id, check_overruled=true)`는 응답에 `overruled_check`를 붙인다(기본 false: 응답과 업스트림 호출 수 불변). `prec_status`와 같은 코드(`run_overruled_check` → `run_prec_status`, id 기준)를 쓰므로 호출이 통상 7회(최대 약 18회) 늘어난다.
+
+| 필드 | 설명 |
+|------|------|
+| `verdict` | `overruled_found` / `possible_overruling_needs_review` / `not_found_in_scan` / `incomplete_search` / `unknown`(사건번호가 색인에 없음) / `unverifiable`(확인 실패, `error` 포함) |
+| `confidence`, `partial` | 근거의 최고 신뢰도(high/medium/low), 스캔이 부분적인지(목록 잘림, 읽지 못한 후보 등) |
+| `overruling_cases` | 변경 판결 목록: `case_number`, `id`, `decision_date`, `quote`(원문 그대로), `evidence`, `confidence` |
+| `upstream_calls`, `max_scan`, `searched_scope`, `note` | 쓴 호출 수와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
+
+확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 

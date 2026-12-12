@@ -813,3 +813,54 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         "caveats": caveats,
         "evidence_note": "quote는 업스트림 본문을 그대로 옮긴 것입니다(<br/> 제거, 공백만 정리).",
     }
+
+
+_VERDICTS = {
+    "overruled_found": "overruled_found",
+    "possible_overruling_needs_review": "possible_overruling_needs_review",
+    "no_overruling_found_in_searched_set": "not_found_in_scan",
+    "incomplete_search": "incomplete_search",
+    "case_not_found": "unknown",
+}
+_CONF_RANK = {"high": 3, "medium": 2, "low": 1}
+
+
+def overruled_check_note(max_scan: int) -> str:
+    return (f"스캔 한계 안의 결과입니다(이후 전원합의체 후보 최대 {max_scan}건 본문 확인, 인용 목록 최대 300건). "
+            "'not_found_in_scan'은 변경된 적 없다는 뜻이 아닙니다. 하급심 파기·헌재 결정·법령 개정은 다루지 않습니다.")
+
+
+def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN) -> dict:
+    """``overruled_check`` object for ``prec_service(check_overruled=True)``. Never raises: any failure
+    becomes ``{"verdict": "unverifiable", "error": ...}`` so the precedent body is still returned."""
+    max_scan = max(1, min(int(max_scan), MAX_SCAN_LIMIT))
+    base = {"max_scan": max_scan, "note": overruled_check_note(max_scan)}
+    try:
+        res = run_prec_status(get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id), max_scan=max_scan)
+    except Exception as e:  # noqa: BLE001 - the precedent itself must still be returned
+        return {"verdict": "unverifiable", "error": f"{type(e).__name__}: {str(e)[:200]}", **base}
+    if res.get("status") != "ok":
+        return {"verdict": "unverifiable",
+                "error": str(res.get("message") or res.get("error_code") or "prec_status failed")[:300], **base}
+    scope = res.get("searched_scope") or {}
+    st = res.get("overruling_status")
+    evidence = res.get("evidence") or []
+    best = max((_CONF_RANK.get(e.get("confidence"), 0) for e in evidence), default=0)
+    confidence = {3: "high", 2: "medium"}.get(best, "low")
+    partial = (st in ("incomplete_search", "case_not_found") or bool(scope.get("search_list_truncated"))
+               or bool(scope.get("not_scanned_en_banc")) or bool(scope.get("unreadable")) or bool(scope.get("unscannable")))
+    return {
+        "verdict": _VERDICTS.get(st, "unknown"),
+        "confidence": confidence,
+        "partial": partial,
+        "overruling_cases": [{"case_number": (e.get("source") or {}).get("case_number"),
+                              "id": (e.get("source") or {}).get("id"),
+                              "decision_date": (e.get("source") or {}).get("decision_date"),
+                              "quote": e.get("quote"), "evidence": e.get("evidence"),
+                              "confidence": e.get("confidence")} for e in evidence],
+        "leads": len(res.get("leads") or []),
+        "statement": res.get("statement"),
+        "upstream_calls": res.get("upstream_calls"),
+        "searched_scope": scope,
+        **base,
+    }
