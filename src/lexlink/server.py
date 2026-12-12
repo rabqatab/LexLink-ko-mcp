@@ -4379,6 +4379,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             # name search cannot see it; retry once with nw=1,2,3 unless an exact name matched.
             # exact_retry: the default search returns 연혁 rows too and can be filled by a longer name
             # (공영주택법 ahead of 주택법); nw=3 (현행 only) then has the exact row.
+            # (an alias such as 자통법 never equals an official name: no retry for those)
+            if exact_retry and get_resolver().resolve(law_name) != law_name:
+                exact_retry = False
             variants = [{}] + ([{"nw": "3"}] if exact_retry else []) + ([{"nw": "1,2,3"}] if include_repealed else [])
             first = None
             for extra in variants:

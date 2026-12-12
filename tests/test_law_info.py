@@ -384,3 +384,53 @@ def test_not_found_hints_carry_id_and_abbreviation_advice(tools):
     assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
     text = " ".join(out["hints"])
     assert "000333" in text and "약칭일 수 있으나" in text
+
+
+def _install_retry_search():
+    """Default name search lacks the exact row (공영 first); nw=3 has it. Returns a restore callable."""
+    cur = _row("100", "20260101", "20251201", "1", name="주택법", lid="000999", code="현행")
+    other = [_row(str(900 + i), "19900101", "19891201", str(i), name="공영주택법", lid="000222", code="연혁") for i in range(3)]
+    orig = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawSearch.do" and params.get("query") and not params.get("LID"):
+            FakeClient.calls.append((endpoint, dict(params)))
+            rows = [cur] if params.get("nw") == "3" else other
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+                {"LawSearch": {"target": "eflaw", "totalCnt": str(len(rows)), "page": 1, "law": rows}}, ensure_ascii=False)}
+        return orig(self, endpoint, params, response_type)
+    FakeClient.get = get
+    return lambda: setattr(FakeClient, "get", orig)
+
+
+def test_declared_call_bounds_hold_on_worst_paths(tools):
+    from lexlink.tool_policy import TOOL_POLICIES
+    restore = _install_retry_search()
+    try:
+        FakeClient.rows_override = [_row("100", "20260101", "20251201", "1", name="주택법", lid="000999", code="현행")]
+        FakeClient.calls = []
+        assert tools("law_info", law_name="주택법")["status"] == "ok"
+        assert len(FakeClient.calls) == 3 <= TOOL_POLICIES["law_info"]["upstream_calls"]
+
+        hist = [_row("100", "20260101", "20251201", "1", name="주택법", lid="000999", code="현행")]
+        hist += [_row(str(200 + i), f"2027{i + 1:02d}01", f"2026{i + 1:02d}01", str(10 + i), name="주택법", lid="000999") for i in range(3)]
+        hist += [_row(str(5000 + i), "20100101", "20091201", str(i), name="주택법", lid="000999", code="연혁") for i in range(400)]
+        FakeClient.rows_override = hist
+        FakeClient.articles = {str(m): f"제1조 {m}" for m in (100, 200, 201, 202)}
+        from lexlink.cache import get_cache
+        get_cache().invalidate()
+        FakeClient.calls = []
+        out = tools("upcoming_changes", law_name="주택법", article=1)
+        assert out["status"] == "ok" and out["total_upcoming"] == 3
+        names = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and not p.get("LID")]
+        pages = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+        assert len(names) == 2 and len(pages) == 3
+        assert len(FakeClient.calls) <= TOOL_POLICIES["upcoming_changes"]["upstream_calls"]
+    finally:
+        restore()
+
+
+def test_alias_skips_exact_retry(tools):
+    FakeClient.rows_override = [_row("100", "20260101", "20251201", "1", name="자본시장과 금융투자업에 관한 법률", code="현행")]
+    tools("upcoming_changes", law_name="자통법")
+    assert len([p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("query")]) == 1
