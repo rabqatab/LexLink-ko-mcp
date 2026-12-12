@@ -9,6 +9,7 @@ All tools default to JSON format. XML and HTML are also supported.
 
 import asyncio
 import datetime
+import difflib
 import json
 import logging
 import os
@@ -4444,10 +4445,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if (cached.get("status") != "error" and cached.get("versions")
                         and normalize_law_name(cached.get("law_name")) == want_name):
                     cached["from_law_cache"] = True
+                    cached["name_resolved_from"] = "official"
                     return cached
         if law_id:
             rows: list = []
             name_warnings: list = []
+            kind = "id"
             head: dict = {"법령ID": law_id}
         else:
             rows = []
@@ -4531,7 +4534,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     hints.insert(0, "가장 가까운 후보: " + ", ".join(
                         f"{c['law_name']}(법령ID {c['law_id']})" for c in cands))
                     cn, wn = normalize_law_name(cands[0]["law_name"]), normalize_law_name(law_name)
-                    import difflib
                     if (include_repealed or exact_retry_requested) and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
                         # only law_as_of / law_info / upcoming_changes take a 법령ID
                         hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
@@ -4558,6 +4560,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if rid and rid != law_id and rid not in same_name and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
                 same_name[rid] = {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", "")}
         info["same_name_laws"] = list(same_name.values())
+        info["name_resolved_from"] = "official" if kind == "exact" else kind
         if name_warnings:
             info["name_warnings"] = list(name_warnings)  # not "warnings": those mean a truncated history
 
@@ -5113,6 +5116,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 failures.append(_e)
 
             s_rows = select_law_rows(law_rows(s_result), top["law_name"], strict=True)
+            _e2 = None
             if not s_rows and not _e:
                 # 100+ 연혁 rows can crowd the exact row out of the 20 shown: look at 현행 laws only
                 retry_params = dict(search_params, nw="3")
@@ -5130,7 +5134,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             current_row = pick_current_version(s_rows)
             if current_row:
                 mst = current_row.get("법령일련번호", "")
-            elif not _e:
+            elif _e or _e2:
+                resolver_warnings.append(
+                    f"citations_skipped: '{top['law_name']}' 법령 검색이 실패해 인용 관계를 조회하지 않았습니다 "
+                    "(법령이 없다는 뜻이 아닙니다)")
+            else:
                 resolver_warnings.append(
                     f"citations_skipped: '{top['law_name']}'과(와) 이름이 같은 법령을 찾지 못해 인용 관계를 조회하지 않았습니다 "
                     "(비슷한 이름의 다른 법령으로 대신 조회하지 않습니다)")
@@ -5317,6 +5325,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "terms_mapped": 0,
             "disclaimer": "이 도구는 조문 원문을 그대로 돌려줍니다. 법률 자문이 아닙니다.",
         }
+        result["name_resolved_from"] = law_info.get("name_resolved_from", "official")
         if law_info.get("name_warnings"):
             result["warnings"] = list(law_info["name_warnings"])
         result["note"] = (
@@ -5413,6 +5422,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "date_filter_field": "시행일자" if basis == "effective" else "공포일자",
             "source": "eflaw_search (target=eflaw, 법령ID filter; 현행연혁코드 = status)",
         }
+        out["name_resolved_from"] = law_info.get("name_resolved_from", "official")
         if law_info.get("warnings") or law_info.get("name_warnings"):
             out["warnings"] = list(law_info.get("name_warnings") or []) + list(law_info.get("warnings") or [])
         return out
@@ -6057,6 +6067,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "total_revisions": len(revisions),
             "period": f"{date_from}~{date_to}",
         }
+        result["name_resolved_from"] = law_info.get("name_resolved_from", "official")
         if law_info.get("warnings") or law_info.get("name_warnings"):
             result["warnings"] = list(law_info.get("name_warnings") or []) + list(law_info.get("warnings") or [])
 
@@ -6636,6 +6647,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "as_of": d,
             "today": today,
             "name_match": name_match,
+            "name_resolved_from": info.get("name_resolved_from", "id" if by_id else "official"),
             "total_versions": len(cands),
             "data_warnings": [],
             "source": "eflaw_search (LID, nw=1,2,3) + lawService target=eflaw (MST, efYd)",

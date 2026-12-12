@@ -235,3 +235,56 @@ def test_hints_offer_id_only_for_id_tools_and_high_similarity(tools):
     out = tools("law_amendment_summary")(law_name="공영주택")
     assert not any("법령ID" in h and "호출하세요" in h and "공식 명칭" not in h for h in out["hints"])
     assert out["candidates"]
+
+
+# ------------------------------------------------------------------ legal_resolver strict matching, name_resolved_from
+
+def test_name_resolved_from(tools):
+    assert tools("law_as_of")(law_name="주택법", as_of="20230101")["name_resolved_from"] == "official"
+    assert tools("law_as_of")(law_name="자본시장법", as_of="20250601")["name_resolved_from"] in ("abbreviation", "alias")
+    assert tools("law_as_of")(law_name="001809", as_of="20230101")["name_resolved_from"] == "id"
+    assert tools("law_as_of")(law_name="주택법", as_of="20230101")["name_match"] == "exact"
+    assert tools("law_amendment_summary")(law_name="민법", date_from="20100101")["name_resolved_from"] == "official"
+
+
+_LR_ROW = {"법령명": "주택법", "법령ID": "001809", "조문번호": "0015", "조문제목": "사업계획 승인",
+           "조문내용": "제15조(사업계획의 승인) 주택건설사업 승인"}
+_LR_NOISE = [_row("000246", "공영주택법", str(1000 + i), "19700101", "19691201", str(1000 + i), "일부개정", "연혁")
+             for i in range(20)]
+_LR_EXACT = [_row("001809", HOUSING, "7777", "20250101", "20241201", "9", "일부개정", "현행")]
+
+
+@pytest.mark.parametrize("nw3_has_exact", [True, False])
+def test_legal_resolver_uses_exact_row_only(monkeypatch, nw3_has_exact):
+    import lexlink.citation as citation_mod
+    from test_low_relevance import RelevanceFake, _ai_body
+
+    class F(RelevanceFake):
+        def get(self, endpoint, params, response_type="JSON"):
+            if endpoint == "/DRF/lawSearch.do" and params.get("target") == "aiSearch":
+                return self._ok(_ai_body([_LR_ROW]))
+            if (endpoint == "/DRF/lawSearch.do" and params.get("target") == "eflaw"
+                    and params.get("query") == HOUSING and not params.get("LID")):
+                rows = (_LR_EXACT if nw3_has_exact else []) if params.get("nw") == "3" else _LR_NOISE
+                return self._ok(json.dumps({"LawSearch": {"totalCnt": str(len(rows)), "page": "1", "law": rows}},
+                                           ensure_ascii=False))
+            return super().get(endpoint, params, response_type)
+
+    got = {}
+
+    async def cites(**kw):
+        got.update(kw)
+        return {"success": True, "citations": []}
+
+    monkeypatch.setattr(citation_mod, "extract_article_citations", cites)
+    monkeypatch.setattr(server_mod, "LawAPIClient", F)
+    monkeypatch.setenv("OC", "t")
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = server_mod.create_server()._tool_manager.get_tool("legal_resolver").fn(situation="주택 사업계획 승인")
+    if nw3_has_exact:
+        assert got.get("mst") == "7777"
+        assert not any("citations_skipped" in w for w in out.get("warnings", []))
+    else:
+        assert got.get("mst") is None  # never the 공영주택법 row
+        assert any("citations_skipped" in w and "찾지 못해" in w for w in out["warnings"])
