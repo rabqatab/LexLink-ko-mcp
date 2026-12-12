@@ -1,0 +1,159 @@
+"""Issue #78: a law name must resolve to the law of exactly that name (or a registered 법령약칭명),
+never to a containment match; the 100-row, 연혁-including name search may hide the exact row.
+
+Fake upstream: name search without nw (or nw=1,2,3) returns up to 100 rows with the exact-name rows
+only on page 2 (like 주택법 → 공영주택법); nw=3 returns the current laws only.
+"""
+
+import json
+
+import pytest
+
+import lexlink.server as server_mod
+from lexlink.article_text import (
+    closest_law_candidates, law_name_match_kind, normalize_law_name, select_law_rows,
+)
+from test_law_as_of import FakeClient as BaseFake, _row, ROWS as BASE_ROWS, TODAY
+
+HOUSING = "주택법"
+NOISE = [_row("000246", "공영주택법", str(1000 + i), f"{1970 + i % 20}0101", f"{1969 + i % 20}1201",
+              str(1000 + i), "일부개정", "연혁") for i in range(100)]
+EXACT = [
+    _row("001809", HOUSING, "5001", "20200101", "20191201", "9001", "일부개정", "연혁"),
+    _row("001809", HOUSING, "5002", "20250101", "20241201", "9002", "일부개정", "현행"),
+]
+SUB = [_row("004949", "주택법 시행령", "6001", "20250101", "20241201", "9003", "일부개정", "현행", "대통령령")]
+ABBR = [dict(_row("002222", "자본시장과 금융투자업에 관한 법률", "7001", "20250101", "20241201", "9004",
+                  "일부개정", "현행"), 법령약칭명="자본시장법")]
+NEARBY = [_row("003333", "공영주택관리법", "8001", "20250101", "20241201", "9005", "제정", "현행")]
+
+
+class NamedFake(BaseFake):
+    ROWS_ALL = BASE_ROWS + EXACT + SUB + ABBR + NEARBY
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and params.get("query") == HOUSING:
+            BaseFake.calls.append((endpoint, dict(params)))
+            nw, page = params.get("nw"), int(params.get("page") or 1)
+            if nw == "3":
+                rows = [r for r in EXACT + SUB if r["현행연혁코드"] == "현행"]
+            elif page == 1:
+                rows = NOISE
+            else:
+                rows = EXACT
+            body = {"LawSearch": {"totalCnt": str(300 if nw != "3" else len(rows)), "page": str(page), "law": rows}}
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON",
+                    "raw_content": json.dumps(body, ensure_ascii=False)}
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and params.get("query") in ("자본시장법", "자본시장과 금융투자업에 관한 법률"):
+            BaseFake.calls.append((endpoint, dict(params)))
+            body = {"LawSearch": {"totalCnt": "1", "page": "1", "law": ABBR}}
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON",
+                    "raw_content": json.dumps(body, ensure_ascii=False)}
+        return super().get(endpoint, params, response_type)
+
+
+@pytest.fixture
+def tools(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", NamedFake)
+    monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
+    monkeypatch.setenv("OC", "test")
+    monkeypatch.delenv("SLIM_RESPONSE", raising=False)
+    BaseFake.calls = []
+    BaseFake.fail = {}
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    # history rows for the fake housing law (LID filter) come from the base fake's ROWS: extend it
+    BASE_ROWS.extend(EXACT + SUB + ABBR + NEARBY)
+    server = server_mod.create_server()
+    yield lambda name: server._tool_manager.get_tool(name).fn
+    for r in EXACT + SUB + ABBR + NEARBY:
+        BASE_ROWS.remove(r)
+
+
+def searches():
+    return [p for e, p in BaseFake.calls if e == "/DRF/lawSearch.do" and not p.get("LID")]
+
+
+# ------------------------------------------------------------------ pure helpers
+
+def test_normalize_law_name():
+    assert normalize_law_name("「민법」") == "민법"
+    assert normalize_law_name(" 개인정보 보호법 ") == normalize_law_name("개인정보보호법")
+    assert normalize_law_name("국민기초생활 보장법") == normalize_law_name("국민기초생활 보장법")
+    assert normalize_law_name("가·나법") == normalize_law_name("가ㆍ나법") == normalize_law_name("『가ㆍ나법』")
+    assert normalize_law_name("“민법”") == "민법"
+
+
+def test_select_law_rows_strict_never_contains():
+    rows = [{"법령명한글": "공영주택법", "법령ID": "1", "법령구분명": "법률"}]
+    assert select_law_rows(rows, "주택법")  # default keeps the old containment fallback
+    assert select_law_rows(rows, "주택법", strict=True) == []
+    assert law_name_match_kind(rows, "주택법") is None
+    abbr = [{"법령명한글": "자본시장과 금융투자업에 관한 법률", "법령약칭명": "자본시장법", "법령ID": "2"}]
+    assert law_name_match_kind(abbr, "자본시장법") == "abbreviation"
+    assert select_law_rows(abbr, "자본시장법", strict=True)[0]["법령ID"] == "2"
+
+
+def test_closest_candidates():
+    rows = [{"법령명한글": "공영주택법", "법령ID": "1"}, {"법령명한글": "형법", "법령ID": "2"}]
+    assert closest_law_candidates(rows, "주택법", 1) == [{"law_name": "공영주택법", "law_id": "1", "law_type": ""}]
+
+
+# ------------------------------------------------------------------ law_as_of
+
+def test_exact_row_on_page2_is_found_without_extra_search_when_nw3_has_it(tools):
+    out = tools("law_as_of")(law_name=HOUSING, as_of="20230101")
+    assert out["status"] == "ok" and out["law"]["law_name"] == HOUSING and out["law"]["law_id"] == "001809"
+    assert out["name_match"] == "exact"
+    s = searches()
+    assert [p.get("nw") for p in s] == [None, "3"]  # default page (full, no exact row), then 현행 only
+
+
+def test_unquoted_and_quoted_names_are_the_same(tools):
+    out = tools("law_as_of")(law_name="「주택법」", as_of="20230101")
+    assert out["status"] == "ok" and out["law"]["law_id"] == "001809"
+    assert all(p["query"] == HOUSING for p in searches())
+
+
+def test_abbreviation_is_accepted_with_warning(tools):
+    out = tools("law_as_of")(law_name="자본시장법", as_of="20250601")
+    assert out["status"] == "ok", out
+    assert out["law"]["law_id"] == "002222"
+    assert out["name_match"] == "exact"
+    assert any("법령약칭명" in w for w in out.get("warnings", []))
+
+
+def test_unknown_name_is_law_not_found_with_candidate(tools):
+    out = tools("law_as_of")(law_name="공영주택", as_of="20230101")
+    assert out["status"] == "error" and out["error_code"] == "LAW_NOT_FOUND"
+    assert out["candidates"] and out["candidates"][0]["law_id"]
+    assert "가장 가까운 후보" in out["hints"][0]
+    out = tools("law_as_of")(law_name="없는XYZ법", as_of="20230101")
+    assert out["error_code"] == "LAW_NOT_FOUND" and out["candidates"] == []
+
+
+def test_exact_name_search_count_unchanged(tools):
+    out = tools("law_as_of")(law_name="테스트법", as_of="20200101")
+    assert out["status"] == "ok"
+    assert [p.get("nw") for p in searches()] == [None]
+
+
+# ------------------------------------------------------------------ the other callers
+
+@pytest.mark.parametrize("name,kwargs", [
+    ("law_amendment_summary", {"law_name": HOUSING}),
+    ("simplify_article", {"law_name": HOUSING, "article": 1}),
+    ("chain_amendment_track", {"law_name": HOUSING}),
+])
+def test_other_tools_resolve_exact_not_containment(tools, name, kwargs):
+    out = tools(name)(**kwargs)
+    # whatever happens downstream, the resolved law is never 공영주택법
+    assert "공영주택법" not in json.dumps(out, ensure_ascii=False)
+    assert [p.get("nw") for p in searches()][-1] == "3"
+
+
+@pytest.mark.parametrize("name", ["law_amendment_summary", "simplify_article"])
+def test_other_tools_law_not_found(tools, name):
+    kw = {"law_name": "공영주택", **({"article": 1} if name == "simplify_article" else {})}
+    out = tools(name)(**kw)
+    assert out["status"] == "error" and out["error_code"] == "LAW_NOT_FOUND"

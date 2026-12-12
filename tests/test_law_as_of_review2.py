@@ -167,12 +167,13 @@ def test_article_code_and_branch_conflict_is_an_error(as_of):
     assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR"
 
 
-def test_partial_name_is_flagged(as_of):
+def test_partial_name_is_not_resolved(as_of):
+    # #78: a name that only partly matches another law is LAW_NOT_FOUND, never a silent guess
     exact = as_of(law_name=T, as_of="20200101")
     assert exact["name_match"] == "exact"
     part = as_of(law_name="테스", as_of="20200101")
-    assert part["name_match"] == "partial" and part["law"]["law_name"] == T
-    assert any("정확히 일치하지 않아" in c for c in part["caveats"])
+    assert part["status"] == "error" and part["error_code"] == "LAW_NOT_FOUND"
+    assert any(T in h for h in part["hints"]) and part["candidates"][0]["law_name"] == T
     assert as_of(law_name="9999", as_of="20200101")["name_match"] == "id"
 
 
