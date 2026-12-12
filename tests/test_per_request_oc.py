@@ -227,10 +227,36 @@ def test_caller_oc_that_looks_like_a_json_key_does_not_poison_the_shared_cache(m
         _, text_a = _call(c, h, "law_search", {"query": "민법"}, "totalCnt")
         n = len(seen)
         _, text_b = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=11)
-        assert len(seen) == n  # B was served from the shared cache
+        # A's OC occurs literally in A's body, so that body was not put in the shared cache
+        assert len(seen) == n + 1
         assert "totalCnt" in text_b and "법령명한글" in text_b  # intact for everyone else
+        _, text_c = _call(c, h, "law_search", {"query": "민법"}, HDR_OC, rid=12)
+        assert len(seen) == n + 1  # B's body (no literal OC) is shared as before
+        assert "totalCnt" in text_c
     assert "totalCnt" not in text_a  # the caller's own OC is masked in its own copy
     assert "***" in text_a
+
+
+def test_cached_body_never_carries_another_callers_oc_in_free_text(monkeypatch, app_env):
+    """alice's OC echoed by the upstream in free text (not an OC= field) must never reach bob
+    through the shared response cache."""
+    seen, mode, tmp = app_env
+    _flag(monkeypatch)
+    mode["echo_free_text"] = True
+    with TestClient(http_server.create_app()) as c:
+        h = _session(c)
+        _, alice = _call(c, h, "law_search", {"query": "민법"}, HDR_OC)
+        assert "echo" in alice and HDR_OC not in alice  # masked in alice's own copy
+        mode["echo_free_text"] = False
+        n = len(seen)
+        _, bob = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=11)
+        assert HDR_OC not in bob and "echo" not in bob
+        assert len(seen) == n + 1  # bob went upstream: alice's body had not been cached
+        _, bob2 = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=12)
+        assert len(seen) == n + 1 and HDR_OC not in bob2  # bob's clean body is cached
+    from lexlink.cache import get_cache
+    assert HDR_OC not in repr(get_cache()._cache)
+    assert HDR_OC not in _logs(tmp)
 
 
 def test_header_oc_echoed_in_free_text_is_masked_in_result_and_logs(monkeypatch, app_env):
@@ -271,7 +297,7 @@ def test_duplicate_headers_are_invalid_in_tool_path_and_logger(monkeypatch, app_
         assert "VALIDATION_ERROR" in text
     assert seen == []
     log = _logs(tmp)
-    assert HDR_OC not in log and HDR_OC2 not in log and '"oc_source": "server"' in log
+    assert HDR_OC not in log and HDR_OC2 not in log and '"oc_source": "invalid"' in log
 
 
 def _read_resource(c, h, name, oc=None, rid=50):
