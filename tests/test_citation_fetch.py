@@ -591,3 +591,68 @@ def test_decree_own_word_is_labelled_i_yeong_and_naeji_range_expands():
     cits = ex.consolidate_citations(ex.parse_citations(
         '<p>' + L("sfon2", "제216조 내지 제219조") + '</p>', "민법"))
     assert [c.target_article for c in cits] == [216, 217, 218, 219]
+
+
+# ------------------------------------------------------------ third review: SF-1, SF-2, N1-N3
+
+@pytest.mark.unit
+def test_article_inside_a_just_cited_family_range_is_the_parent_law(monkeypatch, ex):
+    # 근로기준법 시행령 제7조의2 ③; 시행령 제60조 exists too, so only the range decides
+    art = ('<p>③ ' + L("sfon1", "법") + ' ' + L("sfon2", "제60조부터 제62조") + '까지의 규정('
+           + L("sfon2", "제60조") + L("sfon3", "제2항") + '에 따른 연차유급휴가에 관한 부분은 제외한다)의 적용</p>')
+    out = _decree(monkeypatch, ex, {7: art}, 7, extra=(60,))
+    got = [(c["type"], c.get("target_law_name"), c.get("target_article"), c.get("target_paragraph"))
+           for c in out["citations"]]
+    assert got == [("external", "근로기준법", 60, None), ("external", "근로기준법", 61, None),
+                   ("external", "근로기준법", 62, None), ("external", "근로기준법", 60, 2)]
+    assert "warnings" not in out
+
+
+@pytest.mark.unit
+def test_range_clones_keep_block_and_naeji_range_text():
+    ex = CitationExtractor(request_delay=0)
+    cits = ex.parse_citations('<p>' + L("sfon2", "제1조") + ' 내지 ' + L("sfon2", "제3조") + '</p>', "민법")
+    assert {c.block for c in cits} == {cits[0].block} and cits[0].block != 0
+    assert cits[-1].range_text == "제1조 내지 제3조"
+    cits = ex.parse_citations('<p>' + L("sfon2", "제1조") + '부터 ' + L("sfon2", "제3조") + '</p>', "민법")
+    assert cits[-1].range_text == "제1조부터 제3조"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source,html,expected", [
+    ("근로기준법 시행령", '<p>' + L("sfon1", "법") + ' 부칙 ' + L("sfon2", "제2조") + '에 따른</p>',
+     [("external", "근로기준법 부칙", 2)]),
+    ("근로기준법", '<p>' + L("sfon1", "「민법」") + ' 부칙 ' + L("sfon2", "제3조") + '</p>',
+     [("external", "민법 부칙", 3)]),
+    ("근로기준법", '<p>' + L("sfon1", "「민법」") + ' ' + L("sfon2", "제1조") + ' 및 ' + L("sfon1", "같은 법")
+     + ' 부칙 ' + L("sfon2", "제2조") + '</p>', [("external", "민법", 1), ("external", "민법 부칙", 2)]),
+    ("근로기준법", '<p>이 법 부칙 ' + L("sfon2", "제2조") + '</p>', [("internal", "근로기준법 부칙", 2)]),
+])
+def test_buchik_belongs_to_the_law_named_before_it(source, html, expected):
+    ex = CitationExtractor(request_delay=0)
+    cits = ex.consolidate_citations(ex.parse_citations(html, source))
+    assert [(c.citation_type, c.target_law_name, c.target_article) for c in cits] == expected
+
+
+@pytest.mark.unit
+def test_staged_only_article(monkeypatch, ex):
+    staged = ('<div class="pgroup babl" style="margin: 0px;"><p class="pty1_ye1"> '
+              '<span class="bl">제44조의4(도급 사업에서 임금비용의 구분지급)</span> ① …</p></div>')
+    arts = {116: '<p>2. 수급인이 ' + L("sfon2", "제44조의4") + L("sfon3", "제6항") + '을 위반하여</p>',
+            44: "<p>제44조의3 본문</p>" + staged}
+    Fake(page=_page(name="근로기준법"), body=_law_body(arts)).install(monkeypatch)
+    out, _ = _run(ex, "288701", "근로기준법", 116)
+    assert out["citations"][0]["type"] == "internal" and "warnings" not in out
+    body = _law_body(arts).replace('id="J44:0"', 'id="J44:3"').replace('name="J44:0"', 'name="J44:3"')
+    Fake(page=_page(name="근로기준법"), body=body).install(monkeypatch)
+    out, _ = _run(CitationExtractor(request_delay=0), "288701", "근로기준법", 44, 4)
+    assert out["error_code"] == "ARTICLE_NOT_FOUND" and "시행 예정 신설 조문으로만" in out["errors"][0]
+
+
+@pytest.mark.unit
+def test_junyong_gap_skips_the_maybe_warning(monkeypatch, ex):
+    art = ('<p>' + L("sfon1", "법") + ' ' + L("sfon2", "제17조") + '를 준용한다. 이 경우 ' + L("sfon2", "제9조")
+           + '</p><p>' + L("sfon1", "법") + ' ' + L("sfon2", "제18조") + '의 경우에는 준용하는 ' + L("sfon2", "제9조") + '</p>')
+    out = _decree(monkeypatch, ex, {11: art}, 11, extra=(9,))
+    assert [c["type"] for c in out["citations"]] == ["external", "internal", "external", "internal"]
+    assert "warnings" not in out

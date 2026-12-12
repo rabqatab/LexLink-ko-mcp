@@ -202,6 +202,9 @@ class CitationExtractor:
         r'^\s*(?:(?:본문|단서|전단|후단)\s*)?(?:,|및|또는|ㆍ|와|과)\s*(제\d+(항|호))')
     LOW_LINK_DENSITY = 0.2      # links per article below this: the version is barely linked
     # "「근로기준법」(이하 "법"이라 한다) 제2조": the alias note does not break the citation
+    # a staged (시행 예정) article shown only in an unlinked 'babl' box: <span class="bl">제44조의4(…
+    STAGED_HEADING_PATTERN = re.compile(
+        r'class="pgroup babl"[^>]*>\s*<p[^>]*>\s*<span class="bl">\s*제(\d+)조(?:의(\d+))?\s*\(')
     FAMILY_WORD_PATTERN = re.compile(r'^(법|영|규칙)(?=\s|$)')
     # 「X」(이하 "영"이라 한다) / 같은 법 시행령(이하 "영"이라 한다)
     FAMILY_DEF_PATTERN = re.compile(
@@ -493,7 +496,7 @@ class CitationExtractor:
             citation.block = id(block if block is not None else link.parent)
 
             if citation.link_class == 'sfon2':
-                self._mark_buchik(citation, source_law_name)
+                self._mark_buchik(citation, source_law_name, citations[-1] if citations else None)
 
             if citation.link_class == 'sfon1':
                 text = citation.target_text
@@ -544,7 +547,9 @@ class CitationExtractor:
                     and citations[-1].target_article is not None):
                 # "제46조" + "부터" + "제48조" as two links: add what lies between
                 start = citations[-1]
-                citation.range_text = f"{start.target_text}{citation.gap_before.strip()} {citation.target_text}"
+                word = citation.gap_before.strip()
+                citation.range_text = (f"{start.target_text}부터 {citation.target_text}" if word == '부터'
+                                       else f"{start.target_text} {word} {citation.target_text}")
                 start.range_text = citation.range_text
                 start.range_end = (citation.target_article or 0, citation.target_article_branch or 0)
                 citations.extend(self._expand_range(start, include_end=False))
@@ -590,6 +595,9 @@ class CitationExtractor:
                 gap_before=",",
                 range_text=start.range_text,
                 range_note=note,
+                block=start.block,  # keeps the 법/영 sentence context (#83 review SF-1)
+                buchik=start.buchik,
+                target_law_name=start.target_law_name if start.buchik else None,
             ))
         return clones
 
@@ -634,13 +642,20 @@ class CitationExtractor:
                 family[word] = None if _name_key(name) == _name_key(source) else name
         return family
 
-    def _mark_buchik(self, citation: Citation, source_law_name: str) -> None:
+    def _mark_buchik(self, citation: Citation, source_law_name: str,
+                     prev: Optional[Citation] = None) -> None:
         """"법률 제6974호 근로기준법중개정법률 부칙 제2조": an article of a 부칙, never a main-body
         article of the source. Another law's 부칙 is external."""
         gap = citation.gap_before.rstrip()
         if not gap.endswith('부칙'):
             return
         citation.buchik = True
+        if (gap.strip() == '부칙' and prev is not None and prev.link_class == 'sfon1'
+                and prev.target_law_name):
+            # "「민법」 부칙 제3조", "같은 법 부칙 제2조", "[법] 부칙 [제2조]": that law's 부칙
+            citation.citation_type = prev.citation_type
+            citation.target_law_name = f"{prev.target_law_name} 부칙"
+            return
         m = re.search(r'(법률\s*제\d+호\s*[^,.()]*?)\s*부칙$', gap)
         if m:
             citation.citation_type = "external"
@@ -770,13 +785,26 @@ class CitationExtractor:
         current_internal_article_idx = None  # Index of last internal article citation
         # (law, block) of the last bare 법/영 link naming a related law, while the sentence lasts
         family_ctx: Optional[Tuple[str, int]] = None
+        family_start = 0  # index in ``consolidated`` where the current family sentence begins
 
         for citation in citations:
             if family_ctx and (citation.block != family_ctx[1]
                                or self.SENTENCE_BREAK_PATTERN.search(citation.gap_before)):
                 family_ctx = None
             if citation.link_class == 'sfon2' and citation.buchik:
-                consolidated.append(citation)
+                last = consolidated[-1] if consolidated else None
+                if (last is not None and last.link_class == 'sfon1' and last.target_article is None
+                        and citation.gap_before.strip() == '부칙'
+                        and citation.target_law_name == f"{last.target_law_name} 부칙"):
+                    # "「민법」 부칙 제3조" is one citation of that 부칙
+                    last.target_law_name = citation.target_law_name
+                    last.target_article = citation.target_article
+                    last.target_article_branch = citation.target_article_branch
+                    last.target_text += f" 부칙 {citation.target_text}"
+                    last.buchik = True
+                    citation = last
+                else:
+                    consolidated.append(citation)
                 if citation.citation_type == "external":
                     current_external_law, current_internal_article_idx = citation.target_law_name, None
                 else:
@@ -784,6 +812,7 @@ class CitationExtractor:
                 continue
             if citation.link_class == 'sfon1':
                 family_ctx = (citation.target_law_name, citation.block) if citation.family else None
+                family_start = len(consolidated)
                 # New law reference - resets internal article tracking
                 current_internal_article_idx = None
                 if citation.citation_type == "external":
@@ -848,6 +877,20 @@ class CitationExtractor:
                         # Else: external law already has article, treat as new internal
 
                 if family_ctx and citation.target_article is not None:
+                    just_cited = {(c.target_article, c.target_article_branch or 0)
+                                  for c in consolidated[family_start:]
+                                  if c.citation_type == "external" and c.target_law_name == family_ctx[0]}
+                    if (citation.target_article, citation.target_article_branch or 0) in just_cited:
+                        # "법 제60조부터 제62조까지의 규정(제60조제2항에 따른 …)": inside the
+                        # related law's articles just cited in this sentence (#83 review SF-1)
+                        citation.citation_type = "external"
+                        citation.target_law_name = family_ctx[0]
+                        consolidated.append(citation)
+                        current_external_law = family_ctx[0]
+                        current_internal_article_idx = None
+                        continue
+                if (family_ctx and citation.target_article is not None
+                        and '준용' not in citation.gap_before):
                     # a bare article in the same sentence after "법 제N조 …" in a subordinate
                     # law: the source's own article or the related law's. _check_internal_targets
                     # decides with the source body (#83 review); measured on 건축법 시행령, most
@@ -1011,6 +1054,14 @@ class CitationExtractor:
 
         # Step 2: cut out the article
         html = self.article_html(body, article, article_branch)
+        staged = {(int(a), int(b or 0)) for a, b in self.STAGED_HEADING_PATTERN.findall(body)}
+        if html is None and (article, article_branch) in staged:
+            return failed(
+                ErrorCode.ARTICLE_NOT_FOUND,
+                f"{article_display}은(는) law.go.kr 화면(lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']})에 "
+                "시행 예정 신설 조문으로만 표시되고 인용 링크가 없어 인용을 추출할 수 없습니다. "
+                "시행 예정 버전의 mst(eflaw_search의 시행예정 행)로 다시 조회하세요",
+                view)
         if html is None:
             return failed(
                 ErrorCode.ARTICLE_NOT_FOUND,
@@ -1029,6 +1080,7 @@ class CitationExtractor:
         version = f"lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']}"
         body_links = body.count("fncLsLawPop")
         anchors = {(int(a), int(b)) for a, b in re.findall(r'id="J(\d+):(\d+)"', body)}
+        known_articles = anchors | staged  # a staged-only article (근로기준법 제44조의4) exists too
         coverage = self.link_coverage(html)
         missing = len(coverage["unlinked"]) + len(coverage["continuations"])
         if body_links == 0:
@@ -1055,7 +1107,7 @@ class CitationExtractor:
 
         # Step 4: Consolidate citations
         consolidated = self.consolidate_citations(raw_citations, warnings)
-        self._check_internal_targets(consolidated, anchors, family, article_display, warnings)
+        self._check_internal_targets(consolidated, known_articles, family, article_display, warnings)
         warnings[:] = list(dict.fromkeys(warnings))
 
         # Step 5: Convert to dict format
