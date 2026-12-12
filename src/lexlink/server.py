@@ -799,13 +799,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ef_yd: Annotated[Optional[str], Field(description="시행일자(YYYYMMDD) 범위 필터 'YYYYMMDD~YYYYMMDD'. 시행일자가 이 범위에 드는 법령 행만 나열한다 (단일 날짜는 거부). '그 날 시행 중인 법령'이 아니다 → 기준일 시점 조회는 law_as_of. Range filter on 시행일자, NOT 'in force on D'.")] = None,
         org: Optional[str] = None,
         knd: Optional[str] = None,
-        nw: Annotated[Optional[str], Field(description="상태 필터(쉼표 구분): 1=연혁(과거), 2=시행예정, 3=현행. 예: '1,2,3'. 생략하면 현행 행만(=3). Version status filter; omit = 현행 only.")] = None,
+        nw: Annotated[Optional[str], Field(description="상태 필터(쉼표 구분): 1=연혁(과거), 2=시행예정, 3=현행. 예: '1,2,3'. 생략하면 nw를 보내지 않아 연혁·시행예정·현행이 섞여 온다(2026-12-13 실측). Version status filter; omitted = not sent, rows of every status; '3' = 현행 only.")] = None,
         ctx: Context = None,
     ) -> dict:
         """
         Search laws listed by 시행일 (시행일 기준 법령 목록 검색). ef_yd is a 시행일 RANGE filter (YYYYMMDD~YYYYMMDD), NOT "in force on D": for the law/article text as of a date D use law_as_of.
 
-        Lists 현행 rows by default; pass nw="1,2,3" to include 연혁 (past) and 시행예정 (scheduled) versions.
+        Without nw every status comes back mixed (measured 2026-12-13: "근로기준법" 150 rows, the first 100 were
+        94 연혁, 3 시행예정, 3 현행); pass nw="3" for 현행 only, nw="2" for 시행예정, nw="1" for 연혁.
 
         Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
         (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
@@ -820,10 +821,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             sort: Sort order - "lasc"|"ldes"|"dasc"|"ddes"|"nasc"|"ndes"|"efasc"|"efdes"
             ef_yd: RANGE FILTER on each law row's 시행일자 (YYYYMMDD~YYYYMMDD, e.g., "20240101~20241231");
                 a single date is rejected. Lists laws whose enforcement date falls inside the range; it is NOT
-                "the version in force on a day" (for that use law_as_of). Only 현행-status rows are searched.
+                "the version in force on a day" (for that use law_as_of). Rows of every status unless nw is given.
             org: Ministry/department code filter
             knd: Law type filter
-            nw: Status filter, comma separated: 1=연혁, 2=시행예정, 3=현행 (e.g. "1,2,3"; default 현행 only)
+            nw: Status filter, comma separated: 1=연혁, 2=시행예정, 3=현행 (e.g. "3"); omitted = not sent, every status
 
         Returns:
             Search results with law list or error

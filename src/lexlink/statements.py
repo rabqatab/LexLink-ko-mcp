@@ -115,6 +115,14 @@ def _row_label(tool: str, r: dict) -> str:
     return ""
 
 
+QUERY_ECHO_MAX = 60
+STATUS_ORDER = {"현행": 0, "시행예정": 1, "연혁": 2}
+
+
+def _echo(q: str) -> str:
+    return q if len(q) <= QUERY_ECHO_MAX else q[:QUERY_ECHO_MAX] + "…"
+
+
 def _search_statement(tool: str, result: dict, args: dict) -> Optional[str]:
     label, key = SEARCH_TOOLS[tool]
     ranked = result.get("ranked_data")
@@ -129,12 +137,24 @@ def _search_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         label = f"{label}({_s(args['ministry'])})"
     scope = result.get("search_applied")
     scope_txt = f", {scope['scope']}" if isinstance(scope, dict) and _s(scope.get("scope")) else ""
-    head = f"{label} 검색" + (f' "{query}"' if query and query != "*" else "") + scope_txt
-    if rows is not None and not rows or total == 0:
+    head = f"{label} 검색" + (f' "{_echo(query)}"' if query and query != "*" else "") + scope_txt
+    page = _s(args.get("page")) or (_s(ranked.get("page")) if isinstance(ranked, dict) else "") or "1"
+    ctf = result.get("case_type_filter") if isinstance(result.get("case_type_filter"), dict) else None
+    if total == 0:
         return f"{head}: 결과 0건."
     n = len(rows or [])
-    page = _s(args.get("page")) or (_s(ranked.get("page")) if isinstance(ranked, dict) else "") or "1"
-    if tool == "aiSearch":
+    if ctf is not None:
+        # case_type post-filters one 100-row upstream page; totalCnt is the unfiltered upstream count
+        after = ctf.get("rows_after_filter", n)
+        body = (f"사건종류 {_s(ctf.get('case_type'))} 필터: 업스트림 {page}번째 100행 묶음 중 "
+                f"{_n(after)}건 일치(필터 전 업스트림 총 {_n(total) if total is not None else '?'}건)")
+        if not rows:
+            return f"{head}: {body}, 이 묶음에는 일치하는 행 없음(다음 page에 있을 수 있음)."
+    elif not rows:
+        if total:
+            return f"{head}: 총 {_n(total)}건, {page}쪽에는 행 없음(마지막 쪽 초과)."
+        return f"{head}: 결과 0건."
+    elif tool == "aiSearch":
         body = f"{n}건"
     elif total is not None:
         body = f"총 {_n(total)}건 중 {n}건({page}쪽)"
@@ -146,10 +166,11 @@ def _search_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         q = _s((ranked or {}).get("키워드")) or query
         exact = [r for r in rows if isinstance(r, dict) and _s(r.get("법령명한글")) == q]
         if exact:
-            return f"{text}. 이름이 정확히 일치하는 행: {_row_label(tool, exact[0])}."
+            # 현행 before 시행예정 before 연혁; upstream order within a status
+            best = sorted(exact, key=lambda r: STATUS_ORDER.get(_s(r.get("현행연혁코드")), 3))[0]
+            more = f" 외 {len(exact) - 1}행" if len(exact) > 1 else ""
+            return f"{text}. 이름이 정확히 일치하는 행: {_row_label(tool, best)}{more}."
         return f"{text}. 이 쪽에 이름이 정확히 일치하는 법령 없음; 첫 행: {first}." if first else f"{text}."
-    if result.get("case_type_filter") and isinstance(result["case_type_filter"], dict):
-        text += " (사건종류 필터 후, 총 건수는 필터 전)"
     return f"{text}. 첫 행: {first}." if first else f"{text}."
 
 
@@ -163,8 +184,43 @@ def _root(result: dict) -> Optional[dict]:
     return root if isinstance(root, dict) else None
 
 
-def _size_tail(result: dict, body_name: str, args: Optional[dict] = None) -> str:
-    """How much of the body this response holds, from the size fields LexLink already sets."""
+# body name in the statement -> field names that hold that body in the upstream payload
+BODY_FIELDS = {"판례내용": ("판례내용",), "전문": ("전문",), "이유": ("이유",), "조문 본문": ("조문단위", "조문")}
+_CUT_RE = re.compile(r"^(?P<path>[^:]+): (?P<b>\d+)(?P<u>자|건) 중 (?P<a>\d+)(?:자|건)만 표시")
+
+
+def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
+    """(entry describing the body cut or None, leaf names of the other cut fields)."""
+    keys = BODY_FIELDS.get(body_name, (body_name,))
+    body, others = None, []
+    for entry in slim_cut:
+        m = _CUT_RE.match(str(entry))
+        if not m:
+            continue
+        leaf = m.group("path").split(".")[-1]
+        if leaf in keys or m.group("path") == "raw_content":
+            body = body or m
+        elif leaf not in others:
+            others.append(leaf)
+    return body, others
+
+
+def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_cut: Optional[list] = None) -> str:
+    """How much of the body this response holds, from the size fields LexLink already sets.
+    ``slim_cut``: the SLIM_RESPONSE guard's new truncated_fields entries when it shortened
+    this response (None when it did not)."""
+    if slim_cut is not None:
+        body, others = _slim_body_cut(slim_cut, body_name)
+        if body is not None:
+            leaf = body.group("path").split(".")[-1]
+            what = ("응답 본문(raw_content)" if body.group("path") == "raw_content"
+                    else leaf if body.group("u") == "건" else body_name)
+            return (f"{what} {_n(body.group('b'))}{body.group('u')} 중 {_n(body.group('a'))}{body.group('u')}만 남음"
+                    "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)")
+        if not others:
+            return f"{body_name} 일부만 남았을 수 있음(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
+        tail = _size_tail(result, body_name, args)
+        return f"{tail}; SLIM_RESPONSE 크기 한도로 다른 필드({', '.join(others[:3])})가 잘림"
     full = result.get("full_body_chars")
     full_txt = f" {_n(full)}자" if isinstance(full, int) else ""
     if result.get("warning") == "empty_body":
@@ -177,6 +233,8 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None) -> str
         return f"{body_name}{full_txt} 중 일부 쪽(다음 offset={result['next_offset']})"
     paged = any((args or {}).get(k) is not None for k in ("offset", "max_chars"))
     if paged and result.get("toc_total") is None:
+        if str((args or {}).get("offset") or 0).strip() in ("0", ""):
+            return f"{body_name} 전체" + (f"({_n(full)}자, 한 쪽)" if isinstance(full, int) else "(한 쪽)")
         return f"{body_name}{full_txt} 중 마지막 쪽(다음 offset 없음)"
     if result.get("toc_total") is not None and result.get("truncated"):
         return f"목차만(조문 {_n(result['toc_total'])}개, 조문 본문{full_txt} 제외)"
@@ -185,7 +243,7 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None) -> str
     return f"{body_name} 전체" + (f"({_n(full)}자)" if isinstance(full, int) else "")
 
 
-def _service_statement(tool: str, result: dict, args: dict) -> Optional[str]:
+def _service_statement(tool: str, result: dict, args: dict, slim_cut: Optional[list] = None) -> Optional[str]:
     if tool == "ordin_service" and isinstance(result.get("resolved"), dict):
         r = result["resolved"]
         root = _root(result) or {}
@@ -193,7 +251,8 @@ def _service_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         when = _date(basic.get("시행일자"))
         return (f"자치법규 {_join(_s(r.get('지자체기관명')), _s(r.get('자치법규명')))}"
                 f"(자치법규ID {_s(r.get('자치법규ID'))}, 일련번호 {_s(r.get('자치법규일련번호'))}"
-                + (f", 시행 {when}" if when else "") + "). 요청한 법규인지 resolved와 대조하세요.")
+                + (f", 시행 {when}" if when else "") + "). 요청한 법규인지 resolved와 대조하세요."
+                + (SLIM_CUT_SUFFIX if slim_cut is not None else ""))
     root = _root(result)
     if root is None:
         return None
@@ -203,35 +262,39 @@ def _service_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         if not name:
             return None
         kind = basic.get("법종구분")
+        eff = _date(basic.get("시행일자")) if _s(basic.get("시행일자")) else ""
+        if tool.startswith("eflaw") or not eff:
+            eff_txt = f"시행 {eff}" if eff else ""
+        else:  # law_*: 기본정보 시행일자 of that 공포본, not necessarily the date in force today
+            eff_txt = f"기본정보 시행일자 {eff}(현재 시행일과 다를 수 있음; 날짜 기준 본문은 law_as_of)"
         bits = [_s(kind.get("content")) if isinstance(kind, dict) else _s(kind),
-                f"시행 {_date(basic.get('시행일자'))}" if _s(basic.get("시행일자")) else "",
-                f"공포 {_date(basic.get('공포일자'))}" if _s(basic.get("공포일자")) else ""]
+                f"공포 {_date(basic.get('공포일자'))}" if _s(basic.get("공포일자")) else "", eff_txt]
         head = f"{name}({_join(*bits, sep=', ')})" if any(bits) else name
-        return f"{head}: {_size_tail(result, '조문 본문', args)}."
+        return f"{head}: {_size_tail(result, '조문 본문', args, slim_cut)}."
     if tool == "prec_service":
         head = _join(_s(root.get("법원명")), _date(root.get("선고일자")), _s(root.get("선고")),
                      _s(root.get("사건번호")), _s(root.get("판결유형")))
         name = _s(root.get("사건명"))
         if not head:
             return None
-        return f"{head}" + (f"({name})" if name else "") + f": {_size_tail(result, '판례내용', args)}."
+        return f"{head}" + (f"({name})" if name else "") + f": {_size_tail(result, '판례내용', args, slim_cut)}."
     if tool == "detc_service":
         head = _join("헌법재판소", _date(root.get("종국일자")), _s(root.get("사건번호")), "결정")
         name = _s(root.get("사건명"))
         if not _s(root.get("사건번호")):
             return None
-        return f"{head}" + (f"({name})" if name else "") + f": {_size_tail(result, '전문', args)}."
+        return f"{head}" + (f"({name})" if name else "") + f": {_size_tail(result, '전문', args, slim_cut)}."
     if tool == "expc_service":
         if not _s(root.get("안건번호")) and not _s(root.get("안건명")):
             return None
         head = _join(_s(root.get("해석기관명")), _date(root.get("해석일자")), "회신", _s(root.get("안건번호")))
-        return f"법령해석례 {head}: {_size_tail(result, '이유', args)}."
+        return f"법령해석례 {head}: {_size_tail(result, '이유', args, slim_cut)}."
     if tool == "decc_service":
         if not _s(root.get("사건번호")) and not _s(root.get("사건명")):
             return None
         head = _join(_s(root.get("재결청")), _date(root.get("의결일자")), _s(root.get("사건번호")))
         name = _s(root.get("사건명"))
-        return f"행정심판례 {head}" + (f"({name})" if name else "") + f": {_size_tail(result, '이유', args)}."
+        return f"행정심판례 {head}" + (f"({name})" if name else "") + f": {_size_tail(result, '이유', args, slim_cut)}."
     if tool == "admrul_service":
         basic = root.get("행정규칙기본정보") if isinstance(root.get("행정규칙기본정보"), dict) else {}
         name = _s(basic.get("행정규칙명"))
@@ -241,12 +304,13 @@ def _service_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         bits = [_s(basic.get("행정규칙종류")), f"발령 {_date(basic.get('발령일자'))}" if _s(basic.get("발령일자")) else "",
                 f"시행 {_date(basic.get('시행일자'))}" if _s(basic.get("시행일자")) else "",
                 {"Y": "현행", "N": "현행 아님"}.get(cur, "")]
-        return f"행정규칙 {name}({_join(*bits, sep=', ')}): 본문 전체(크기 제어 없음)."
+        body = "본문 전체(크기 제어 없음)" if slim_cut is None else "응답 일부가 잘림(SLIM_RESPONSE 크기 한도, truncated_fields 참조)"
+        return f"행정규칙 {name}({_join(*bits, sep=', ')}): {body}."
     if tool == "cgm_expc_service":
         if not _s(root.get("안건명")):
             return None
         head = _join(_s(root.get("해석기관명")), _date(root.get("해석일자")), _s(root.get("안건번호")))
-        return f"중앙부처 해석 {head}: {_s(root.get('안건명'))}."
+        return f"중앙부처 해석 {head}: {_s(root.get('안건명'))}." + (SLIM_CUT_SUFFIX if slim_cut is not None else "")
     return None
 
 
@@ -287,55 +351,104 @@ def _composite_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         def side(v):
             eff = _date(v.get("effective_date"))
             return f"MST {_s(v.get('mst'))}" + (f"(시행 {eff})" if eff else "")
-        verdict = (f"문구 변경 있음(변경 묶음 {len(result.get('changes') or [])}개)" if result["has_changes"]
-                   else "문구 변경 없음")
-        return f"{_join(name, _s(result.get('article')))}: {side(o)} → {side(n)}, {verdict}."
+        changes = [c for c in (result.get("changes") or []) if isinstance(c, dict)]
+        old_has, new_has = bool(_s(o.get("text"))), bool(_s(n.get("text")))
+        if not old_has and not new_has:
+            verdict = "두 판 모두에서 이 조문 본문을 찾지 못함"
+        elif not old_has:
+            verdict = f"이전 판에는 없고 새 판에 있음(신설로 보임, {len(changes)}줄)"
+        elif not new_has:
+            verdict = f"새 판에는 없음(삭제로 보임, 이전 판 {len(changes)}줄)"
+        elif result["has_changes"]:
+            kinds = {k: sum(1 for c in changes if c.get("type") == k) for k in ("modified", "added", "deleted")}
+            verdict = (f"문구 변경 있음(변경된 줄 {len(changes)}개: 수정 {kinds['modified']}, "
+                       f"추가 {kinds['added']}, 삭제 {kinds['deleted']})")
+        else:
+            verdict = "문구 변경 없음"
+        warn = _s(result.get("warning"))
+        tail = f" 주의: {warn[:160]}" if warn else ""
+        return f"{_join(name, _s(result.get('article')))}: {side(o)} → {side(n)}, {verdict}.{tail}"
     return None
 
 
-def build_statement(tool: str, result: Any, args: dict) -> Optional[str]:
+def build_statement(tool: str, result: Any, args: dict, slim_cut: Optional[list] = None) -> Optional[str]:
     if tool in SEARCH_TOOLS:
-        return _search_statement(tool, result, args)
-    if tool in SERVICE_TOOLS:
-        return _service_statement(tool, result, args)
-    if tool in COMPOSITE_TOOLS:
-        return _composite_statement(tool, result, args)
-    return None
+        text = _search_statement(tool, result, args)
+    elif tool in SERVICE_TOOLS:
+        return _service_statement(tool, result, args, slim_cut)
+    elif tool in COMPOSITE_TOOLS:
+        text = _composite_statement(tool, result, args)
+    else:
+        return None
+    if text and slim_cut is not None:
+        text += SLIM_CUT_SUFFIX
+    return text
+
+
+def _statement_for(tool: str, result: Any, args: Optional[dict], slim_cut: Optional[list] = None) -> Optional[str]:
+    if tool not in STATEMENT_TOOLS or not isinstance(result, dict) or "statement" in result:
+        return None
+    if result.get("status") not in (None, "ok"):
+        return None
+    try:
+        return build_statement(tool, result, args or {}, slim_cut) or None
+    except Exception:  # never fail a call over the summary line
+        logger.debug("statement skipped for %s", tool, exc_info=True)
+        return None
 
 
 def add_statement(tool: str, result: Any, args: Optional[dict] = None) -> Any:
     """``result`` with ``statement`` as its first key, or ``result`` unchanged (see module doc)."""
-    if tool not in STATEMENT_TOOLS or not isinstance(result, dict) or "statement" in result:
-        return result
-    if result.get("status") not in (None, "ok"):
-        return result
-    try:
-        s = build_statement(tool, result, args or {})
-    except Exception:  # never fail a call over the summary line
-        logger.debug("statement skipped for %s", tool, exc_info=True)
-        return result
-    if not s:
-        return result
-    return {"statement": s, **result}
+    s = _statement_for(tool, result, args)
+    return {"statement": s, **result} if s else result
 
 
 SLIM_CUT_SUFFIX = " 단, SLIM_RESPONSE 크기 한도로 이 응답의 일부가 잘렸습니다(truncated_fields)."
+STATEMENT_MIN_CHARS = 20
 
 
 def _cut_marks(result: Any) -> tuple:
-    """What the size guard writes when it cuts (enforce_slim_limit / mark_slim_cut)."""
+    """What the size guard writes when it cuts (enforce_slim_limit)."""
     if not isinstance(result, dict):
         return ()
     return tuple(json.dumps(result.get(k), ensure_ascii=False, default=str)
-                 for k in ("truncated", "truncated_fields", "truncated_note", "truncated_notes"))
+                 for k in ("truncated", "truncated_fields", "truncated_note"))
+
+
+def _new_cut_fields(before: dict, after: dict) -> Optional[list]:
+    """The guard's new truncated_fields entries, [] when it cut without naming fields, None when it did not cut."""
+    if _cut_marks(before) == _cut_marks(after):
+        return None
+    old = before.get("truncated_fields") if isinstance(before.get("truncated_fields"), list) else []
+    new = after.get("truncated_fields") if isinstance(after.get("truncated_fields"), list) else []
+    return [str(e) for e in new[len(old):]] if new[:len(old)] == old else [str(e) for e in new]
+
+
+def prepend_within_limit(statement: str, out: dict, limit_bytes: Optional[int]) -> dict:
+    """``{"statement": statement, **out}``; under a byte limit the statement is shortened (or left
+    out) so the rest of ``out`` is never cut for it."""
+    from ._helpers import _json_size
+    cand = {"statement": statement, **out}
+    if limit_bytes is None or _json_size(cand) <= limit_bytes:
+        return cand
+    text = statement
+    while len(text) > STATEMENT_MIN_CHARS:
+        text = text[:max(STATEMENT_MIN_CHARS, int(len(text) * 0.8))].rstrip() + "…"
+        cand = {"statement": text, **out}
+        if _json_size(cand) <= limit_bytes:
+            return cand
+        text = text[:-1]
+    return out
 
 
 def with_statement(tool: str, fn, limit=None):
-    """Wrap a sync or async tool function: ``add_statement`` on its full result, then ``limit``
-    (the SLIM_RESPONSE size guard). The statement is built from the full result, so when the
-    guard then shortens the response the statement says so instead of describing the cut part."""
+    """Wrap a sync or async tool function. ``limit`` (the SLIM_RESPONSE size guard) runs on the
+    result WITHOUT the statement, so everything else is exactly what the tool returned before
+    #71; the statement is built from the full result (naming any cut the guard made) and then
+    prepended, shortened or left out so that it never pushes the response over the limit."""
     import functools
     import inspect
+    from ._helpers import SLIM_MAX_BYTES, slim_enabled
 
     sig = inspect.signature(fn)
 
@@ -346,17 +459,16 @@ def with_statement(tool: str, fn, limit=None):
             return dict(kw)
 
     def finish(res, a, kw):
-        had = isinstance(res, dict) and "statement" in res
-        out = add_statement(tool, res, _args(a, kw))
         if limit is None:
+            return add_statement(tool, res, _args(a, kw))
+        out = limit(res)
+        if not isinstance(out, dict) or not isinstance(res, dict):
             return out
-        before = _cut_marks(out)
-        out = limit(out)
-        if (not had and isinstance(out, dict) and isinstance(out.get("statement"), str)
-                and _cut_marks(out) != before):
-            out = {**out, "statement": out["statement"] + SLIM_CUT_SUFFIX}
-            out = limit(out)
-        return out
+        cut = _new_cut_fields(res, out)
+        st = _statement_for(tool, res, _args(a, kw), cut)
+        if not st or "statement" in out:
+            return out
+        return prepend_within_limit(st, out, SLIM_MAX_BYTES if slim_enabled() else None)
 
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)

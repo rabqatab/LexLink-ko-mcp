@@ -176,8 +176,9 @@
 ## 공통 규칙
 
 - **`statement` (Unreleased, #71):** 핵심 도구 25개의 MCP 성공 응답은 최상위 첫 키로 한국어 한 줄 `statement`를 가진다. 대상은 검색 11개(`law_search`, `eflaw_search`, `prec_search`, `detc_search`, `expc_search`, `decc_search`, `admrul_search`, `cgm_expc_search`, `ordin_search`, `aiSearch`, `lstrm_ai_search`), 본문 11개(`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`, `prec_service`, `detc_service`, `expc_service`, `decc_service`, `admrul_service`, `cgm_expc_service`, `ordin_service`), 그리고 `article_citation`, `law_amendment_summary`, `article_amendment_diff`다.
-  - 검색: `<대상> 검색 "<검색어>"[, <검색 범위>]: 총 N건 중 M건(P쪽). 첫 행: …`. 법령 검색은 `이름이 정확히 일치하는 행: …` 또는 `이 쪽에 이름이 정확히 일치하는 법령 없음`을 적고, 0건은 `결과 0건.`이다.
-  - 본문: 문서 표시와 본문 양(`전체`, `N자 제외(sections=summary, 인용 불가)`, `N자 중 일부 쪽(다음 offset=K)`, `N자 중 일부만(truncated…)`, `목차만(조문 N개…)`, `empty_body`).
+  - 검색: `<대상> 검색 "<검색어>"[, <검색 범위>]: 총 N건 중 M건(P쪽). 첫 행: …`. 검색어는 60자까지만 옮긴다. 법령 검색은 `이름이 정확히 일치하는 행: …`(현행, 시행예정, 연혁 순으로 고름) 또는 `이 쪽에 이름이 정확히 일치하는 법령 없음`을 적는다. 전체 0건은 `결과 0건.`, 마지막 쪽을 넘은 page는 `총 N건, P쪽에는 행 없음(마지막 쪽 초과).`이다. `case_type`을 준 `prec_search`는 `사건종류 X 필터: 업스트림 P번째 100행 묶음 중 M건 일치(필터 전 업스트림 총 N건)`이다.
+  - 본문: 문서 표시와 본문 양(`전체`, `전체(N자, 한 쪽)`, `N자 제외(sections=summary, 인용 불가)`, `N자 중 일부 쪽(다음 offset=K)`, `N자 중 마지막 쪽`, `N자 중 일부만(truncated…)`, `목차만(조문 N개…)`, `empty_body`). `law_service`·`law_josub`의 날짜는 `기본정보 시행일자`로 표시한다(현재 시행일과 다를 수 있음; 날짜 기준 본문은 `law_as_of`).
+  - `SLIM_RESPONSE`: 크기 제한은 statement를 뺀 응답에 먼저 적용되므로 나머지는 statement가 없던 때와 같다. statement는 그 뒤 앞에 붙이고, 20KB를 넘기면 줄이거나 뺀다. 크기 제한이 본문을 잘랐으면 `판례내용 N자 중 M자만 남음(SLIM_RESPONSE 크기 한도로 잘림…)`처럼 남은 양을 적는다.
   - 기존 키는 이름·값·형태·순서가 그대로이고 `statement`만 앞에 더한다. 이미 `statement`가 있는 응답(`law_as_of`, `prec_status`, `law_constitutional_check`, `jo`를 준 조문 응답 #64), 오류, HTML, 해석할 수 없는 본문에는 붙이지 않는다. 응답 내용만 요약하며 법적 판단이 아니다. 코드: `src/lexlink/statements.py`.
 - 모든 엔드포인트는 **HTTP GET**
 - request parameters의 OC parameter는 test 시 **your_oc**로 사용할 것
@@ -286,7 +287,7 @@ for t in asyncio.run(create_server().list_tools()):
 | type | char(필수) | 출력 형태 HTML/XML/JSON (생략시 기본값: XML) |
 | search | int | 검색범위 (기본: 1 법령명) 2: 본문검색 |
 | query | string | 법령명에서 검색을 원하는 질의 |
-| nw | int | 1: 연혁, 2: 시행예정, 3: 현행 (실측: nw=1은 연혁 행만, nw=2는 시행예정만, nw=3은 현행만; 도구에서 생략하면 현행만). 복수: nw=1,2,3 |
+| nw | int | 1: 연혁, 2: 시행예정, 3: 현행 (실측: nw=1은 연혁 행만, nw=2는 시행예정만, nw=3은 현행만; 도구에서 생략하면 nw를 보내지 않아 연혁·시행예정·현행이 섞여 온다. 2026-12-13 실측: `근로기준법` 150행, 첫 100행 중 연혁 94, 시행예정 3, 현행 3). 복수: nw=1,2,3 |
 | LID | string | 법령ID (LID=830) |
 | display | int | 검색된 결과 개수 (default=20, max=100) |
 | page | int | 검색 결과 페이지 (default=1) |

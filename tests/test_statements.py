@@ -117,14 +117,6 @@ def test_prec_service_xml_body():
     assert add_statement("prec_service", res, {})["statement"] == "대법원 2022-08-19 선고 2021도3451 판결(강제추행): 판례내용 전체."
 
 
-def test_law_service_toc_view():
-    raw = {"법령": {"기본정보": {"법령명_한글": "형법", "법종구분": {"content": "법률"}, "시행일자": "20261002",
-                                  "공포일자": "20260929"}}}
-    res = ok(raw, full_body_chars=50463, toc_total=463, truncated=True)
-    assert add_statement("law_service", res, {"id": "001692"})["statement"] == \
-        "형법(법률, 시행 2026-10-02, 공포 2026-09-29): 목차만(조문 463개, 조문 본문 50,463자 제외)."
-
-
 def test_decc_service_reads_precservice_root():
     raw = {"PrecService": {"재결청": "국민권익위원회", "의결일자": "20220111", "사건번호": "2020-10940",
                            "사건명": "고용유지지원금 일부 지급거부처분 취소청구"}}
@@ -140,14 +132,6 @@ def test_ordin_service_uses_resolved_block():
 
 
 # ---------- composite ----------
-
-def test_article_amendment_diff():
-    res = {"status": "ok", "article": "제35조의5", "has_changes": False, "changes": [],
-           "old_version": {"mst": "270165", "law_name": "저작권법", "effective_date": "20250926"},
-           "new_version": {"mst": "283335", "law_name": "저작권법", "effective_date": "20260811"}}
-    assert add_statement("article_amendment_diff", res, {})["statement"] == \
-        "저작권법 제35조의5: MST 270165(시행 2025-09-26) → MST 283335(시행 2026-08-11), 문구 변경 없음."
-
 
 def test_law_amendment_summary():
     res = {"status": "ok", "law_name": "근로기준법", "law_id": "001872", "period": "20230101~20261231",
@@ -202,21 +186,127 @@ def test_last_page_of_a_paged_body():
     assert s.endswith("판례내용 9,624자 중 마지막 쪽(다음 offset 없음).")
 
 
-def test_slim_cut_is_named_in_the_statement(monkeypatch):
+
+
+def test_law_service_toc_view_labels_the_basic_info_date():
+    raw = {"법령": {"기본정보": {"법령명_한글": "형법", "법종구분": {"content": "법률"}, "시행일자": "20261002",
+                                  "공포일자": "20260929"}}}
+    res = ok(raw, full_body_chars=50463, toc_total=463, truncated=True)
+    s = add_statement("law_service", res, {"id": "001692"})["statement"]
+    assert s.startswith("형법(법률, 공포 2026-09-29, 기본정보 시행일자 2026-10-02(현재 시행일과 다를 수 있음")
+    assert s.endswith("목차만(조문 463개, 조문 본문 50,463자 제외).")
+    e = add_statement("eflaw_service", res, {"id": "001692"})["statement"]
+    assert e.startswith("형법(법률, 공포 2026-09-29, 시행 2026-10-02): ")
+
+
+def _diff(old_text, new_text, changes, **extra):
+    return {"status": "ok", "article": "제35조의5", "has_changes": bool(changes), "changes": changes,
+            "old_version": {"mst": "270165", "law_name": "저작권법", "effective_date": "20250926", "text": old_text},
+            "new_version": {"mst": "283335", "law_name": "저작권법", "effective_date": "20260811", "text": new_text},
+            **extra}
+
+
+def test_article_amendment_diff_states():
+    head = "저작권법 제35조의5: MST 270165(시행 2025-09-26) → MST 283335(시행 2026-08-11), "
+    assert add_statement("article_amendment_diff", _diff("a", "a", []), {})["statement"] == head + "문구 변경 없음."
+    ch = [{"type": "modified"}, {"type": "added"}, {"type": "added"}]
+    assert add_statement("article_amendment_diff", _diff("a", "b", ch), {})["statement"] == \
+        head + "문구 변경 있음(변경된 줄 3개: 수정 1, 추가 2, 삭제 0)."
+    added = add_statement("article_amendment_diff", _diff("", "x\ny", [{"type": "added"}] * 2,
+                                                          warning="같은 법령인지 검증되지 않았습니다"), {})["statement"]
+    assert "이전 판에는 없고 새 판에 있음(신설로 보임, 2줄)." in added and added.endswith("주의: 같은 법령인지 검증되지 않았습니다")
+    assert "새 판에는 없음(삭제로 보임" in add_statement("article_amendment_diff", _diff("x", "", [{"type": "deleted"}]), {})["statement"]
+
+
+def test_page_past_the_end_is_not_zero_results():
+    raw = {"LawSearch": {"키워드": "민법", "totalCnt": "9", "page": "3", "law": []}}
+    s = add_statement("law_search", ok(raw, ranked_data={"law": [], "totalCnt": "9", "page": "3"}),
+                      {"query": "민법", "page": 3})["statement"]
+    assert s == '법령(공포일 기준) 검색 "민법": 총 9건, 3쪽에는 행 없음(마지막 쪽 초과).'
+
+
+def test_exact_name_prefers_current_over_scheduled():
+    rows = {"law": [
+        {"법령명한글": "근로기준법", "현행연혁코드": "시행예정", "시행일자": "20270610", "법령일련번호": "286771"},
+        {"법령명한글": "근로기준법", "현행연혁코드": "연혁", "시행일자": "20261208", "법령일련번호": "285279"},
+        {"법령명한글": "근로기준법", "현행연혁코드": "현행", "시행일자": "20261210", "법령일련번호": "286771"}],
+        "totalCnt": "150", "키워드": "근로기준법", "page": "1"}
+    s = add_statement("eflaw_search", ok("{}", ranked_data=rows), {"query": "근로기준법"})["statement"]
+    assert s.endswith("이름이 정확히 일치하는 행: 근로기준법(현행, 시행 2026-12-10, MST 286771) 외 2행.")
+
+
+def test_case_type_counts_the_filtered_window():
+    ranked = {"prec": [{"법원명": "대법원", "사건번호": "2026므1", "사건명": "이혼"}], "totalCnt": "6910", "page": "1"}
+    res = ok("{}", ranked_data=ranked, case_type_filter={"case_type": "가사", "rows_before_filter": 100,
+                                                        "rows_after_filter": 6, "upstream_total": "6910"})
+    s = add_statement("prec_search", res, {"query": "재산분할", "case_type": "가사"})["statement"]
+    assert "사건종류 가사 필터: 업스트림 1번째 100행 묶음 중 6건 일치(필터 전 업스트림 총 6,910건)" in s
+    assert "(1쪽)" not in s
+
+
+def test_long_query_is_capped():
+    q = "가" * 100
+    s = add_statement("prec_search", ok({"PrecSearch": {"totalCnt": "0"}}), {"query": q})["statement"]
+    assert '"' + "가" * 60 + '…"' in s and "가" * 61 not in s
+
+
+def test_one_full_page_is_whole():
+    res = ok(PREC, full_body_chars=9624)
+    s = add_statement("prec_service", res, {"id": "1", "max_chars": 20000})["statement"]
+    assert s.endswith("판례내용 전체(9,624자, 한 쪽).")
+
+
+# ---------- SLIM_RESPONSE: everything but the statement is what the guard alone returns ----------
+
+def _guarded(tool_name, result, monkeypatch):
     from lexlink._helpers import enforce_slim_limit
-    from lexlink.statements import SLIM_CUT_SUFFIX, with_statement
-
+    from lexlink.statements import with_statement
     monkeypatch.setenv("SLIM_RESPONSE", "true")
+    out = with_statement(tool_name, lambda id=None: json.loads(json.dumps(result)), limit=enforce_slim_limit)(id="1")
+    alone = enforce_slim_limit(json.loads(json.dumps(result)))
+    return out, alone
+
+
+@pytest.mark.parametrize("body_chars", [5000, 6200, 6400, 6500, 6600, 7000, 30000])
+def test_slim_rest_is_identical_to_guard_alone(body_chars, monkeypatch):
+    from lexlink._helpers import SLIM_MAX_BYTES, _json_size
+    big = dict(PREC["PrecService"], 판결요지="나" * 300, 판례내용="가" * body_chars)
+    out, alone = _guarded("prec_service", ok({"PrecService": big}), monkeypatch)
+    rest = {k: v for k, v in out.items() if k != "statement"}
+    assert rest == alone and list(rest) == list(alone)
+    assert _json_size(out) <= SLIM_MAX_BYTES
+    if "statement" in out:
+        assert list(out)[0] == "statement"
+
+
+def test_slim_cut_body_is_not_called_whole(monkeypatch):
     big = dict(PREC["PrecService"], 판례내용="가" * 30000)
+    out, _ = _guarded("prec_service", ok({"PrecService": big}), monkeypatch)
+    st = out["statement"]
+    assert "전체" not in st and "판례내용 30,000자 중" in st and "자만 남음(SLIM_RESPONSE 크기 한도로 잘림" in st
 
-    def tool(id=None):
-        return ok({"PrecService": big})
 
-    out = with_statement("prec_service", tool, limit=enforce_slim_limit)(id="1")
-    assert list(out)[0] == "statement" and out["truncated"] is True
-    assert out["statement"].endswith("판례내용 전체." + SLIM_CUT_SUFFIX)
-    small = with_statement("prec_service", lambda id=None: ok(PREC), limit=enforce_slim_limit)(id="1")
-    assert small["statement"].endswith("판례내용 전체.")
-    # a statement the tool already had is never edited
-    kept = with_statement("law_search", lambda: ok({"x": "가" * 30000}, statement="원래"), limit=enforce_slim_limit)()
-    assert kept["statement"] == "원래"
+def test_slim_near_limit_shortens_or_drops_statement(monkeypatch):
+    from lexlink._helpers import SLIM_MAX_BYTES, _json_size
+    from lexlink.statements import prepend_within_limit
+    base = ok({"PrecService": {"사건번호": "1"}})
+    pad = SLIM_MAX_BYTES - _json_size(base) - 40
+    near = dict(base, pad="x" * pad)
+    assert _json_size(near) <= SLIM_MAX_BYTES
+    out = prepend_within_limit("가" * 200, near, SLIM_MAX_BYTES)
+    assert _json_size(out) <= SLIM_MAX_BYTES
+    assert {k: v for k, v in out.items() if k != "statement"} == near
+    assert prepend_within_limit("가" * 200, dict(near, pad="x" * (pad + 39)), SLIM_MAX_BYTES).get("statement") is None
+
+
+def test_slim_keeps_a_tool_statement_untouched(monkeypatch):
+    out, alone = _guarded("law_search", ok({"x": "가" * 30000}, statement="원래"), monkeypatch)
+    assert out == alone
+
+
+def test_slim_cut_list_body_names_the_unit():
+    from lexlink.statements import _size_tail
+    t = _size_tail({}, "조문 본문", {}, ["raw_content.법령.조문.조문단위: 463건 중 13건만 표시"])
+    assert t.startswith("조문단위 463건 중 13건만 남음(SLIM_RESPONSE")
+    other = _size_tail({}, "판례내용", {}, ["raw_content.PrecService.판결요지: 900자 중 300자만 표시"])
+    assert other == "판례내용 전체; SLIM_RESPONSE 크기 한도로 다른 필드(판결요지)가 잘림"
