@@ -10,6 +10,8 @@ All tools default to JSON format. XML and HTML are also supported.
 import asyncio
 import datetime
 import difflib
+import functools
+import inspect
 import json
 import logging
 import os
@@ -27,6 +29,7 @@ from .client import LawAPIClient, redact_oc
 from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .article_struct import build_article_struct, parse_body
+from .statements import STATEMENT_TOOLS, with_statement
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
     UnitFormatError, describe_unit, select_article_unit, describe_jo, require_text, reject_blank,
@@ -55,7 +58,7 @@ from ._helpers import (
     slim_response, run_search, run_service, annotate_prec_body_availability,
     extract_order, classify_order, extract_key_factors, extract_legal_terms, compute_text_diff, run_coroutine_sync,
     compact_limit, slim_limited, slim_enabled, mark_slim_cut, low_relevance_warning, SLIM_MAX_BYTES, _json_size,
-    enforce_slim_limit,
+    enforce_slim_limit, slim_hint,
     rename_row_ids_to_rank, run_ranked_paging, validate_paging, OVER_FETCH_WINDOW,
     query_terms, matched_query_terms, distinctive_terms, counts_as_overlap, counts_for_odds, is_criminal_case_number,
     add_no_more_results_hint, add_no_results_guidance, body_is_all_null, NO_MORE_RESULTS_HINT,
@@ -276,10 +279,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # `_meta["lexlink/policy"]`. A tool without a policy entry fails here at startup.
     _register_tool = server.tool
 
+    # #71: the MCP-facing call of the core tools also gets a one-line `statement` as its first
+    # key (statements.py, additive). The function returned to this module (used when one tool
+    # calls another) stays without it, so embedded results do not change.
     def _guarded_tool(*args, **kwargs):
         def decorate(fn):
-            meta = {**policy_meta(kwargs.get("name") or fn.__name__), **(kwargs.pop("meta", None) or {})}
-            return _register_tool(*args, meta=meta, **kwargs)(slim_limited(fn))
+            name = kwargs.get("name") or fn.__name__
+            meta = {**policy_meta(name), **(kwargs.pop("meta", None) or {})}
+            guarded = slim_limited(fn)
+            if name in STATEMENT_TOOLS:
+                limit = functools.partial(enforce_slim_limit, note=slim_hint(inspect.signature(fn).parameters))
+                _register_tool(*args, meta=meta, **kwargs)(with_statement(name, fn, limit=limit))
+                return guarded
+            return _register_tool(*args, meta=meta, **kwargs)(guarded)
         return decorate
 
     server.tool = _guarded_tool
@@ -795,8 +807,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Lists 현행 rows by default; pass nw="1,2,3" to include 연혁 (past) and 시행예정 (scheduled) versions.
 
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
+
         Args:
-            query: Search keyword (law name or content)
+            query: Law name or keyword, e.g. "근로기준법"; abbreviations ("근기법") are resolved
             display: Number of results per page (max 100, default 20). **Recommend 50-100 for law searches (법령 검색) to ensure exact matches are found.**
             page: Page number (1-based, default 1)
             oc: Optional OC override (defaults to env var)
@@ -871,12 +887,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search current laws by announcement date (공포일 기준 현행법령 검색).
+        Find a current law by name and get its 법령ID and MST (공포일 기준 현행법령 검색).
 
-        This tool searches Korean laws organized by announcement (publication) date.
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
 
         Args:
-            query: Search keyword (law name or content)
+            query: Law name or keyword, e.g. "민법", "근로기준법"; abbreviations ("자본시장법") are resolved
             display: Number of results per page (max 100, default 20). **Recommend 50-100 for law searches (법령 검색) to ensure exact matches are found.**
             page: Page number (1-based, default 1)
             oc: Optional OC override (defaults to env var)
@@ -936,11 +954,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         Retrieve ONE revision's law text (시행일 기준 법령 본문 조회). ef_yd must be that mst's own 시행일, NOT the incident date; for the text in force on a date D use law_as_of.
 
-        Retrieves the complete text of the revision identified by mst + ef_yd (id alone = the current revision).
+        Returns the revision identified by mst + ef_yd (id alone = the current revision).
 
-        **IMPORTANT: For specific article queries (e.g., "제174조"), ALWAYS use the `jo` parameter.
-        Some laws (e.g., 자본시장법) have 400+ articles and the full response can exceed 1MB.
-        Using `jo` returns only the requested article, which is much faster and cleaner.**
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
+
+        **For one article ("제174조") ALWAYS pass `jo`**: a whole law can exceed 1MB (자본시장법 has 400+ articles).
 
         Args:
             id: Law ID (either id, mst or lm is required)
@@ -1045,11 +1065,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         Retrieve full law text (공포일 기준 법령 본문 조회): id = current revision, mst = that revision. It cannot select by date; for the law/article in force on a date D use law_as_of.
 
-        Retrieves the complete text of a law (current revision via id, a specific revision via mst).
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
 
-        **IMPORTANT: For specific article queries (e.g., "제174조"), ALWAYS use the `jo` parameter.
-        Some laws (e.g., 자본시장법) have 400+ articles and the full response can exceed 1MB.
-        Using `jo` returns only the requested article, which is much faster and cleaner.**
+        **For one article ("제174조") ALWAYS pass `jo`**: a whole law can exceed 1MB (자본시장법 has 400+ articles).
 
         Args:
             id: Law ID (either id or mst is required)
@@ -1135,8 +1155,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         Query one article/paragraph of ONE revision (시행일 기준 조·항·호·목 조회). ef_yd must be that mst's own 시행일, NOT the incident date; for the article in force on a date D use law_as_of.
 
-        **BEST TOOL for querying specific articles like "제174조", "제3조" etc.**
-        This returns only the requested article/paragraph, avoiding large full-law responses.
+        Returns only the requested article/paragraph (best for "제174조", "제3조 제1항"), not the whole law.
+
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
 
         Args:
             id: Law ID (either id or mst is required)
@@ -1223,8 +1246,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         Query one article/paragraph (공포일 기준 조·항·호·목 조회): id = current revision, mst = that revision. It cannot select by date; for the article in force on a date D use law_as_of.
 
-        **BEST TOOL for querying specific articles like "제174조", "제3조" etc.**
-        This returns only the requested article/paragraph, avoiding large full-law responses.
+        Returns only the requested article/paragraph (best for "제174조", "제3조 제1항"), not the whole law.
+
+        Which tool: law_* = 공포일 기준 (id = current text, mst = that revision); eflaw_* = 시행일 기준
+        (mst + ef_yd = one revision; eflaw_search can list 시행예정/연혁). *_search finds 법령ID/MST,
+        *_josub returns one 조·항·호·목, *_service the law (or one 조 with jo). Text in force on a date: law_as_of.
 
         Args:
             id: Law ID (either id or mst is required)
@@ -1502,10 +1528,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search administrative rules (행정규칙 목록 조회).
+        Find administrative rules (훈령, 예규, 고시, 공고, 지침) by name or text (행정규칙 목록 조회).
 
-        This tool searches Korean administrative rules including 훈령, 예규, 고시, 공고, 지침, etc.
-        Administrative rules are detailed regulations issued by government agencies.
+        Which tool: admrul_search lists rows; admrul_service(id=<행정규칙일련번호>) reads one. Laws: law_search.
 
         Args:
             query: Search keyword (default "*")
@@ -1571,10 +1596,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve administrative rule full text (행정규칙 본문 조회).
+        Read one administrative rule: 조문, 부칙, 별표 (행정규칙 본문 조회).
 
-        This tool retrieves the complete text of Korean administrative rules.
-        Includes rule content, addenda, and annexes (forms/attachments).
+        Which tool: the id is a 행정규칙일련번호 from admrul_search.
 
         ⚠️ 응답이 클 수 있고 크기 제어 옵션 없음.
 
@@ -1970,9 +1994,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search court precedents (판례 목록 조회).
+        Find court precedents by issue keyword, case number or court (판례 목록 조회).
 
-        Search Korean court precedents from Supreme Court and lower courts.
+        Which tool: prec_search lists rows; prec_service(id=<판례일련번호 from a row>) reads one. Overruled later? prec_status.
 
         Search scope: the default is full text (`search=2`, 본문 전문검색) because issue keywords
         ("재산분할 기여도") almost never occur in a case name: with the old case-name default 91 of 93
@@ -2179,7 +2203,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve court precedent full text (판례 본문 조회).
+        Read one court precedent: 판시사항, 판결요지, 참조조문, body (판례 본문 조회).
+
+        Which tool: the id is a 판례일련번호 from prec_search (a case number goes to prec_search first).
 
         Args:
             id: Precedent sequence number (판례일련번호, not the search row number; required, the guide has no
@@ -2508,9 +2534,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search Constitutional Court decisions (헌재결정례 목록 조회).
+        Find Constitutional Court decisions by issue keyword or case number (헌재결정례 목록 조회).
 
-        Search Korean Constitutional Court decisions.
+        Which tool: detc_search lists rows; detc_service(id=<헌재결정례일련번호 from a row>) reads one. Was one article struck down? law_constitutional_check.
 
         Search scope: the default is full text (`search=2`, 본문 전문검색) because issue keywords
         ("재판청구권 제척기간") rarely occur in a decision name (measured on 870 searches: hit@20 for issue
@@ -2647,7 +2673,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve Constitutional Court decision full text (헌재결정례 본문 조회).
+        Read one Constitutional Court decision: 판시사항, 결정요지, 심판대상조문, 전문 (헌재결정례 본문 조회).
+
+        Which tool: the id is a 헌재결정례일련번호 from detc_search.
 
         Args:
             id: Constitutional Court decision sequence number (헌재결정례일련번호, not the search row number)
@@ -2719,10 +2747,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search legal interpretations (법령해석례 목록 조회).
+        Find legal interpretations (official answers to questions about a law) by keyword (법령해석례 목록 조회).
 
-        This tool searches Korean legal interpretation precedents issued by government
-        agencies in response to inquiries about how to interpret specific laws.
+        Which tool: expc_search lists rows; expc_service(id=<법령해석례일련번호 from a row>) reads one. A ministry's own first-instance answers: cgm_expc_search.
 
         Search scope: the default is full text (`search=2`, 본문 전문검색) because issue keywords
         ("겸직 허가") rarely occur in an interpretation title (measured on 870 searches: hit@20 for issue terms
@@ -2820,10 +2847,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve legal interpretation full text (법령해석례 본문 조회).
+        Read one legal interpretation: 질의요지, 회답, 이유 (법령해석례 본문 조회).
 
-        This tool retrieves the complete text of a legal interpretation precedent,
-        including the question summary, answer, and reasoning.
+        Which tool: the id is a 법령해석례일련번호 from expc_search.
 
         Args:
             id: Legal interpretation sequence number (법령해석례일련번호, required; not the search row number)
@@ -2896,11 +2922,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search administrative appeal decisions (행정심판례 목록 조회).
+        Find administrative appeal decisions (행정심판 재결) by keyword or date (행정심판례 목록 조회).
 
-        This tool searches Korean administrative appeal decisions.
-        Administrative appeals are decisions made by administrative tribunals
-        on appeals against government agency dispositions.
+        Which tool: decc_search lists rows; decc_service(id=<행정심판재결례일련번호 from a row>) reads one.
 
         Search scope: the default is full text (`search=2`, 본문 전문검색) because issue keywords
         ("영업정지 감경") rarely occur in a case name (measured on 870 searches: hit@20 for issue terms 0.01
@@ -2998,10 +3022,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve administrative appeal decision full text (행정심판례 본문 조회).
+        Read one administrative appeal decision: 주문, 청구취지, 재결요지, 이유 (행정심판례 본문 조회).
 
-        This tool retrieves the complete text of Korean administrative appeal decisions.
-        Includes case details, disposition information, decision summary, and reasoning.
+        Which tool: the id is a 행정심판재결례일련번호 from decc_search.
 
         Args:
             id: Administrative appeal decision sequence number (행정심판재결례일련번호, required; not the search row number)
@@ -3068,9 +3091,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Extract citations from a law article (조문 인용 조회).
+        List the laws and articles one law article cites (조문 인용 조회).
 
-        This tool extracts all legal citations referenced by a specific law article.
+        Which tool: for the article's own text use law_josub; this tool returns only what it cites.
+
         It parses the official hyperlinked citations from law.go.kr HTML pages,
         with zero API cost. "같은 법" and article lists are resolved heuristically
         (not guaranteed), so verify against the article text when it matters.
@@ -3183,13 +3207,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        ⭐ PREFERRED TOOL for vague or natural language queries.
-        Use this FIRST when user's intent is unclear or conversational.
+        Find law articles that match a plain-language question, with full article text (지능형 법령검색).
 
-        지능형 법령검색 시스템 검색 API (AI-powered semantic law search).
-
-        Uses intelligent/semantic search to find relevant law articles.
-        Returns FULL ARTICLE TEXT (조문내용) - more comprehensive than eflaw_search.
+        ⭐ Use this FIRST when the user describes a situation instead of naming a law. Rows are
+        candidates: confirm the article with law_josub (or law_as_of for a date) before citing.
+        Returns FULL ARTICLE TEXT (조문내용), unlike eflaw_search (law list only).
 
         Best for: Natural language queries like "뺑소니 처벌", "음주운전 벌금"
 
@@ -3317,10 +3339,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search local ordinances (자치법규 목록 조회).
+        Find local ordinances (자치법규: 조례, 규칙) by name, text or local government (자치법규 목록 조회).
 
-        This tool searches Korean local ordinances (자치법규) including 조례, 규칙, and
-        other local government regulations.
+        Which tool: ordin_search lists rows; ordin_service(id=<자치법규ID>) or (mst=<자치법규일련번호>) reads one.
 
         Args:
             query: Search keyword (default "*")
@@ -3398,9 +3419,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve local ordinance full text (자치법규 본문 조회).
-
-        This tool retrieves the complete text of a Korean local ordinance.
+        Read one local ordinance (자치법규 본문 조회).
 
         ⚠️ 응답이 클 수 있고 크기 제어 옵션 없음.
 
@@ -3646,10 +3665,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search legal terms using AI (법령용어 AI 조회).
+        Find legal terms related to a word, with links to related terms and articles (법령용어 AI 조회).
 
-        This tool searches Korean legal terminology using AI-powered semantic
-        matching. Returns definitions and explanations of legal terms.
+        Rows carry 법령용어명, 동음이의어존재여부 and links (용어간관계링크, 조문간관계링크), NOT definitions.
+        Which tool: for a definition use lstrm_search + lstrm_service; to follow the links use
+        lstrm_rlt_search / lstrm_rlt_jo_search.
 
         Args:
             query: Search keyword (default "*")
@@ -4131,9 +4151,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Search ministry law interpretations (중앙부처 1차 해석 목록 조회).
+        Find a central ministry's first-instance law interpretations (중앙부처 1차 해석 목록 조회).
 
-        Search law interpretation opinions from Korean central government ministries.
+        Which tool: cgm_expc_search lists rows; cgm_expc_service(ministry, id=<법령해석일련번호>) reads one.
+        법제처 interpretations (법령해석례) are expc_search.
 
         Args:
             ministry: Ministry name in Korean. Valid values:
@@ -4208,7 +4229,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Retrieve ministry interpretation full text (중앙부처 1차 해석 본문 조회).
+        Read one ministry interpretation: 질의요지, 회답, 이유 (중앙부처 1차 해석 본문 조회).
+
+        Which tool: the id is a 법령해석일련번호 from cgm_expc_search, with the same ministry.
 
         ⚠️ 응답이 클 수 있고 크기 제어 옵션 없음.
 
@@ -5572,6 +5595,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         List a law's revisions (법령 개정 이력 조회). date_from/date_to filter by 공포일 (announcement) by default, NOT 시행일; use date_basis="effective" to filter by 시행일 and keep the revision in force at date_from. For the text as of a date use law_as_of.
 
+        Which tool: this lists versions (MST); article_amendment_diff compares one article across two of them.
+
         Resolves the name to a single 법령ID (법률 preferred over 시행령/시행규칙
         unless you name the 시행령) and lists every version of that law —
         연혁, 현행 and 시행예정 — announced in the range. Use the MST values from
@@ -6750,8 +6775,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Args:
             law_name: Law name (e.g., "근로기준법") or a 법령ID (e.g., "001872")
-            as_of: The date D. Accepts 20160503, 2016-05-03, 2016.5.3., 2016/5/3
-                or 2016년 5월 3일. Invalid dates (20160231) give VALIDATION_ERROR.
+            as_of: The date D, e.g. "2016-05-03", "2016.5.3.", "2016년 5월 3일", "2016/5/3" or 20160503.
+                Invalid dates (20160231) give VALIDATION_ERROR.
             article: Optional article, e.g. 23, "23", "제23조", "76의2", "003505"
             article_branch: Branch number when article is a plain number (3 for 제N조의3)
             as_of_end: Optional end of a period; returns every revision in force between as_of and as_of_end

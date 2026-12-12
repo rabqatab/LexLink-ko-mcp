@@ -175,6 +175,10 @@
 
 ## 공통 규칙
 
+- **`statement` (Unreleased, #71):** 핵심 도구 25개의 MCP 성공 응답은 최상위 첫 키로 한국어 한 줄 `statement`를 가진다. 대상은 검색 11개(`law_search`, `eflaw_search`, `prec_search`, `detc_search`, `expc_search`, `decc_search`, `admrul_search`, `cgm_expc_search`, `ordin_search`, `aiSearch`, `lstrm_ai_search`), 본문 11개(`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`, `prec_service`, `detc_service`, `expc_service`, `decc_service`, `admrul_service`, `cgm_expc_service`, `ordin_service`), 그리고 `article_citation`, `law_amendment_summary`, `article_amendment_diff`다.
+  - 검색: `<대상> 검색 "<검색어>"[, <검색 범위>]: 총 N건 중 M건(P쪽). 첫 행: …`. 법령 검색은 `이름이 정확히 일치하는 행: …` 또는 `이 쪽에 이름이 정확히 일치하는 법령 없음`을 적고, 0건은 `결과 0건.`이다.
+  - 본문: 문서 표시와 본문 양(`전체`, `N자 제외(sections=summary, 인용 불가)`, `N자 중 일부 쪽(다음 offset=K)`, `N자 중 일부만(truncated…)`, `목차만(조문 N개…)`, `empty_body`).
+  - 기존 키는 이름·값·형태·순서가 그대로이고 `statement`만 앞에 더한다. 이미 `statement`가 있는 응답(`law_as_of`, `prec_status`, `law_constitutional_check`, `jo`를 준 조문 응답 #64), 오류, HTML, 해석할 수 없는 본문에는 붙이지 않는다. 응답 내용만 요약하며 법적 판단이 아니다. 코드: `src/lexlink/statements.py`.
 - 모든 엔드포인트는 **HTTP GET**
 - request parameters의 OC parameter는 test 시 **your_oc**로 사용할 것
 - **Response format:** Use `type=JSON` (default) - JSON is the default format as of v2.0.0; XML and HTML also supported

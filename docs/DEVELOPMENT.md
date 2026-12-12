@@ -31,6 +31,7 @@ Tests mock the upstream API (fixtures in `tests/fixtures/`). There is no coverag
 | `precedent_status.py` | `prec_status`: case-number parsing, 참조판례 `(변경)` marker and sentence evidence, bounded scan of later 전원합의체 decisions |
 | `constitutional.py` | `law_constitutional_check`: 헌재 decisions naming a law article, 주문 outcome classification |
 | `citation_verdicts.py` | `citation_verdicts` (app-internal, #65): per-citation verdicts reusing `law_as_of`, `article_struct`, `prec_status` and `law_constitutional_check`; number normalization, unit lookup, conservative text extraction |
+| `statements.py` | one-line `statement` added first to the MCP response of the core search/service tools (#71); additive, skipped when a statement already exists |
 | `article_text.py` | article text extraction (조문내용, 항/호/목 flattening) |
 | `citation.py` | HTML citation extraction (BeautifulSoup) for `article_citation` |
 | `parser.py`, `ranking.py` | response parsing and relevance ranking |
@@ -44,7 +45,7 @@ Where each runtime variable is read: `grep -rn "getenv\|environ" src/`. The docu
 
 ## Conventions
 
-- Every tool is registered with `@server.tool(annotations=TOOL_ANNOTATIONS)` (read-only, idempotent). `create_server()` wraps `server.tool` so every result passes the `SLIM_RESPONSE` size guard.
+- Every tool is registered with `@server.tool(annotations=TOOL_ANNOTATIONS)` (read-only, idempotent). `create_server()` wraps `server.tool` so every result passes the `SLIM_RESPONSE` size guard. For the tools in `statements.STATEMENT_TOOLS` the registered (MCP-facing) function also adds `statement`; the function returned inside `create_server()` does not.
 - Tool arguments are snake_case; `params.py` maps them to the upstream names. Unknown arguments are accepted and ignored (verified with `cache_stats(bogus_param=1)`).
 - Default response type is `JSON`. The cache key includes the response type.
 - Errors use `{status, error_code, message, hints, request_id}`. Codes are in `errors.py`.
