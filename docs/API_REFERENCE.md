@@ -46,7 +46,7 @@
 | Tool | 필수 인자 | 선택 인자 (기본값) |
 |---|---|---|
 | `prec_search` | - | query=*, display=20, page=1, type=JSON, search(기본 2=본문), sort, org, curt, jo, gana, date, prnc_yd, nb, dat_src_nm, pop_yn, case_type |
-| `prec_service` | id | lm, sections, offset, max_chars, type=JSON |
+| `prec_service` | id | lm, sections, offset, max_chars, check_overruled=false, type=JSON |
 | `prec_status` | - (case_number 또는 id 중 하나) | case_number, id, max_scan=5 |
 | `law_constitutional_check` | law_name, article | article_branch=0, max_scan=6 |
 | `detc_search` | - | query=*, display=20, page=1, type=JSON, search (키워드 기본 2), gana, sort, date, ed_yd, nb (문자열), pop_yn |
@@ -962,7 +962,7 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=lnkOrg&org=3270000&type=JSO
 | page | int | 검색 결과 페이지 (default=1) |
 | org | string | 법원종류 (대법원:400201, 하위법원:400202) |
 | curt | string | 법원명 (대법원, 서울고등법원 등) |
-| JO | string | 참조법령명 (형법, 민법 등) |
+| JO | string | 참조법령명 (형법, 민법 등), "민법 제840조"처럼 조문까지 가능. **`query`를 함께 보내면(`*` 포함) 업스트림은 JO를 무시하고 query를 참조법령명으로 읽는다**(2026-12-13 실측: JO="민법 제840조"+query="*" 176,256건, JO만 367건). LexLink는 `jo`가 있고 `query="*"`이면 query를 보내지 않는다. 가지조문은 "민법 제839조의2"가 0건이고 "민법 제839조의 2"(의 뒤 공백)가 203건(`제839조`와 같은 토큰 일치, 정확 일치 아님, 뒤에 `제1항`을 붙이면 0건)이라 LexLink가 공백 형태로 바꿔 보내고 `notes`·`filters_applied.jo`에 적는다 |
 | gana | string | 사전식 검색 |
 | sort | string | 정렬옵션 (기본: ddes) |
 | date | int | 선고일자 |
@@ -1002,6 +1002,19 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=prec&type=HTML&query=담보
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=HTML
 http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 ```
+
+### 변경 여부 함께 확인 (`check_overruled`)
+
+`prec_service(id, check_overruled=true)`는 응답에 `overruled_check`를 붙인다(기본 false: 응답과 업스트림 호출 수 불변). `prec_status`와 같은 코드(`run_overruled_check` → `run_prec_status`, id 기준)를 쓰므로 호출이 통상 7회(최대 약 18회) 늘어난다.
+
+| 필드 | 설명 |
+|------|------|
+| `verdict` | `overruled_found` / `possible_overruling_needs_review` / `not_found_in_scan` / `incomplete_search` / `unknown`(사건번호가 색인에 없음) / `unverifiable`(확인 실패, `error` 포함) |
+| `evidence_confidence`, `partial` | 근거 문장의 최고 신뢰도(high/medium/low, 근거가 없으면 null; 판정의 확신도가 아님), 스캔이 부분적인지(목록 잘림, 읽지 못한 후보 등) |
+| `overruling_cases` | 변경 판결 목록: `case_number`, `id`, `decision_date`, `quote`(원문 그대로), `evidence`, `confidence` |
+| `upstream_calls`, `max_scan`, `searched_scope`, `note` | 논리적 호출 수(캐시 적중 포함)와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
+
+전체 30초 제한(대기와 작업 모두, 최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`이고 작업은 다음 업스트림 호출 전에 멈춘다. 동시 확인은 4건까지이며 초과분은 대기 없이 즉시 `incomplete_search`이며, 응답 뒤에도 진행 중인 호출이 끝날 때까지(클라이언트 제한 약 60초까지) 자리가 유지될 수 있다. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 
