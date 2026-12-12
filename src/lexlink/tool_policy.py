@@ -95,7 +95,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "elaw_search": _p("law", "derived", "normal", 1, "업스트림이 법령명에 넣은 강조 마크업을 제거함(문자가 원문과 다를 수 있음)"),
     "elaw_service": _p("law", "primary", "large", 1, "영문 법령 본문, 크기 제어 없음. 측정 77KB, 상법 1.1MB"),
     "lsDelegated_service": _p("law", "primary", "normal", 1, "jo 없으면 민법 17KB, 법령ID 000900 392KB, 건축법 3.9MB(업스트림 3.69MB). jo는 클라이언트 측 필터: 건축법 조문별 중앙값 2.3KB, 100KB 초과 5/140조(최대 제80조 283KB)"),
-    "article_citation": _p("law", "derived", "normal", 3, "인용 대상 확인 + lsiSeq 조회 + 조문 HTML 스크래핑, 1~3회. 스크래핑으로 재구성한 인용 목록"),
+    "article_citation": _p("law", "derived", "normal", 4, "OC 있으면 인용 대상 확인 1회(+법령약칭명 조회 1회), 법령 화면(mst) 1회 + 법령 본문 HTML 1회(같은 법령은 캐시, 차단 우회 시 추가). 스크래핑으로 재구성한 인용 목록"),
     "lsAbrv_search": _p("law", "primary", "normal", 1, "업스트림 2.3MB 목록을 서버가 걸러 요청한 페이지만 반환"),
     "licbyl_search": _p("law", "primary", "normal", 1, "별표서식 링크만 반환"),
     "admrul_search": _p("admin_rule", "primary", "normal", 1),

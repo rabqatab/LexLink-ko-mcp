@@ -96,14 +96,14 @@ def test_extract_citations_counts_end_to_end(monkeypatch):
     html = f'<div class="lawcon"><p>{body}</p></div>'
     ex = CitationExtractor(request_delay=0)
 
-    async def fake_seq(law_name, mst):
-        return "1"
+    async def fake_view(mst, *a):
+        return {"lsiSeq": "1", "efYd": "20260101", "law_name": "건축법"}
 
-    async def fake_html(*a, **k):
-        return html
+    async def fake_body(view, *a):
+        return f'<a name="J11:0" id="J11:0"></a>{html}<a name="J12:0" id="J12:0"></a>'
 
-    monkeypatch.setattr(ex, "get_lsi_seq", fake_seq)
-    monkeypatch.setattr(ex, "fetch_article_html", fake_html)
+    monkeypatch.setattr(ex, "get_law_view", fake_view)
+    monkeypatch.setattr(ex, "get_law_body", fake_body)
     result = asyncio.run(ex.extract_citations("1", "건축법", 11))
     assert (result.internal_count, result.external_count) == (0, 2)
 
