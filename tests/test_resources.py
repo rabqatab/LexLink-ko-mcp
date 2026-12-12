@@ -146,3 +146,18 @@ def test_server_reports_lexlink_version(server):
     opts = server._mcp_server.create_initialization_options()
     assert opts.server_version == lexlink.__version__
     assert opts.server_version != "1.26.0"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name,law_id,law_type", [
+    ("가사소송법", "001206", "법률"), ("가사소송규칙", "005694", "대법원규칙"),
+    ("가족관계의 등록 등에 관한 법률", "010444", "법률"), ("가족관계등록법", "010444", "법률"),
+    ("민사조정법", "001202", "법률"), ("양육비 이행확보 및 지원에 관한 법률", "012027", "법률"),
+])
+async def test_family_law_seeds_resolve_without_upstream(monkeypatch, name, law_id, law_type):
+    def boom(*a, **k):
+        raise AssertionError("upstream call")
+    monkeypatch.setattr(server_module, "run_search", boom)
+    monkeypatch.delenv("OC", raising=False)
+    out = await _read(create_server(), "lexlink://law/" + quote(name))
+    assert out["id"] == law_id and out["type"] == law_type

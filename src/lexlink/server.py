@@ -28,7 +28,7 @@ from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, describe_jo, require_text, reject_blank,
-    response_has_article, extract_law_name, format_article_number,
+    response_has_article, extract_law_name, format_article_number, jo_alternative_codes,
 )
 from .parser import parse_xml_response, extract_law_list, update_law_list
 from .cache import get_cache
@@ -234,6 +234,11 @@ Use these IDs directly with eflaw_service(id=...), law_service(id=...), etc. to 
 | 부동산공시법 (부동산 가격공시에 관한 법률) | 001827 |
 | 민사집행법 | 009290 |
 | 특정범죄가중법 (특정범죄 가중처벌 등에 관한 법률) | 001676 |
+| 가사소송법 | 001206 |
+| 가사소송규칙 (대법원규칙) | 005694 |
+| 가족관계등록법 (가족관계의 등록 등에 관한 법률) | 010444 |
+| 민사조정법 | 001202 |
+| 양육비 이행확보 및 지원에 관한 법률 | 012027 |
 
 For laws NOT in this table, use eflaw_search first.
 For article_citation: you MUST first call eflaw_search to get the current MST (법령일련번호), as MST changes on law revision.
@@ -241,7 +246,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 ## Quick Reference
 - 법령ID: Stable law identifier (use with id= parameter) — listed above for common laws
 - MST (법령일련번호): Version-specific identifier from search results (changes on revision)
-- Article format: 6 digits = 4-digit article number + 2-digit branch. "000300" = 제3조 (NOT 제300조; 제300조 is "030000"), "001102" = 제11조의2. jo also accepts 3, "3의2", "제3조의2".
+- Article format (jo): write the article number as is: 568, "568", "35의5" or "제35조의5". The 6-digit code is also accepted but error-prone: 4-digit article + 2-digit branch ("056800" = 제568조, "003505" = 제35조의5; "000300" is 제3조, NOT 제300조 = "030000"). Prefer the plain number; a wrong 6-digit code is read literally ("005680" = 제56조의80, not 제568조).
 """
 
     server = FastMCP(
@@ -402,15 +407,45 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     + (f" — 법령: {law_name}" if law_name else "")
                     + f". Article {describe_jo(jo_code)} not found in the upstream response.",
             hints=[
-                "jo는 6자리 코드(앞 4자리 조번호 + 뒤 2자리 가지번호)입니다. 예: 제35조 → 003500, 제35조의5 → 003505",
+                "jo는 조 번호 그대로(568, '35의5') 쓰는 것을 권합니다. 6자리 코드라면 앞 4자리 조 + 뒤 2자리 가지번호입니다(제568조 → 056800, 제35조의5 → 003505)",
                 "해당 조문이 이 법령(또는 이 MST의 시행일 버전)에 존재하지 않을 수 있습니다. 삭제·신설 조문이면 다른 버전(MST)을 확인하세요",
                 "law_service/eflaw_service를 jo 없이 호출하면 전체 조문 목록을 확인할 수 있습니다 (응답이 클 수 있음)",
-                "Check the 6-digit jo format; the article may not exist in this law/version",
+                "Prefer the plain article number (568, '35의5'); if you use the 6-digit code it is 4-digit article + 2-digit branch (056800 = 제568조). The article may not exist in this law/version",
             ],
             request_id=response.get("request_id"),
             jo=jo_code,
             law_name=law_name,
         )
+
+    def _check_article_present_suggest(response: dict, jo_code: Optional[str], response_type: str,
+                                       probe, raw_jo=None) -> dict:
+        """_check_article_present, plus: when a 6-digit jo decoded to a missing article,
+        probe plausible alternative readings (probe(code) -> response) and add a hint for
+        the ones that exist. Only runs on the error path; probe failures are ignored."""
+        result = _check_article_present(response, jo_code, response_type)
+        if result is response or not jo_code or result.get("status") != "error":
+            return result
+        # Only a bare 6-digit string can be a mistyped code; "제10조의10" etc. were read as written.
+        if not re.fullmatch(r"[0-9]{6}", str(raw_jo).strip()):
+            return result
+        found = []
+        for cand in jo_alternative_codes(jo_code):
+            try:
+                alt = probe(cand)
+                if alt.get("status") == "ok" and response_has_article(alt.get("raw_content", ""), response_type):
+                    found.append(cand)
+            except Exception:
+                continue
+        if found:
+            hints = list(result.get("hints") or [])
+            for cand in found:
+                art = str(int(cand[:4]))
+                hints.insert(0, f'뜻한 조문이 {describe_jo(cand)}라면 jo="{cand}" 또는 jo="{art}"로 조회하세요. '
+                                f'If you meant {describe_jo(cand)}, use jo="{cand}" or jo="{art}".')
+            result = dict(result)
+            result["hints"] = hints
+            result["suggested_jo"] = found
+        return result
 
     # ==================== MCP Resources: Law ID Cache ====================
 
@@ -442,6 +477,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             {"id": "001827", "full_name": "부동산 가격공시에 관한 법률", "abbrev": "부동산공시법", "type": "법률"},
             {"id": "009290", "full_name": "민사집행법", "abbrev": None, "type": "법률"},
             {"id": "001676", "full_name": "특정범죄 가중처벌 등에 관한 법률", "abbrev": "특정범죄가중법", "type": "법률"},
+            # Family-law additions, verified LIVE via law_search 2026-12-12 (법령ID, 구분, 현행)
+            {"id": "001206", "full_name": "가사소송법", "abbrev": None, "type": "법률"},
+            {"id": "005694", "full_name": "가사소송규칙", "abbrev": None, "type": "대법원규칙"},
+            {"id": "010444", "full_name": "가족관계의 등록 등에 관한 법률", "abbrev": "가족관계등록법", "type": "법률"},
+            {"id": "001202", "full_name": "민사조정법", "abbrev": None, "type": "법률"},
+            {"id": "012027", "full_name": "양육비 이행확보 및 지원에 관한 법률", "abbrev": None, "type": "법률"},
         ]
         with _law_cache_lock:
             for entry in seed:
@@ -757,10 +798,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 page. It is NOT "in force on this date": an incident date here gives an error or the wrong
                 revision. For "as of date D" use law_as_of. Accepts int or str.
             lm: Law name (alternative to id/mst)
-            jo: **REQUIRED for specific articles.** Article number. Accepts 35, "35", "35의5",
-                "제35조의5", "35-5" or the 6-digit code "003505" (all normalized to XXXXXX:
-                first 4 digits = article number zero-padded, last 2 digits = branch suffix, 00=main).
-                Examples: "017400" (제174조), "000300" (제3조), "001502" (제15조의2), "15의2" (제15조의2)
+            jo: **REQUIRED for specific articles.** Article number, written as is: 568, "568", "35의5",
+                "제35조의5" or "35-5". The 6-digit code is also accepted (4-digit article + 2-digit branch,
+                e.g. "056800" = 제568조, "003505" = 제35조의5) but is error-prone; prefer the plain number.
+                Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
             chr_cls_cd: Language code - "010202" (Korean, default) or "010201" (Original)
             sections: "brief" or "full" (other values, including "summary", are rejected). Omitted = automatic by size:
@@ -783,7 +824,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Retrieve specific article (RECOMMENDED):
-            >>> eflaw_service(mst="279823", jo="017400", type="XML")  # 자본시장법 제174조
+            >>> eflaw_service(mst="279823", jo="174", type="XML")  # 자본시장법 제174조 (6-digit "017400" also accepted)
 
             Retrieve full law (WARNING: large response for some laws):
             >>> eflaw_service(id="1747", type="XML")
@@ -812,6 +853,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if id and mst and ef_yd:
             id = None  # with ID present upstream ignores MST/efYd (returns {} or the current text)
         sections, offset, max_chars = guards.validate_size_args(sections, offset, max_chars, type, "law")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "eflaw", "type": type}
         if id: snake_params["id"] = id
@@ -824,7 +866,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type, raw_jo=raw_jo, probe=
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 4: law_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -859,10 +904,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             lm: Law modification parameter
             ld: Law date parameter (YYYYMMDD)
             ln: Law number parameter
-            jo: **REQUIRED for specific articles.** Article number. Accepts 35, "35", "35의5",
-                "제35조의5", "35-5" or the 6-digit code "003505" (all normalized to XXXXXX:
-                first 4 digits = article number zero-padded, last 2 digits = branch suffix, 00=main).
-                Examples: "017400" (제174조), "000300" (제3조), "001502" (제15조의2), "15의2" (제15조의2)
+            jo: **REQUIRED for specific articles.** Article number, written as is: 568, "568", "35의5",
+                "제35조의5" or "35-5". The 6-digit code is also accepted (4-digit article + 2-digit branch,
+                e.g. "056800" = 제568조, "003505" = 제35조의5) but is error-prone; prefer the plain number.
+                Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
             lang: Language - "KO" (Korean) or "ORI" (Original)
             sections: "brief" or "full" (other values, including "summary", are rejected). Omitted = automatic by size:
@@ -885,7 +930,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Retrieve specific article (RECOMMENDED):
-            >>> law_service(mst="279823", jo="017400", type="XML")  # 자본시장법 제174조
+            >>> law_service(mst="279823", jo="174", type="XML")  # 자본시장법 제174조 (6-digit "017400" also accepted)
 
             Retrieve full law (WARNING: large response for some laws):
             >>> law_service(id="009682", type="XML")
@@ -899,6 +944,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if not id and not mst and not lm:
             raise ValueError("One of 'id', 'mst' or 'lm' parameter is required")
         sections, offset, max_chars = guards.validate_size_args(sections, offset, max_chars, type, "law")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "law", "type": type}
         if id: snake_params["id"] = id
@@ -912,7 +958,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type, raw_jo=raw_jo, probe=
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -942,10 +991,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 MST's own 시행일자 (see law_as_of / law_amendment_summary), otherwise upstream returns an error
                 page. It is NOT "in force on this date": an incident date here gives an error or the wrong
                 revision. For "as of date D" use law_as_of. Accepts int or str.
-            jo: Article number. Accepts 35, "35", "35의5", "제35조의5", "35-5" or the 6-digit
-                code "003505" (all normalized to XXXXXX: first 4 digits = article number zero-padded,
-                last 2 digits = branch suffix, 00=main).
-                Examples: "017400" (제174조), "000300" (제3조), "001502" (제15조의2), "15의2" (제15조의2)
+            jo: Article number, written as is: 568, "568", "35의5", "제35조의5" or "35-5". The 6-digit code
+                is also accepted (4-digit article + 2-digit branch, e.g. "056800" = 제568조) but is
+                error-prone; prefer the plain number.
+                Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
             hang: Paragraph number (6 digits, e.g., "000100" for 제1항)
             ho: Item number (6 digits, e.g., "000200" for 제2호)
@@ -958,7 +1007,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Query 자본시장법 제174조:
-            >>> eflaw_josub(mst="279823", jo="017400", type="XML")
+            >>> eflaw_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
             >>> eflaw_josub(mst="276925", jo="000300", hang="000100", type="XML")
@@ -975,6 +1024,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             )
         if id and mst and ef_yd:
             id = None  # with ID present upstream ignores MST/efYd (returns {} or the current text)
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "eflawjosub", "type": type}
         if id: snake_params["id"] = id
@@ -986,7 +1036,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="eflawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type, raw_jo=raw_jo, probe=
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1011,10 +1064,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Args:
             id: Law ID (either id or mst is required)
             mst: Law serial number (MST)
-            jo: Article number. Accepts 35, "35", "35의5", "제35조의5", "35-5" or the 6-digit
-                code "003505" (all normalized to XXXXXX: first 4 digits = article number zero-padded,
-                last 2 digits = branch suffix, 00=main).
-                Examples: "017400" (제174조), "000300" (제3조), "001502" (제15조의2), "15의2" (제15조의2)
+            jo: Article number, written as is: 568, "568", "35의5", "제35조의5" or "35-5". The 6-digit code
+                is also accepted (4-digit article + 2-digit branch, e.g. "056800" = 제568조) but is
+                error-prone; prefer the plain number.
+                Examples: 174 (제174조), "15의2" (제15조의2), "제568조" (제568조)
                 If the article does not exist, a structured ARTICLE_NOT_FOUND error is returned.
             hang: Paragraph number (6 digits, e.g., "000100" for 제1항)
             ho: Item number (6 digits, e.g., "000200" for 제2호)
@@ -1027,7 +1080,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             Query 자본시장법 제174조:
-            >>> law_josub(mst="279823", jo="017400", type="XML")
+            >>> law_josub(mst="279823", jo="174", type="XML")  # "017400" also accepted
 
             Query 건축법 제3조 제1항:
             >>> law_josub(mst="276925", jo="000300", hang="000100", type="XML")
@@ -1036,6 +1089,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         resolved_oc = resolve_oc(override_oc=oc)
         if not id and not mst:
             raise ValueError("Either 'id' or 'mst' parameter is required")
+        raw_jo = jo
         jo = _normalize_jo_arg(jo)
         snake_params = {"oc": resolved_oc, "target": "lawjosub", "type": type}
         if id: snake_params["id"] = id
@@ -1046,7 +1100,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="lawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type, raw_jo=raw_jo, probe=
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1452,7 +1509,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
             knd: Law type code (to filter by specific law)
-            jo: Article number. Accepts 20, "0020", "제20조", "20의2", "제20조의2" or the 6-digit code "002002"
+            jo: Article number. Accepts 20, "제20조", "20의2", "제20조의2" (preferred) or the 6-digit code "002002" (4-digit article + 2-digit branch; error-prone)
                 (a branch in the value sets jobr; a conflicting jobr is an error)
             jobr: Branch article suffix (2 digits, zero-padded). Examples: "00" (main article), "02" (Article X-2)
             sort: Sort order
@@ -1637,7 +1694,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mst: Law master number (required if id not provided)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default) or "XML" (HTML not available for this endpoint)
-            jo: Optional article filter (35, "35의5", "제35조의5", "003505"). Applied client-side to the
+            jo: Optional article filter (35, "35의5", "제35조의5"; the 6-digit code "003505" is also accepted). Applied client-side to the
                 JSON body: only that article's 위임조문정보 is kept and `selection` reports how many
                 articles the law has and how many matched (0 = this article delegates nothing; the
                 upstream lists only articles that delegate). Requires type="JSON".
@@ -3459,8 +3516,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Root key: joRltLstrmService.
 
         Args:
-            jo: Article (REQUIRED). Accepts "35", "35의5", "제35조의5" or the
-                6-digit upstream code "003505"; normalized to XXXXYY.
+            jo: Article (REQUIRED). Write the number as is: "35", "35의5", "제35조의5" (preferred). The
+                6-digit upstream code "003505" (4-digit article + 2-digit branch) is also accepted but error-prone.
             query: Law name, e.g. "저작권법" (required unless law_id given)
             law_id: 법령ID of the law (upstream param ID; alternative to query)
             oc: Optional OC override (defaults to env var)
@@ -3475,7 +3532,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             >>> jo_rlt_lstrm_search(query="저작권법", jo="35의5")
-            >>> jo_rlt_lstrm_search(law_id="001823", jo="003505")
+            >>> jo_rlt_lstrm_search(law_id="001823", jo="3")  # "003505" (제35조의5) also accepted
         """
         from ._helpers import ToolValidationError
         from .linkage import attach_parsed_data, normalize_jo_code
@@ -6739,7 +6796,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             from_reg_dt: Period start YYYYMMDD (alone: from that day on)
             to_reg_dt: Period end YYYYMMDD
             id: 법령ID filter (e.g., "001706" 민법)
-            jo: Article filter (35, "35의5", "제35조의5", "003505")
+            jo: Article filter (35, "35의5", "제35조의5"; the 6-digit code "003505" is also accepted)
             org: 소관부처코드
             display: Number of results per page (max 100, default 20)
             page: Page number (1-based, default 1)
@@ -7203,7 +7260,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             knd: 1 (인용조문) or 2 (위임조문); required, the upstream returns nothing without it
             id: 법령ID (either id or mst is required); the upstream picks the revision
             mst: 법령일련번호 = 삼단비교일련번호 from thdCmp_search
-            jo: One article (35, "35의5", "제35조의5", "003505"); ARTICLE_NOT_FOUND if absent
+            jo: One article (35, "35의5", "제35조의5"; the 6-digit code "003505" is also accepted); ARTICLE_NOT_FOUND if absent
             oc: Optional OC override (defaults to env var)
             type: "JSON" (default); "XML"/"HTML" work only without jo
             ctx: MCP context (injected automatically)
@@ -7262,7 +7319,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 f"{describe_jo(jo)}(jo={jo}) 조문을 3단 비교에서 찾을 수 없습니다"
                 + (f" — 법령: {anchor.get('law_name')}" if anchor.get("law_name") else ""),
                 hints=[
-                    "jo는 6자리 코드(앞 4자리 조번호 + 뒤 2자리 가지번호)입니다. 예: 제35조 → 003500",
+                    "jo는 조 번호 그대로(568, '35의5') 쓰는 것을 권합니다. 6자리 코드라면 앞 4자리 조 + 뒤 2자리 가지번호입니다(제568조 → 056800)",
                     "3단 비교에는 시행령·시행규칙과 연결된 법률 조문만 있을 수 있습니다. 조문 자체는 law_service로 확인하세요",
                 ],
                 request_id=response.get("request_id"), jo=jo, anchor=anchor,
@@ -7510,6 +7567,11 @@ If the law is found, offer to retrieve specific articles if needed."""
             raise ValueError("article_number가 비어 있습니다. 예: 20, '35의5'")
         return jo
 
+    def _plain_jo(code: str) -> str:
+        """Plain article label for a normalized jo code (568, 35의5): what tools accept and models get right."""
+        article, branch = int(code[:4]), int(code[4:])
+        return f"{article}의{branch}" if branch else str(article)
+
     @server.prompt(
         name="get-law-article",
         description="Retrieve and explain a specific article from a Korean law"
@@ -7535,7 +7597,7 @@ If the law is found, offer to retrieve specific articles if needed."""
                 "role": "user",
                 "content": {
                     "type": "text",
-                    "text": f"""Please retrieve {article_label_ko} from law ID '{law_id}' using the eflaw_service tool with jo parameter '{formatted_jo}'.
+                    "text": f"""Please retrieve {article_label_ko} from law ID '{law_id}' using the eflaw_service tool with jo parameter '{_plain_jo(formatted_jo)}'.
 
 After retrieving the article:
 1. Display the full text of the article in Korean
@@ -7543,7 +7605,7 @@ After retrieving the article:
 3. Highlight any important conditions, requirements, or exceptions
 4. If relevant, explain how this article relates to other parts of the law
 
-Note: The jo parameter format is XXXXXX where first 4 digits are the article number (zero-padded) and last 2 digits are the 조의N branch number (00 for a main article, 05 for 제N조의5)."""
+Note: Pass jo as the plain article number ("568" for 제568조, "35의5" for 제35조의5). The 6-digit code (4-digit article + 2-digit branch, "056800" = 제568조) is also accepted but error-prone."""
                 }
             }
         ]
@@ -7587,7 +7649,7 @@ Note: The jo parameter format is XXXXXX where first 4 digits are the article num
 
 2. **Get article content** using eflaw_service:
    - Use the MST from step 1
-   - jo parameter: "{jo}" (e.g., "000300" for 제3조, "003505" for 제35조의5)
+   - jo parameter: "{_plain_jo(jo)}" (plain article number, e.g. "3" for 제3조, "35의5" for 제35조의5)
    - Display the full article text
 
 3. **Extract all citations** using article_citation:

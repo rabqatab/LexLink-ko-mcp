@@ -56,7 +56,7 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 
 기본 로그(JSONL, 하루 한 파일)에는 다음만 남습니다.
 
-`timestamp`, `token_id`(토큰 SHA-256 앞 12자; 토큰/이름 아님), `method`(알려진 MCP 메서드만, 그 외 `<unknown>`), `tool_name`(등록된 도구만, 그 외 `<unknown>`), 해당 도구 스키마에 선언된 인자 **키 이름**(값 없음; 선언되지 않은 키는 개수만 `unknown_arg_keys`), `status`(ok/error), `error_code`, `http_status`, `response_bytes`(상한을 넘어도 전체 크기), `duration_ms`, `client_ip`, `user_agent`(헤더, 200자 제한), `client_name`/`client_version`(세션의 `initialize` 요청 `clientInfo`; `mcp-session-id`별로 메모리에 기억하고 DELETE 시 삭제, 값은 100자 제한, 해당 세션을 만든 토큰의 요청에만 붙음; Streamable HTTP만), `tools/call`의 `upstream_calls`(그 도구 호출이 law.go.kr로 보낸 HTTP 요청 수, 캐시 적중이면 0, 301/302 리다이렉트는 1회로 셈). 같은 값이 `tools/call` 응답 `result._meta["lexlink/upstream_calls"]`(정수, 오류 결과 포함)로도 나가므로 MCP 트래픽만 보는 게이트웨이가 읽을 수 있습니다(HTTP와 stdio 공통; `content`/`structuredContent`는 그대로). 클라이언트가 보낸 문자열은 제어문자를 제거하고 길이를 제한합니다. 캡처 상한을 넘으면 `truncated_capture: true`가 붙습니다.
+`timestamp`, `token_id`(토큰 SHA-256 앞 12자; 토큰/이름 아님), `method`(알려진 MCP 메서드만, 그 외 `<unknown>`), `tool_name`(등록된 도구만, 그 외 `<unknown>`), 해당 도구 스키마에 선언된 인자 **키 이름**(값 없음; 선언되지 않은 키는 개수만 `unknown_arg_keys`), `status`(ok/error), `error_code`, `http_status`, `response_bytes`(상한을 넘어도 전체 크기), `duration_ms`, `client_ip`, `user_agent`(헤더, 200자 제한), `client_name`/`client_version`(세션의 `initialize` 요청 `clientInfo`; `mcp-session-id`별로 메모리에 기억하고 DELETE 시 삭제, 값은 100자 제한, 해당 세션을 만든 토큰의 요청에만 붙음; Streamable HTTP만), `tools/call`의 `upstream_calls`(그 도구 호출이 law.go.kr로 보낸 HTTP 요청 수, 캐시 적중이면 0, 301/302 리다이렉트는 1회로 셈). 같은 값이 `tools/call` 응답 `result._meta["lexlink/upstream_calls"]`(정수, 오류 결과 포함)로도 나가므로 MCP 트래픽만 보는 게이트웨이가 읽을 수 있습니다(HTTP와 stdio 공통; `content`/`structuredContent`는 그대로). `tools/call` 항목에는 결과 요약(값 아님, 있을 때만)도 붙습니다: `result_total`(업스트림 totalCnt 정수), `result_rows`(ranked_data 행 수), `warning_codes`/`note_codes`(`warning(s)`/`note(s)` 항목의 짧은 코드, 예 `nb_prefix_match`; `^[a-z0-9_]{2,40}$`에 맞는 `:` 앞부분 또는 dict의 `code`만, 중복 제거, 최대 10개; 문장은 기록하지 않음), `search_scope`(`search_applied.search`)와 `search_defaulted`, `query_routed_to_nb`(사건번호가 nb로 넘겨졌는지 true만; 번호 자체는 기록하지 않음). 도구 오류 코드는 기존 `error_code`에 그대로 남습니다. 요청 헤더 `X-Request-Id`가 `^[A-Za-z0-9_-]{1,64}$`에 맞으면 `gateway_request_id`로 기록해 게이트웨이 로그와 잇습니다(맞지 않으면 생략). 검색어·인자 값·OC·토큰은 이 필드들에 들어가지 않습니다. 클라이언트가 보낸 문자열은 제어문자를 제거하고 길이를 제한합니다. 캡처 상한을 넘으면 `truncated_capture: true`가 붙습니다.
 
 - 인자 값, 결과 본문, `Authorization` 헤더, 토큰은 기본으로 기록되지 않습니다.
 - `LEXLINK_LOG_ARGUMENTS=true`는 질의 내용(인자 값)만 남기고 결과 본문은 남기지 않습니다. 마찬가지로 개인정보 처리 방침을 확인한 뒤 사용하세요. `oc`/`token`/`authorization` 계열 키 제거와 OC 마스킹은 `LEXLINK_LOG_BODIES`와 같습니다.
@@ -257,7 +257,7 @@ PlayMCP처럼 응답 크기 제한이 있는 곳에 붙일 때는 환경 파일�
 | 401 | `Authorization: Bearer <토큰>` 누락/오류. 인증 없음 등록이면 `LEXLINK_ALLOW_NO_AUTH=true`로 시작했는지 |
 | 421 | 요청 Host가 `LEXLINK_ALLOWED_HOSTS`에 없음 |
 | 429 | 토큰별 속도/동시성 제한 초과 (`Retry-After` 참고) |
-| 404 (세션) | 만료되었거나 다른 토큰의 세션. 새 세션을 시작 |
+| 404 (세션) | 만료되었거나 다른 토큰의 세션. 본문은 JSON-RPC 오류(`error.code` -32600)이며 `error.data.error_code`가 `session_not_found`이고 메시지(영어+한국어)가 안내합니다: `Mcp-Session-Id` 없이 새 `initialize`를 보낸 뒤 원래 요청을 다시 보내세요. 상태 코드는 404 그대로 |
 | 503 `too_many_sessions` | `LEXLINK_MAX_SESSIONS` 도달 (`Retry-After: 30`). 기존 세션 DELETE/유휴 만료 후 재시도 |
 | Nginx 502 | LexLink 서비스가 내려가 있음: `sudo systemctl status lexlink`, `sudo journalctl -u lexlink -n 50` |
 | systemd `status=217/USER` | 유닛의 `User=`가 잘못됨 |
