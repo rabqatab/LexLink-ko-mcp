@@ -823,44 +823,64 @@ _VERDICTS = {
     "case_not_found": "unknown",
 }
 _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
+CHECK_TIME_BUDGET_SEC = 30.0
 
 
 def overruled_check_note(max_scan: int) -> str:
     return (f"스캔 한계 안의 결과입니다(이후 전원합의체 후보 최대 {max_scan}건 본문 확인, 인용 목록 최대 300건). "
-            "'not_found_in_scan'은 변경된 적 없다는 뜻이 아닙니다. 하급심 파기·헌재 결정·법령 개정은 다루지 않습니다.")
+            "'not_found_in_scan'은 변경된 적 없다는 뜻이 아닙니다. 하급심 파기·헌재 결정·법령 개정은 다루지 않습니다. "
+            "upstream_calls는 논리적 호출 수(캐시 적중 포함)입니다.")
 
 
-def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN) -> dict:
+def _check_shell(verdict: str, max_scan: int, *, partial: bool = True, statement=None, error=None, **extra) -> dict:
+    """Every overruled_check has these keys, whatever the outcome."""
+    out = {"verdict": verdict, "evidence_confidence": None, "partial": partial, "overruling_cases": [], "leads": [],
+           "statement": statement, "upstream_calls": None, "searched_scope": None, "error": None,
+           "max_scan": max_scan, "note": overruled_check_note(max_scan)}
+    out["error"] = error
+    out.update(extra)
+    return out
+
+
+def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN,
+                        time_budget_sec: float = CHECK_TIME_BUDGET_SEC) -> dict:
     """``overruled_check`` object for ``prec_service(check_overruled=True)``. Never raises: any failure
-    becomes ``{"verdict": "unverifiable", "error": ...}`` so the precedent body is still returned."""
+    becomes ``verdict: "unverifiable"`` (same keys) so the precedent body is still returned. The scan runs in a
+    worker thread; past ``time_budget_sec`` the result is ``incomplete_search`` (partial) and the thread is
+    left to finish in the background (its fetches only warm the cache)."""
+    import concurrent.futures as cf
     max_scan = max(1, min(int(max_scan), MAX_SCAN_LIMIT))
-    base = {"max_scan": max_scan, "note": overruled_check_note(max_scan)}
+    ex = cf.ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
+                    max_scan=max_scan)
     try:
-        res = run_prec_status(get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id), max_scan=max_scan)
+        res = fut.result(timeout=time_budget_sec)
+    except cf.TimeoutError:
+        return _check_shell("incomplete_search", max_scan,
+                            statement=f"확인이 제한 시간({time_budget_sec:g}초) 안에 끝나지 않아 변경 여부를 판단할 수 없습니다 — 확인 필요.")
     except Exception as e:  # noqa: BLE001 - the precedent itself must still be returned
-        return {"verdict": "unverifiable", "error": f"{type(e).__name__}: {str(e)[:200]}", **base}
+        return _check_shell("unverifiable", max_scan, error=f"{type(e).__name__}: {str(e)[:200]}")
+    finally:
+        ex.shutdown(wait=False)
     if res.get("status") != "ok":
-        return {"verdict": "unverifiable",
-                "error": str(res.get("message") or res.get("error_code") or "prec_status failed")[:300], **base}
+        return _check_shell("unverifiable", max_scan,
+                            error=str(res.get("message") or res.get("error_code") or "prec_status failed")[:300])
     scope = res.get("searched_scope") or {}
     st = res.get("overruling_status")
     evidence = res.get("evidence") or []
     best = max((_CONF_RANK.get(e.get("confidence"), 0) for e in evidence), default=0)
-    confidence = {3: "high", 2: "medium"}.get(best, "low")
     partial = (st in ("incomplete_search", "case_not_found") or bool(scope.get("search_list_truncated"))
                or bool(scope.get("not_scanned_en_banc")) or bool(scope.get("unreadable")) or bool(scope.get("unscannable")))
-    return {
-        "verdict": _VERDICTS.get(st, "unknown"),
-        "confidence": confidence,
-        "partial": partial,
+    out = _check_shell(_VERDICTS.get(st, "unknown"), max_scan, partial=partial, statement=res.get("statement"))
+    out.update({
+        "evidence_confidence": {3: "high", 2: "medium", 1: "low"}.get(best),
         "overruling_cases": [{"case_number": (e.get("source") or {}).get("case_number"),
                               "id": (e.get("source") or {}).get("id"),
                               "decision_date": (e.get("source") or {}).get("decision_date"),
                               "quote": e.get("quote"), "evidence": e.get("evidence"),
                               "confidence": e.get("confidence")} for e in evidence],
-        "leads": len(res.get("leads") or []),
-        "statement": res.get("statement"),
+        "leads": list(res.get("leads") or []),
         "upstream_calls": res.get("upstream_calls"),
         "searched_scope": scope,
-        **base,
-    }
+    })
+    return out

@@ -2130,8 +2130,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             check_overruled: Default false (response unchanged, no extra upstream calls). When true, runs the
                 `prec_status` scan for this precedent and adds `overruled_check` {verdict (overruled_found /
                 possible_overruling_needs_review / not_found_in_scan / incomplete_search / unknown /
-                unverifiable), confidence, partial, overruling_cases [{case_number, id, quote, ...}],
-                upstream_calls, max_scan, note}. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
+                unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
+                id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
+                same keys in every outcome. 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
                 is not "never overruled". On a failed check the precedent is still returned with verdict
                 "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override

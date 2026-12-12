@@ -1006,11 +1006,11 @@ http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 | 필드 | 설명 |
 |------|------|
 | `verdict` | `overruled_found` / `possible_overruling_needs_review` / `not_found_in_scan` / `incomplete_search` / `unknown`(사건번호가 색인에 없음) / `unverifiable`(확인 실패, `error` 포함) |
-| `confidence`, `partial` | 근거의 최고 신뢰도(high/medium/low), 스캔이 부분적인지(목록 잘림, 읽지 못한 후보 등) |
+| `evidence_confidence`, `partial` | 근거 문장의 최고 신뢰도(high/medium/low, 근거가 없으면 null; 판정의 확신도가 아님), 스캔이 부분적인지(목록 잘림, 읽지 못한 후보 등) |
 | `overruling_cases` | 변경 판결 목록: `case_number`, `id`, `decision_date`, `quote`(원문 그대로), `evidence`, `confidence` |
-| `upstream_calls`, `max_scan`, `searched_scope`, `note` | 쓴 호출 수와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
+| `upstream_calls`, `max_scan`, `searched_scope`, `note` | 논리적 호출 수(캐시 적중 포함)와 스캔 한계. `not_found_in_scan`은 "변경된 적 없음"이 아니다 |
 
-확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
+전체 30초 제한(최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 

@@ -57,7 +57,7 @@ def test_check_true_overruled(svc):
     out = svc(id="111970", check_overruled=True)
     oc = out.pop("overruled_check")
     assert out == plain
-    assert oc["verdict"] == "overruled_found" and oc["confidence"] == "high"
+    assert oc["verdict"] == "overruled_found" and oc["evidence_confidence"] == "high"
     c = oc["overruling_cases"][0]
     assert c["case_number"] == "2013므2250" and c["id"] == "187486" and "(변경)" in c["quote"]
     assert oc["upstream_calls"] >= 1 and oc["max_scan"] == 5 and "not_found_in_scan" in oc["note"]
@@ -68,7 +68,7 @@ def test_check_true_not_overruled(svc):
     out = svc(id="1", check_overruled=True)
     oc = out["overruled_check"]
     assert oc["verdict"] == "not_found_in_scan" and oc["overruling_cases"] == []
-    assert oc["confidence"] == "low"
+    assert oc["evidence_confidence"] is None
 
 
 def test_upstream_failure_is_unverifiable_and_body_kept(svc):
@@ -83,3 +83,47 @@ def test_sections_summary_and_paging_first_page_only(svc):
     assert svc(id="111970", sections="summary", check_overruled=True)["overruled_check"]["verdict"] == "overruled_found"
     assert "overruled_check" in svc(id="111970", sections="full", max_chars=1000, check_overruled=True)
     assert "overruled_check" not in svc(id="111970", sections="full", offset=3, max_chars=1000, check_overruled=True)
+
+
+FORBIDDEN = {"사건명", "사건번호", "선고일자", "법원명", "판시사항", "판결요지", "참조조문", "참조판례", "판례내용",
+             "full_chars", "full_body_chars", "full_opinions", "truncated", "truncated_detail", "next_offset",
+             "lexlink_toc", "toc_total"}
+
+
+def _keys(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _keys(v)
+
+
+def test_no_body_keys_inside_overruled_check(svc):
+    for i in ("111970", "1"):
+        assert not FORBIDDEN & set(_keys(svc(id=i, check_overruled=True)["overruled_check"]))
+
+
+def test_same_keys_in_every_outcome(svc, monkeypatch):
+    ok = set(svc(id="111970", check_overruled=True)["overruled_check"])
+    Fake.fail_search = True
+    get_cache().invalidate()
+    bad = svc(id="111970", check_overruled=True)["overruled_check"]
+    assert set(bad) == ok and bad["partial"] is True and bad["evidence_confidence"] is None
+    assert bad["overruling_cases"] == [] and bad["leads"] == [] and bad["searched_scope"] is None
+    from lexlink import precedent_status as ps
+
+    def slow(**kw):
+        import time
+        time.sleep(1)
+        return {}
+    monkeypatch.setattr(ps, "run_prec_status", slow)
+    t = ps.run_overruled_check(get_client=None, oc="x", prec_id="1", time_budget_sec=0.05)
+    assert t["verdict"] == "incomplete_search" and t["partial"] is True and set(t) == ok
+
+
+def test_survives_slim_response(svc, monkeypatch):
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    out = svc(id="111970", check_overruled=True)
+    assert out["overruled_check"]["verdict"] == "overruled_found"
