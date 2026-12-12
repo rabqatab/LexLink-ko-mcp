@@ -12,6 +12,7 @@ import pytest
 import lexlink.server as server_mod
 from lexlink import constitutional as cn
 from lexlink.cache import get_cache
+from lexlink.upstream_count import count_upstream_call
 
 pytestmark = pytest.mark.unit
 
@@ -132,13 +133,27 @@ LISTS = {
     f"{FAM} 제14조": [row(n) for n in ("2015헌마924", "2021헌마130", "2020헌마844", "2020헌마505")],
     "민법 제1조": [],
 }
+def lrow(name, lid, abbr=""):
+    return {"법령명한글": name, "법령약칭명": abbr, "법령ID": lid, "법령구분명": "법률", "소관부처명": "법무부",
+            "현행연혁코드": "현행", "법령일련번호": "1" + lid, "시행일자": "20260101", "공포일자": "20250101"}
+
+
 LAW_ROWS = {
-    "민법": [{"법령명한글": "난민법", "법령약칭명": ""}, {"법령명한글": "민법", "법령약칭명": ""},
-           {"법령명한글": "민법 시행령", "법령약칭명": ""}],
-    "형법": [{"법령명한글": "형법", "법령약칭명": ""}],
-    "가족관계등록법": [{"법령명한글": FAM, "법령약칭명": "가족관계등록법"}],
-    FAM: [{"법령명한글": FAM, "법령약칭명": "가족관계등록법"}],
+    "민법": [lrow("난민법", "011111"), lrow("민법", "001706"), lrow("민법 시행령", "001707")],
+    "형법": [lrow("형법", "001692")],
+    "가족관계등록법": [lrow(FAM, "010444", "가족관계등록법")],
+    FAM: [lrow(FAM, "010444", "가족관계등록법")],
+    # 상법 hidden behind longer names on a full first page (연혁 rows of other laws); 현행 only (nw=3) has it
+    "상법": [lrow(f"{p}상법", f"02{i:04d}") for i, p in enumerate(["해", "선원", "보", "국가배"] * 25)],
+    ("상법", "3"): [lrow("해상법", "020000"), lrow("상법", "001702")],
 }
+LISTS["상법 제2조"] = []
+# #81: a registered 법령약칭명 that is not in the local alias table: target=eflaw does not find it,
+# target=law matches 법령약칭명
+DEMO = "집회 및 시위에 관한 법률"
+LAW_ROWS[("집시법", "law")] = [lrow(DEMO, "001234", "집시법")]
+LAW_ROWS[DEMO] = [lrow(DEMO, "001234", "집시법")]
+LISTS[f"{DEMO} 제10조"] = []
 
 
 class FakeClient:
@@ -152,11 +167,16 @@ class FakeClient:
 
     def get(self, endpoint, params, response_type="JSON"):
         FakeClient.calls.append((endpoint, dict(params)))
+        count_upstream_call()   # as LawAPIClient._get does (the tool adds its name-search calls from this counter)
         if FakeClient.fail:
             return dict(FakeClient.fail)
         if endpoint == "/DRF/lawSearch.do":
-            if params.get("target") == "law":
-                rows = LAW_ROWS.get(params["query"], [])
+            if params.get("target") in ("law", "eflaw"):
+                rows = LAW_ROWS.get((params["query"], params.get("nw")), LAW_ROWS.get(params["query"], []))
+                if params.get("target") == "law" and (params["query"], "law") in LAW_ROWS:
+                    rows = LAW_ROWS[(params["query"], "law")]
+                if params.get("nw") == "3" and (params["query"], "3") not in LAW_ROWS:
+                    rows = [r for r in rows if r["법령명한글"] == params["query"]]
                 raw = {"LawSearch": {"totalCnt": str(len(rows)), "law": rows}}
             else:
                 q = params["query"].strip('"')
@@ -226,6 +246,39 @@ def test_abbreviation_is_resolved_and_reported(check):
 def test_unknown_law_name_is_an_error_never_clean(check):
     out = check(law_name="없는법률명", article=1)
     assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and "decision_status" not in out
+    assert out["reason"] == "LAW_NOT_FOUND"
+
+
+def test_strict_name_resolution_finds_sangbeop_behind_longer_names(check):
+    # #78 resolver: the first page is 100 rows of longer names (no exact 상법) -> nw=3 retry
+    out = check(law_name="상법", article=2)
+    assert out["status"] == "ok" and out["searched_scope"]["law_name_official"] == "상법"
+    assert out["searched_scope"]["law_name_resolved_by"] == "exact"
+    assert any(p.get("nw") == "3" for _, p in FakeClient.calls if p.get("target") == "eflaw")
+
+
+def test_no_exact_name_is_law_not_found_with_candidates(check):
+    # 민법 시행규칙 is not on the list: no containment match (난민법 / 민법 시행령 are not taken)
+    LAW_ROWS["민법 시행규칙"] = [lrow("난민법 시행규칙", "011112"), lrow("민법 시행령", "001707")]
+    try:
+        out = check(law_name="민법 시행규칙", article=1)
+    finally:
+        del LAW_ROWS["민법 시행규칙"]
+    assert out["status"] == "error" and out["reason"] == "LAW_NOT_FOUND" and "decision_status" not in out
+    assert isinstance(out.get("candidates"), list)
+
+
+def test_malformed_name_search_body_is_an_upstream_error(check, monkeypatch):
+    real = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawSearch.do" and params.get("target") == "eflaw":
+            FakeClient.calls.append((endpoint, dict(params)))
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": "{}"}
+        return real(self, endpoint, params, response_type)
+    monkeypatch.setattr(FakeClient, "get", get)
+    out = check(law_name="형법", article=241)
+    assert out["status"] == "error" and out["error_code"] == "UPSTREAM_ERROR" and "decision_status" not in out
 
 
 def test_budget_unread_candidates_make_it_incomplete(check):
@@ -303,3 +356,12 @@ def test_unreadable_order_is_never_clean():
         service=lambda i: {"전문": "본문 없음", "사건번호": "2000헌바1", "사건명": row["사건명"]})
     assert res["decisions"][0]["outcome"] == "불명"
     assert res["decision_status"] == cn.NEEDS_REVIEW
+
+
+def test_registered_abbreviation_outside_alias_table(check):
+    out = check(law_name="집시법", article=10)
+    assert out["status"] == "ok", out
+    sc = out["searched_scope"]
+    assert sc["law_name_official"] == DEMO and sc["law_name_resolved_by"] == "abbreviation"
+    assert any("약칭" in c for c in out["caveats"])
+    assert sum(1 for _, p in FakeClient.calls if p.get("target") == "law") == 1

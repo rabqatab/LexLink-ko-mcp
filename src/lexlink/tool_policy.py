@@ -112,7 +112,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "prec_search": _p("precedent", "primary", "normal", 1, "키워드 기본 search=2(본문). case_type은 업스트림 한 쪽 100행을 LexLink가 거른 결과(display 무시, totalCnt는 거르기 전). 같은 판결의 중복 판례일련번호는 ranked_data에서 same_case_ids로 묶음(raw_content는 그대로). 사건번호 하나인 query는 nb로 라우팅. 선고일자 이상은 date_warning으로만 표시"),
     "prec_service": _p("precedent", "primary", "normal", 1, "전문 측정 10~110KB. sections 생략 시 본문 2만자 이하는 전문, 초과는 brief(축약본). full=전문 그대로, offset/max_chars=쪽 단위. 본문 미제공 판례는 NOT_FOUND. 호출 수 1은 check_overruled=false(기본) 기준. true이면 prec_status 스캔을 더해 통상 7회, 최대 약 18회로 늘고 최대 30초까지 걸리며 overruled_check는 휴리스틱 추정(본문은 primary 그대로). 기본 응답은 불변"),
     "prec_status": _p("precedent", "heuristic", "normal", 7, "변경 여부 추정. 사건번호 확인 1~2(연도 두 표기) + 인용 판결 목록 1~3쪽(100건/쪽, 표기가 다르면 한 번 더) + 후보 전원합의체 본문 max_scan(기본 5, 최대 10)회. 통상 7회 이내, 최대 약 18회(표지 형식·사건번호 해석 보완으로 호출 수는 불변). 인식: (변경)·(폐기)·[폐기]·(…, 변경)·'변경된 판례' 목록·'… 판결 등 … 변경하기로 한다' 문장. 사건을 지목하지 않는 '등' 선언은 연결 못 함. '변경 없음'을 단정하지 않음"),
-    "law_constitutional_check": _p("constitutional", "heuristic", "normal", 10, "헌재 결정 주문 분류, 단서일 뿐 효력 판단 아님. 법령명 확인 1 + 본문 검색 1 + 결정 본문 max_scan(기본 8, 최대 12)회, 통상 10회 이내 최대 14회. law_as_of(5회 상한)와 분리"),
+    "law_constitutional_check": _p("constitutional", "heuristic", "normal", 10, "헌재 결정 주문 분류, 단서일 뿐 효력 판단 아님. 법령명 확인 1(#78 해석기: 첫 쪽에 없으면 현행 재검색 +1, 약칭표 밖 법령약칭명이면 target=law +1) + 본문 검색 1 + 결정 본문 max_scan(기본 8, 최대 12)회, 통상 10회 이내 최대 16회. law_as_of(5회 상한)와 분리"),
     "detc_search": _p("constitutional", "primary", "normal", 1),
     "detc_service": _p("constitutional", "primary", "normal", 1),
     "expc_search": _p("interpretation", "primary", "normal", 1),
@@ -136,7 +136,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "ls_rlt_search": _p("knowledge", "primary", "normal", 1, "측정 4~49KB(3개 질의), 질의에 따라 더 클 수 있음"),
     "lstrm_search": _p("knowledge", "primary", "normal", 1),
     "lstrm_service": _p("knowledge", "primary", "normal", 1),
-    "law_as_of": _p("law_history", "primary", "normal", 5, "조문 지정 4~5회(대형 법령은 이력 페이지로 최대 7회). 공포일 역전 버전이면 +1~2회, 조문 없음 오류 시 이웃 확인 +최대 3회. 기간 모드 조문 지정: 호출당 개정본 20개(약 20~26회, period_after로 이어받기). 이름이 첫 쪽에 없으면 재검색 +1회, 이력이 긴 법령은 최대 9회. include_transitional=true면 +1회"),
+    "law_as_of": _p("law_history", "primary", "normal", 5, "조문 지정 4~5회(대형 법령은 이력 페이지로 최대 7회). 공포일 역전 버전이면 +1~2회, 조문 없음 오류 시 이웃 확인 +최대 3회. 기간 모드 조문 지정: 호출당 개정본 20개(약 20~26회, period_after로 이어받기). 이름이 첫 쪽에 없으면 재검색 +1회, 약칭표 밖의 법령약칭명이면 target=law +1회, 이력이 긴 법령은 최대 9회. include_transitional=true면 +1회"),
     "law_amendment_summary": _p("law_history", "primary", "normal", 2, "통상 2회, 대형 법령은 이력 페이지 추가로 2~4회. 법령명이 첫 쪽에 정확히 없으면 현행 재검색 +1회"),
     "article_amendment_diff": _p("law_history", "primary", "normal", 2, "두 버전 조문은 원문, 비교(diff)는 LexLink 계산 필드"),
     "law_info": _p("law", "primary", "normal", 3, "제개정이유·소관부처·연락부서만 반환(조문 제외). 업스트림은 법령 전체 조회로만 제개정이유를 주므로 민법 약 1.2MB를 읽음. 이유는 reason_max_chars(기본 3000)로 쪽 단위. law_name은 법령명 검색 1~2(재검색 포함) + 본문 1 = 최대 3회, id는 mst 확인 1 + 본문 1, mst는 1회"),
@@ -155,6 +155,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "chain_amendment_track": _p("chain", "primary", "normal", 5, "대형 법령은 이력 페이지 추가로 최대 7회(건축법 6, 소득세법 7)"),
     "chain_dispute_prep": _p("chain", "primary", "normal", 8, "4개 출처, 결과가 적으면 출처마다 본문 검색 1회 추가(5~8회)"),
     "chain_law_system": _p("chain", "primary", "normal", 3, "크기 제어 없음. 측정 8건 4~154KB(4, 4, 32, 61, 80, 89, 124, 154), 중앙값 약 70KB. 업스트림 응답은 최대 3.8MB"),
+    "citation_verdicts": _p("assist", "heuristic", "normal", 20, "앱 내부 호출 전용(hidden: heuristic·호출 수로 모델 노출 조건 밖). 실측 2026-12-13 캐시 없음: 인용 1건 법령 4~15회(헌재 단서 포함), 판례 1~4회, 16건 일괄 65회(헌재·변경 확인 끄면 28회), 반복 0회. 같은 법령·조문·사건은 1회, 최대 50건, 429 이후 조회 중단"),
     "cache_stats": _p("meta", "none", "normal", 0),
 }
 

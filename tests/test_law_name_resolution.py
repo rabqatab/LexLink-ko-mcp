@@ -13,7 +13,7 @@ import lexlink.server as server_mod
 from lexlink.article_text import (
     closest_law_candidates, law_name_match_kind, normalize_law_name, select_law_rows,
 )
-from test_law_as_of import FakeClient as BaseFake, _row, ROWS as BASE_ROWS, TODAY
+from test_law_as_of import BODIES, FakeClient as BaseFake, _row, ROWS as BASE_ROWS, TODAY
 
 HOUSING = "주택법"
 NOISE = [_row("000246", "공영주택법", str(1000 + i), f"{1970 + i % 20}0101", f"{1969 + i % 20}1201",
@@ -288,3 +288,195 @@ def test_legal_resolver_uses_exact_row_only(monkeypatch, nw3_has_exact):
     else:
         assert got.get("mst") is None  # never the 공영주택법 row
         assert any("citations_skipped" in w and "찾지 못해" in w for w in out["warnings"])
+
+
+# ------------------------------------------------------------------ #81: 법령약칭명 outside the alias table
+
+SEX_OFFICIAL = "성폭력범죄의 처벌 등에 관한 특례법"
+SEX = [dict(_row("011111", SEX_OFFICIAL, "8101", "20250101", "20241201", "9201", "일부개정", "현행"),
+            법령약칭명="성폭력처벌법")]
+
+
+class AbbrevFake(NamedFake):
+    law_target_body = None   # override for the target=law lookup
+
+    def get(self, endpoint, params, response_type="JSON"):
+        q = params.get("query")
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and q in ("성폭력처벌법", SEX_OFFICIAL, "없는약칭법"):
+            BaseFake.calls.append((endpoint, dict(params)))
+            if params.get("target") == "law":
+                raw = AbbrevFake.law_target_body or json.dumps(
+                    {"LawSearch": {"totalCnt": "1" if q == "성폭력처벌법" else "0", "page": "1",
+                                   "law": SEX if q == "성폭력처벌법" else []}}, ensure_ascii=False)
+            else:   # target=eflaw ignores 법령약칭명: only the official name finds the law
+                rows = SEX if q == SEX_OFFICIAL else []
+                raw = json.dumps({"LawSearch": {"totalCnt": str(len(rows)), "page": "1", "law": rows}}, ensure_ascii=False)
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+        return super().get(endpoint, params, response_type)
+
+
+@pytest.fixture
+def abbrev_tools(monkeypatch, tools):
+    from lexlink.resolver import get_resolver
+    monkeypatch.setattr(server_mod, "LawAPIClient", AbbrevFake)
+    AbbrevFake.law_target_body = None
+    # the resolver learns 약칭 from responses (a global): start each test without that learned alias
+    monkeypatch.setattr(get_resolver(), "_aliases", {k: v for k, v in get_resolver()._aliases.items()
+                                                     if k not in ("성폭력처벌법", "없는약칭법")})
+    BASE_ROWS.extend(SEX)
+    BODIES[("8101", "20250101")] = {"제2조": "제2조(정의) 이 법에서 \"성폭력범죄\"란 다음 각 호의 어느 하나에 해당하는 죄를 말한다."}
+    server = server_mod.create_server()
+    yield lambda name: server._tool_manager.get_tool(name).fn
+    for r in SEX:
+        BASE_ROWS.remove(r)
+    BODIES.pop(("8101", "20250101"), None)
+
+
+def test_registered_abbreviation_outside_alias_table_resolves(abbrev_tools):
+    out = abbrev_tools("law_as_of")(law_name="성폭력처벌법", as_of="20250601")
+    assert out["status"] == "ok", out
+    assert out["law"]["law_name"] == SEX_OFFICIAL and out["name_match"] == "exact"
+    assert out["name_resolved_from"] == "abbreviation"
+    assert any("법령약칭명" in c for c in out["caveats"])
+    s = searches()
+    seq = [(p.get("target"), p["query"]) for p in s]
+    assert seq.count(("law", "성폭력처벌법")) == 1                       # one extra call (target=law)
+    i = seq.index(("law", "성폭력처벌법"))
+    assert all(t == "eflaw" and q == "성폭력처벌법" for t, q in seq[:i]) and seq[i + 1] == ("eflaw", SEX_OFFICIAL)
+
+
+def test_unknown_abbreviation_is_still_law_not_found(abbrev_tools):
+    out = abbrev_tools("law_as_of")(law_name="없는약칭법", as_of="20250601")
+    assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
+
+
+@pytest.mark.parametrize("body", ["{}", '{"LawSearch": {"page": "1"}}', '{"LawSearch": '])
+def test_malformed_abbreviation_lookup_is_upstream_error(abbrev_tools, body):
+    AbbrevFake.law_target_body = body
+    out = abbrev_tools("law_as_of")(law_name="없는약칭법", as_of="20250601")
+    assert out["status"] == "error" and out["error_code"] == "UPSTREAM_ERROR" and out.get("reason") != "LAW_NOT_FOUND"
+
+
+def test_cached_lsabrv_list_is_used_without_a_law_search(abbrev_tools):
+    from lexlink.cache import get_cache
+    from lexlink.params import map_params_to_upstream
+    get_cache().put("lsAbrv", map_params_to_upstream({"oc": "test", "target": "lsAbrv", "type": "JSON"}),
+                    {"status": "ok", "raw_content": json.dumps({"LsAbrvSearch": {"totalCnt": "1", "law": [
+                        {"법령명한글": SEX_OFFICIAL, "법령약칭명": "성폭력처벌법"}]}}, ensure_ascii=False)})
+    out = abbrev_tools("law_as_of")(law_name="성폭력처벌법", as_of="20250601")
+    assert out["status"] == "ok" and out["law"]["law_name"] == SEX_OFFICIAL
+    assert not any(p.get("target") == "law" for p in searches())
+
+
+def test_citation_verdicts_accepts_an_abbreviation_outside_the_alias_table(abbrev_tools):
+    out = abbrev_tools("citation_verdicts")(citations=[{"law_name": "성폭력처벌법", "article": 2},
+                                                       {"law_name": "없는약칭법", "article": 2}],
+                                            check_constitutional=False)
+    a, b = out["citations"]
+    assert a["verdict"] == "verified", a
+    assert a["checks"]["law"]["law_name"] == SEX_OFFICIAL and a["checks"]["law"]["name_resolved_from"] == "abbreviation"
+    assert b["verdict"] == "not_found" and b["reasons"] == ["law_not_found"]
+
+
+# ------------------------------------------------------------------ shared 약칭: prefer the current, newest row
+
+OLD_RE = dict(_row("012004", "부동산 거래신고에 관한 법률", "8201", "20060101", "20051201", "9301", "제정", "연혁"),
+              법령약칭명="부동산거래신고법")
+NEW_RE = dict(_row("012480", "부동산 거래신고 등에 관한 법률", "8202", "20250101", "20241201", "9302", "제정", "현행"),
+              법령약칭명="부동산거래신고법")
+
+
+def test_learned_alias_prefers_current_newest_row():
+    from lexlink.resolver import LawNameResolver, abbreviation_row_rank
+    r = LawNameResolver()
+    r.learn_from_results([OLD_RE, NEW_RE])          # old row first
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r.learn_from_results([OLD_RE])                  # a later old row does not override
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r2 = LawNameResolver()
+    r2.learn_from_results([NEW_RE, OLD_RE])
+    assert r2.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+    r2.learn_from_results([{"법령명한글": "다른법", "법령약칭명": "민법", "현행연혁코드": "현행", "공포일자": "20991231"}])
+    assert r2.resolve("민법") == "민법"              # a seed alias is never replaced
+    assert abbreviation_row_rank(NEW_RE) < abbreviation_row_rank(OLD_RE)
+
+
+class SharedAbbrevFake(NamedFake):
+    def get(self, endpoint, params, response_type="JSON"):
+        q = params.get("query")
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and q in ("부동산거래신고법", NEW_RE["법령명한글"]):
+            BaseFake.calls.append((endpoint, dict(params)))
+            if params.get("target") == "law":
+                rows = [OLD_RE, NEW_RE]           # the old (연혁) row comes first
+            else:
+                rows = [NEW_RE] if q == NEW_RE["법령명한글"] else []
+            raw = json.dumps({"LawSearch": {"totalCnt": str(len(rows)), "page": "1", "law": rows}}, ensure_ascii=False)
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+        return super().get(endpoint, params, response_type)
+
+
+def test_shared_abbreviation_lookup_prefers_current_row(monkeypatch, tools):
+    from lexlink.resolver import get_resolver
+    monkeypatch.setattr(server_mod, "LawAPIClient", SharedAbbrevFake)
+    monkeypatch.setattr(get_resolver(), "_aliases", {k: v for k, v in get_resolver()._aliases.items()
+                                                     if k != "부동산거래신고법"})
+    BASE_ROWS.extend([NEW_RE])
+    try:
+        server = server_mod.create_server()
+        out = server._tool_manager.get_tool("law_as_of").fn(law_name="부동산거래신고법", as_of="20250601")
+    finally:
+        BASE_ROWS.remove(NEW_RE)
+    assert out["status"] == "ok", out
+    assert out["law"]["law_id"] == "012480" and out["name_resolved_from"] in ("abbreviation", "alias")
+
+
+def test_zero_row_search_still_gives_name_candidates(tools):
+    # "개인정보법": the name search returns nothing, so candidates come from known names / aliases
+    out = tools("law_as_of")(law_name="개인정보법", as_of="20250601")
+    assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
+    assert out["candidates"] and out["candidates"][0]["law_name"] == "개인정보 보호법"
+    assert "가장 가까운 후보" in out["hints"][0]
+    assert not any(p.get("target") == "lsAbrv" for _, p in BaseFake.calls)   # no lsAbrv fetch
+
+
+def test_zero_row_candidates_do_not_depend_on_cache_or_learning(tools):
+    # the same name gives the same candidates whether or not lsAbrv is cached or aliases were learned
+    from lexlink.cache import get_cache
+    from lexlink.params import map_params_to_upstream
+    from lexlink.resolver import get_resolver
+    cold = {n: tools("law_as_of")(law_name=n, as_of="20250601")["candidates"] for n in ("개인정보법", "노동법", "가족법")}
+    get_cache().put("lsAbrv", map_params_to_upstream({"oc": "test", "target": "lsAbrv", "type": "JSON"}),
+                    {"status": "ok", "raw_content": json.dumps({"LsAbrvSearch": {"totalCnt": "2", "law": [
+                        {"법령명한글": "노동위원회법", "법령약칭명": "노동위법", "법령ID": "001111"},
+                        {"법령명한글": "가족관계의 등록 등에 관한 법률", "법령약칭명": "가족법", "법령ID": "010444"}]}},
+                        ensure_ascii=False)})
+    get_resolver().learn_from_results([{"법령명한글": "개인정보법 시험법", "법령약칭명": "개인정보시험법",
+                                        "현행연혁코드": "현행", "공포일자": "20250101"}])
+    try:
+        warm = {n: tools("law_as_of")(law_name=n, as_of="20250601")["candidates"] for n in ("개인정보법", "노동법")}
+    finally:
+        get_resolver()._aliases.pop("개인정보시험법", None)
+        get_resolver()._aliases.pop("개인정보법 시험법", None)
+    assert warm["개인정보법"] == cold["개인정보법"] == [{"law_name": "개인정보 보호법", "law_id": "", "law_type": ""}]
+    assert warm["노동법"] == cold["노동법"]
+
+
+def test_abbreviation_row_rank_orders_current_then_scheduled_then_history():
+    from lexlink.resolver import abbreviation_row_rank
+    cur = {"현행연혁코드": "현행", "공포일자": "20200101"}
+    sched = {"현행연혁코드": "시행예정", "공포일자": "20260101"}
+    hist = {"현행연혁코드": "연혁", "공포일자": "20270101"}
+    assert sorted([hist, sched, cur], key=abbreviation_row_rank) == [cur, sched, hist]
+
+
+def test_learning_is_thread_safe():
+    import threading
+    from lexlink.resolver import LawNameResolver
+    r = LawNameResolver()
+    rows = [dict(OLD_RE), dict(NEW_RE)]
+    ts = [threading.Thread(target=r.learn_from_results, args=(rows if i % 2 else rows[::-1],)) for i in range(16)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]

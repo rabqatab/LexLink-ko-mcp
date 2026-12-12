@@ -2,7 +2,7 @@
 
 Pure functions over a lawService body (law, eflaw, lawjosub, eflawjosub; JSON or XML). The
 upstream shapes are inconsistent (dict-or-list for 항/호/목, an unnumbered single 항, 가지조문,
-"삭제" placeholders); this module normalizes them once so other tools (e.g. verify_citations,
+"삭제" placeholders); this module normalizes them once so other tools (e.g. citation_verdicts,
 issue #65) can reuse it. Nothing here raises on odd input: `build_article_struct` returns None
 when no article can be read, and callers keep the existing response untouched.
 """

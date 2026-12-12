@@ -79,3 +79,35 @@ def take(holder: Optional[dict], request_id: Any) -> Optional[int]:
     except TypeError:
         return None
     return value if isinstance(value, int) else None
+
+
+def run_counted(fn):
+    """Run ``fn()`` with its own counter and return ``(result, upstream_calls)``. The calls are
+    also added to the enclosing tool call's counter (if any), so the request log stays right."""
+    outer = _counter.get()
+    token = start_counter()
+    try:
+        result = fn()
+    finally:
+        n = end_counter(token)
+        if outer is not None:
+            outer[0] += n
+    return result, n
+
+
+# Optional absolute deadline (time.monotonic()) for every law.go.kr request in this context: a tool
+# with a time budget (citation_verdicts) sets it, and LawAPIClient caps each request's total time
+# (connect + the whole body, not only per-read) at the remaining budget.
+_deadline: ContextVar[Optional[float]] = ContextVar("lexlink_upstream_deadline", default=None)
+
+
+def set_deadline(deadline: Optional[float]) -> Any:
+    return _deadline.set(deadline)
+
+
+def reset_deadline(token: Any) -> None:
+    _deadline.reset(token)
+
+
+def current_deadline() -> Optional[float]:
+    return _deadline.get()

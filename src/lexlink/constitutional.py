@@ -314,8 +314,14 @@ def resolve_official_name(name: str, rows: list) -> Optional[tuple]:
 
 
 def run_constitutional_check(*, get_client, oc: str, law_name: str, article, article_branch=0,
-                             max_scan: int = DEFAULT_MAX_SCAN) -> dict:
-    """Wire :func:`check_article` to law_search / detc_search / detc_service and shape the tool response."""
+                             max_scan: int = DEFAULT_MAX_SCAN, official: bool = False,
+                             input_name: Optional[str] = None, resolved_by: Optional[str] = None) -> dict:
+    """Wire :func:`check_article` to law_search / detc_search / detc_service and shape the tool response.
+
+    official=True: ``law_name`` is already the official 법령명한글, resolved by the caller with the strict
+    #78 resolver (law_constitutional_check) or taken from law_as_of (citation_verdicts), so the old
+    20-row law_search containment lookup (which missed 상법) is skipped. ``input_name`` /
+    ``resolved_by`` ('exact' | 'abbreviation' | 'alias') then describe how the caller's name was read."""
     from ._helpers import ToolValidationError, run_service
     from .article_text import normalize_article
     from .cache import get_cache
@@ -377,20 +383,24 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
         return fields
 
     try:
-        aliased = get_resolver().resolve(name)
-        lroot = fetch("law", {"query": aliased or name, "display": 20})
-        lrows = lroot.get("law", [])
-        lrows = [lrows] if isinstance(lrows, dict) else lrows
-        resolved = resolve_official_name(name, [r for r in lrows if isinstance(r, dict)]) or (
-            resolve_official_name(aliased, [r for r in lrows if isinstance(r, dict)]) if aliased else None)
-        if not resolved:
-            names = [r.get("법령명한글") for r in lrows if isinstance(r, dict)][:5]
-            return {"status": "error", "error_code": ErrorCode.VALIDATION_ERROR,
-                    "message": f"법령명 '{name}'을(를) 공식 법령명이나 약칭으로 확인하지 못했습니다. 위헌 결정 없음으로 처리하지 않습니다.",
-                    "hints": ["정식 법령명으로 다시 조회하세요" + (f" (검색된 이름: {', '.join(names)})" if names else "")]}
-        official, how = resolved
-        out = check_article(law_name=official, article=num, branch=branch, search=search, service=service,
-                            max_scan=max_scan, alias=name if _sq(name) != _sq(official) else None)
+        if official:
+            resolved = (name, resolved_by or "official")
+        else:
+            aliased = get_resolver().resolve(name)
+            lroot = fetch("law", {"query": aliased or name, "display": 20})
+            lrows = lroot.get("law", [])
+            lrows = [lrows] if isinstance(lrows, dict) else lrows
+            resolved = resolve_official_name(name, [r for r in lrows if isinstance(r, dict)]) or (
+                resolve_official_name(aliased, [r for r in lrows if isinstance(r, dict)]) if aliased else None)
+            if not resolved:
+                names = [r.get("법령명한글") for r in lrows if isinstance(r, dict)][:5]
+                return {"status": "error", "error_code": ErrorCode.VALIDATION_ERROR,
+                        "message": f"법령명 '{name}'을(를) 공식 법령명이나 약칭으로 확인하지 못했습니다. 위헌 결정 없음으로 처리하지 않습니다.",
+                        "hints": ["정식 법령명으로 다시 조회하세요" + (f" (검색된 이름: {', '.join(names)})" if names else "")]}
+        official_name, how = resolved
+        given = input_name or name
+        out = check_article(law_name=official_name, article=num, branch=branch, search=search, service=service,
+                            max_scan=max_scan, alias=given if _sq(given) != _sq(official_name) else None)
     except UpstreamFailure as f:
         resp = dict(f.response)
         resp.setdefault("status", "error")
@@ -398,12 +408,12 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
                            "업스트림 오류는 '위헌 결정 없음'으로 처리하지 않습니다.)")
         return resp
     scope = out["searched_scope"]
-    scope["law_name_input"] = name
-    scope["law_name_official"] = official
+    scope["law_name_input"] = input_name or name
+    scope["law_name_official"] = official_name
     scope["law_name_resolved_by"] = how
     caveats = list(CAVEATS)
-    if how != "exact":
-        caveats.insert(0, f"법령명 '{name}'은 약칭으로, 공식 법령명 '{official}'로 조회했습니다.")
+    if how not in ("exact", "official"):
+        caveats.insert(0, f"법령명 '{input_name or name}'은 약칭으로, 공식 법령명 '{official_name}'로 조회했습니다.")
     if scope["not_scanned"]:
         caveats.append(f"후보 {scope['title_matches'] + scope['law_title_matches_from_phrase_search']}건 중 "
                        f"{scope['scanned'] + len(scope['unscannable']) + len(scope['dropped_no_article_in_order'])}건만 읽었습니다"

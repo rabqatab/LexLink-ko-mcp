@@ -44,7 +44,7 @@ from .law_extras import (
     validate_ymd_range,
 )
 from .ranking import detect_query_language, should_apply_ranking, rank_search_results
-from .resolver import get_resolver
+from .resolver import abbreviation_row_rank, get_resolver
 from .tool_policy import policy_meta
 from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
@@ -2341,8 +2341,153 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         resolved_oc = resolve_oc(override_oc=oc)
         from .constitutional import run_constitutional_check
-        return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=law_name,
-                                        article=article, article_branch=article_branch, max_scan=max_scan)
+        name = (law_name or "").strip()
+        if not name or article in (None, ""):   # the same VALIDATION_ERROR as before, no upstream call
+            return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=law_name,
+                                            article=article, article_branch=article_branch, max_scan=max_scan)
+        # strict name resolution shared with law_as_of (#78): exact 법령명, 법령약칭명 or registered alias,
+        # nw=3 retry when the first page is full; otherwise LAW_NOT_FOUND (+ candidates). An unreadable
+        # search body is an upstream error, never "no decision".
+        from .upstream_count import run_counted
+        info, name_calls = run_counted(lambda: _resolve_law_versions(name, resolved_oc, "JSON"))
+        if info.get("status") == "error":
+            info = dict(info)
+            info["message"] = (f"{info.get('message', '')} (law_constitutional_check 중단: "
+                               "업스트림 오류는 '위헌 결정 없음'으로 처리하지 않습니다.)")
+            return info
+        how = info.get("name_resolved_from") or "official"
+        out = run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=info["law_name"],
+                                       article=article, article_branch=article_branch, max_scan=max_scan,
+                                       official=True, input_name=name,
+                                       # response values stay exact | abbreviation (a registered alias is an abbreviation)
+                                       resolved_by="exact" if how in ("official", "id") else "abbreviation")
+        if isinstance(out.get("upstream_calls"), int):
+            out["upstream_calls"] += name_calls   # the name search now runs here
+        return out
+
+    # ==================== citation_verdicts (#65, app-internal) ====================
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def citation_verdicts(
+        citations: Optional[list[dict]] = None,
+        text: Optional[str] = None,
+        as_of: Optional[Union[str, int]] = None,
+        check_constitutional: bool = True,
+        check_overruling: bool = True,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        App-internal: data verdict per citation (인용 판정); not a model-facing tool (policy: hidden).
+
+        Per citation: ``verdict`` (verified / mismatch / not_found / deleted / overruled /
+        unconstitutional / ambiguous / unverifiable), ``reasons`` codes (docs/API_REFERENCE.md),
+        ``unverifiable.reason`` (upstream_error / timeout / rate_limited / not_provided /
+        unsupported; a failure is never not_found), ``checks``, ``source_text`` (cited unit, at most
+        1500 chars), ``source_url``; statutes add ``constitutional``, precedents ``hit`` and
+        ``overruled``. English keys only. Law names resolve strictly through law_as_of (official
+        name, 법령약칭명 or registered alias). A name that does not resolve is not_found +
+        law_not_found (the name as written does not exist), with ``closest_law_candidates`` as
+        "did you mean" information when there are near matches.
+        quoted_numbers are compared with the cited unit only (2년 = 24개월, 1주 = 7일, old "3월내" =
+        3개월): another value of the same kind is a mismatch, a number absent from the unit is
+        ambiguous. A requested check that fails never yields verified.
+
+        Args:
+            citations: Up to 50 structured keys. Statute {law_name or law_id, article ("839의2"),
+                paragraph?, item?, subitem?, quoted_numbers? (["3년"]), quoted_title?, as_of?, id?};
+                precedent {case_number ("94므1713, 1720"), court?, decision_date?, judgment_type?, id?}
+            text: Optional sentence text; citations are extracted with a conservative regex
+            as_of: Reference date for statutes (default today); a citation's as_of overrides it
+            check_constitutional: Run law_constitutional_check per article (default true)
+            check_overruling: Run prec_status per 대법원 precedent (default true)
+            oc: Optional OC override
+
+        Returns:
+            status ok (also when some citations hit 429/timeouts: they are unverifiable), citations,
+            by_verdict, upstream_calls (whole batch; one tools/call), rate_limited / budget_exhausted
+            flags. Same law/article/case fetched once per call; after a 429 nothing more is sent.
+            45-second budget per call: every upstream request is capped at the remaining budget
+            (body included); precedents and core lookups run before the 헌재/overruling checks.
+            Use batches of about 25; retry only unverifiable timeout / rate_limited /
+            upstream_error / budget_exhausted citations.
+
+        Examples:
+            >>> citation_verdicts(citations=[{"law_name": "민법", "article": "839의2", "paragraph": 3, "quoted_numbers": ["3년"]}])
+        """
+        from .citation_verdicts import run_citation_verdicts
+        from .constitutional import MAX_SCAN_LIMIT, run_constitutional_check
+        from .precedent_status import _rows as _prec_rows, run_prec_status
+        from .upstream_count import run_counted
+
+        resolved_oc = resolve_oc(override_oc=oc)
+        cache = get_cache()
+
+        def as_of_fn(who: str, d: str, art: str) -> dict:
+            return law_as_of(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
+
+        def article_body(mst: str, eff: str, jo: str) -> dict:
+            res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
+                              snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON",
+                                            "mst": mst, "ef_yd": eff, "jo": jo}, sections="full")
+            if res.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
+                res = run_service(get_client=_get_client, target="law", response_type="JSON",
+                                  snake_params={"oc": resolved_oc, "target": "law", "type": "JSON",
+                                                "mst": mst, "jo": jo}, sections="full")
+            return res
+
+        def prec_lookup(form: str) -> dict:
+            # same request (and cache key) as prec_status's target lookup
+            up = map_params_to_upstream({"oc": resolved_oc, "target": "prec", "type": "JSON", "nb": form, "display": 20})
+            resp = cache.get("prec", up)
+            if resp is None:
+                resp = _get_client().get("/DRF/lawSearch.do", up, "JSON")
+                cache.put("prec", up, resp)
+            if resp.get("status") != "ok":
+                return resp
+            try:
+                body = json.loads(resp.get("raw_content") or "{}")
+            except ValueError:
+                return create_error_response(ErrorCode.UPSTREAM_ERROR, "prec 검색 응답을 해석할 수 없습니다.")
+            root = next(iter(body.values())) if isinstance(body, dict) and body else None
+            if not isinstance(root, dict) or "totalCnt" not in root:
+                # {} / string root / truncated list: an upstream failure, never "case not found"
+                return create_error_response(ErrorCode.UPSTREAM_ERROR, "prec 검색 응답에 목록(totalCnt)이 없습니다.")
+            return {"status": "ok", "rows": _prec_rows(root)}
+
+        def prec_body(pid: str) -> dict:
+            return run_service(get_client=_get_client, target="prec", response_type="JSON",
+                               snake_params={"oc": resolved_oc, "target": "prec", "id": pid, "type": "JSON"},
+                               sections="full")
+
+        def prec_status_fn(pid: str) -> dict:
+            return run_prec_status(get_client=_get_client, oc=resolved_oc, case_number=None, prec_id=pid)
+
+        def constitutional_fn(name: str, num: int, branch: int) -> dict:
+            # max_scan at the cap (12): fewer incomplete_search results (they make a citation ambiguous)
+            return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=name,
+                                            article=num, article_branch=branch, max_scan=MAX_SCAN_LIMIT,
+                                            official=True)  # the name comes from law_as_of
+
+        import time as _time
+        from .citation_verdicts import BUDGET_S
+        from .upstream_count import reset_deadline, set_deadline
+
+        # every law.go.kr request of this call (law_as_of, 헌재, prec_status included) is capped at the
+        # remaining budget by LawAPIClient, so the call ends near BUDGET_S even with a trickling body
+        deadline_token = set_deadline(_time.monotonic() + BUDGET_S)
+        try:
+            out, n = run_counted(lambda: run_citation_verdicts(
+                citations=citations, text=text, as_of=as_of, today=_today(),
+                law_as_of=as_of_fn, fetch_article_body=article_body, prec_lookup=prec_lookup,
+                prec_body=prec_body, prec_status=prec_status_fn, constitutional_check=constitutional_fn,
+                check_constitutional=check_constitutional, check_overruling=check_overruling,
+                resolve_alias=get_resolver().resolve, known_law_names=get_resolver().known_names(),
+                budget_s=BUDGET_S))
+        finally:
+            reset_deadline(deadline_token)
+        out["upstream_calls"] = n
+        return out
 
     # ==================== TOOL 18: detc_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -4307,10 +4452,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     def _result_error(result: dict, source: str) -> Optional[dict]:
         """Failure record for a non-ok run_search result (code only: no upstream text)."""
         if isinstance(result, dict) and result.get("status") != "ok":
-            return {
+            rec = {
                 "source": source,
                 "error_code": result.get("error_code") or ErrorCode.UPSTREAM_ERROR,
             }
+            if isinstance(result.get("upstream_status"), int):
+                rec["upstream_status"] = result["upstream_status"]  # e.g. 429 (citation_verdicts: rate_limited)
+            return rec
         return None
 
     def _failure_warnings(failures: list) -> list[str]:
@@ -4381,6 +4529,54 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     HISTORY_MAX_PAGES = 30  # safety cap: 100 rows/page
 
+    def _name_only_candidates(name: str, resolved_oc: str, limit: int = 3) -> list:
+        """Near-match candidates when the name search returned no row at all ("개인정보법"). The pool is
+        the STATIC seed alias table only (never the lsAbrv cache or learned aliases), so the same name
+        always gives the same candidates whatever the cache holds. difflib ratio >= 0.8, at most
+        ``limit``. No upstream call."""
+        from .resolver import SEED_ALIASES
+        want = normalize_law_name(name)
+        if not want:
+            return []
+        pool: dict = {}   # official name -> best score
+        for key, official in SEED_ALIASES.items():
+            for k in (key, official):
+                score = difflib.SequenceMatcher(None, want, normalize_law_name(k)).ratio()
+                if score >= 0.8 and score > pool.get(official, 0):
+                    pool[official] = score
+        best = sorted(pool.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+        return [{"law_name": n, "law_id": "", "law_type": ""} for n, _ in best]
+
+    def _registered_abbreviation(name: str, resolved_oc: str):
+        """Official 법령명한글 for a registered 법령약칭명 (#81), None when there is none, or an upstream
+        failure response. Uses the lsAbrv list when it is already cached (free), else one
+        lawSearch target=law (that target matches 법령약칭명; target=eflaw does not)."""
+        want = normalize_law_name(name)
+        if not want:
+            return None
+        cached = get_cache().get("lsAbrv", map_params_to_upstream({"oc": resolved_oc, "target": "lsAbrv", "type": "JSON"}))
+        if cached is not None and cached.get("status") == "ok":
+            _, root = parse_json_root(cached.get("raw_content", ""))
+            rows = [r for r in as_list(root.get("law"))] if isinstance(root, dict) else []
+            if rows:
+                hits = sorted((r for r in rows if isinstance(r, dict)
+                               and normalize_law_name(r.get("법령약칭명")) == want), key=abbreviation_row_rank)
+                return (hits[0].get("법령명한글") or None) if hits else None
+        params = {"oc": resolved_oc, "target": "law", "type": "JSON", "query": name, "display": 100, "page": 1}
+        res = run_search(get_client=_get_client, target="law", query=name, snake_params=params,
+                         response_type="JSON", display=100)
+        err = _result_error(res, "law 법령약칭 검색")
+        if err:
+            return _upstream_failure_response(name, err)
+        rows = law_rows(res)
+        if not rows and not _search_body_valid(res, "JSON"):
+            return _upstream_failure_response(name, {"source": "law 법령약칭 검색 (응답 해석 불가)",
+                                                     "error_code": ErrorCode.UPSTREAM_ERROR})
+        # a 약칭 can be shared (부동산거래신고법: 연혁 and 시행예정 rows): 현행/시행예정, newest first
+        hits = sorted((r for r in rows if normalize_law_name(r.get("법령약칭명")) == want), key=abbreviation_row_rank) \
+            or sorted((r for r in rows if normalize_law_name(r.get("법령명한글")) == want), key=abbreviation_row_rank)
+        return (hits[0].get("법령명한글") or None) if hits else None
+
     def _search_body_valid(result: dict, response_type: str) -> bool:
         """True when a search body is a readable list payload (a root object with totalCnt)."""
         raw = result.get("raw_content") if isinstance(result, dict) else None
@@ -4410,7 +4606,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               need_history: bool = False, law_id: str = "",
                               include_repealed: bool = False,
                               max_pages: int = HISTORY_MAX_PAGES,
-                              exact_retry: bool = False, use_law_cache: bool = False) -> dict:
+                              exact_retry: bool = False, use_law_cache: bool = False,
+                              _abbrev_lookup: bool = True) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         include_repealed: also look for laws with no 현행 row (retries with nw=1,2,3 and page 2).
@@ -4526,15 +4723,35 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 name_warnings.append(
                     f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 "
                     f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
+            if not rows and _abbrev_lookup:
+                # #81: target=eflaw does not search 법령약칭명, so a registered 약칭 that is not in the local
+                # alias table (성폭력처벌법, 집시법) is looked up once (cached lsAbrv list, else target=law)
+                official = _registered_abbreviation(law_name, resolved_oc)
+                if isinstance(official, dict):
+                    return official   # upstream failure: never LAW_NOT_FOUND
+                if official and normalize_law_name(official) != normalize_law_name(law_name):
+                    sub = _resolve_law_versions(official, resolved_oc, response_type, need_history=need_history,
+                                                include_repealed=include_repealed, max_pages=max_pages,
+                                                exact_retry=exact_retry, use_law_cache=use_law_cache,
+                                                _abbrev_lookup=False)
+                    if sub.get("status") == "error":
+                        return sub
+                    sub = dict(sub)
+                    sub["name_resolved_from"] = "abbreviation"
+                    sub["name_warnings"] = [
+                        f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 '{sub.get('law_name', official)}'"
+                        f"(법령ID {sub.get('law_id', '')})로 해석했습니다."] + list(sub.get("name_warnings") or [])
+                    return sub
             if not rows:
-                cands = closest_law_candidates(searched_rows, law_name)
+                cands = closest_law_candidates(searched_rows, law_name) or _name_only_candidates(law_name, resolved_oc)
                 hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
                          "비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
                 if cands:
                     hints.insert(0, "가장 가까운 후보: " + ", ".join(
-                        f"{c['law_name']}(법령ID {c['law_id']})" for c in cands))
+                        f"{c['law_name']}(법령ID {c['law_id']})" if c["law_id"] else c["law_name"] for c in cands))
                     cn, wn = normalize_law_name(cands[0]["law_name"]), normalize_law_name(law_name)
-                    if (include_repealed or exact_retry_requested) and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
+                    if (include_repealed or exact_retry_requested) and cands[0]["law_id"] \
+                            and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
                         # only law_as_of / law_info / upcoming_changes take a 법령ID
                         hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
                     if wn not in cn and cn not in wn:
@@ -4583,6 +4800,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if err:
                     return _upstream_failure_response(law_name, err)
                 raw_rows = law_rows(lid_result)
+                if not raw_rows and not _search_body_valid(lid_result, response_type):
+                    # an unreadable history page is an upstream failure, not "no versions"
+                    return _upstream_failure_response(law_name, {"source": "eflaw 연혁 조회 (응답 해석 불가)",
+                                                                 "error_code": ErrorCode.UPSTREAM_ERROR})
                 fetched.extend(r for r in raw_rows if r.get("법령ID") == law_id)
                 raw_count += len(raw_rows)
                 _, total = _items_from_result(lid_result, response_type)
@@ -7060,6 +7281,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                              "Version resolved but its body could not be fetched."),
                     hints=["잠시 후 다시 시도하세요", "OC 승인 및 API 신청 여부(open.law.go.kr)를 확인하세요"],
                     success=False, as_of=d, version=version, law_name=law_label, article=label,
+                    **({"upstream_status": failure["upstream_status"]}
+                       if isinstance(failure.get("upstream_status"), int) else {}),
                 )
             if art is not None:
                 out["article"] = {
@@ -8763,6 +8986,7 @@ Tool selection priority for unclear queries:
     logger.info("  - chain_law_system, cache_stats")
     logger.info("Phase 10 Tool (1):")
     logger.info("  - law_as_of (version in force on a given date)")
+    logger.info("  - citation_verdicts (app-internal citation verdicts, #65)")
     logger.info("Phase 11 Tools (11):")
     logger.info("  - oldAndNew_search, oldAndNew_service, thdCmp_search, thdCmp_service")
     logger.info("  - lsJoHstInf_search, lsHstInf_search, delHst_search, lsAbrv_search")

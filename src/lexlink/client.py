@@ -5,8 +5,11 @@ This module provides a robust HTTP client with timeout handling,
 error normalization, and request logging.
 """
 
+import concurrent.futures
+import contextvars
 import json
 import logging
+import threading
 import os
 import re
 import time
@@ -17,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .upstream_count import count_upstream_call
+from .upstream_count import count_upstream_call, current_deadline
 from .oc_context import oc_source, secret_ocs
 from .errors import ErrorCode, create_error_response, get_http_error_hints
 
@@ -513,6 +516,22 @@ def detect_upstream_body_error(
     return None
 
 
+class DeadlineTimeout(httpx.TimeoutException):
+    """The total time cap of one request, or the calling tool's context deadline, was reached."""
+
+    def __init__(self, message: str, by_context: bool = False):
+        super().__init__(message)
+        self.by_context = by_context
+
+
+# Worker threads that run requests so a total deadline can be enforced (see LawAPIClient._get).
+# An abandoned worker ends at its next read (at most WORKER_READ_TIMEOUT_S per read), so it holds
+# a thread and a connection for at most that long after its caller gave up; interpreter shutdown
+# waits for running workers by the same bound.
+WORKER_READ_TIMEOUT_S = 30.0
+_REQUEST_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="lexlink-http")
+
+
 class LawAPIClient:
     """HTTP client for law.go.kr API with error handling and logging."""
 
@@ -529,9 +548,55 @@ class LawAPIClient:
         self.client = httpx.Client(timeout=timeout, follow_redirects=True)
 
     def _get(self, url: str, **kwargs) -> httpx.Response:
-        """One counted HTTP GET to law.go.kr (per-tool-call count for the request log)."""
+        """One counted HTTP GET to law.go.kr (per-tool-call count for the request log).
+
+        httpx timeouts are per read (a body trickling in, or stalling after a trickle, can outlive
+        them), so the request runs in a worker thread and is abandoned at a hard total deadline:
+        ``self.timeout`` seconds, or less when the calling tool set a context deadline
+        (``upstream_count.set_deadline``). Past it the request ends with ``DeadlineTimeout``
+        (an ``httpx.TimeoutException`` -> TIMEOUT). A request whose deadline has already passed is
+        not sent and not counted."""
+        cap = kwargs.pop("timeout", None)
+        cap = self.timeout if cap is None else min(self.timeout, cap)
+        now = time.monotonic()
+        deadline = now + cap
+        ctx_deadline = current_deadline()
+        by_context = ctx_deadline is not None and ctx_deadline < deadline
+        if by_context:
+            deadline = ctx_deadline
+        if deadline - now <= 0:
+            raise DeadlineTimeout("LexLink: the calling tool's time budget (context deadline) had already run out; "
+                                  "request not sent", by_context=True)
         count_upstream_call()
-        return self.client.get(url, **kwargs)
+        abandoned = threading.Event()
+
+        def fetch() -> httpx.Response:
+            # a queued job must not start once its caller gave up or its deadline passed
+            remaining = deadline - time.monotonic()
+            if abandoned.is_set() or remaining <= 0:
+                raise DeadlineTimeout("LexLink: request abandoned before it was sent", by_context=by_context)
+            # per-phase timeouts are short so an abandoned, stalled worker frees its thread and
+            # connection soon after the caller's deadline (not after another full cap)
+            timeout = httpx.Timeout(max(0.1, min(remaining, WORKER_READ_TIMEOUT_S)))
+            with self.client.stream("GET", url, timeout=timeout, **kwargs) as r:
+                chunks = []
+                for chunk in r.iter_bytes():   # decoded bytes; the encoding headers are dropped below
+                    if abandoned.is_set():
+                        break
+                    chunks.append(chunk)
+                headers = [(k, v) for k, v in r.headers.multi_items()
+                           if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
+                return httpx.Response(r.status_code, headers=headers, content=b"".join(chunks), request=r.request)
+
+        future = _REQUEST_POOL.submit(contextvars.copy_context().run, fetch)
+        try:
+            return future.result(timeout=max(0.05, deadline - time.monotonic()))
+        except concurrent.futures.TimeoutError:
+            abandoned.set()   # the worker stops at its next chunk (or at its own read timeout)
+            raise DeadlineTimeout(
+                ("LexLink: the calling tool's time budget (context deadline) ran out during the request"
+                 if by_context else f"LexLink: total request time cap ({cap:g}s) reached"),
+                by_context=by_context) from None
 
     def build_url(self, endpoint: str, params: dict) -> str:
         """
@@ -643,14 +708,17 @@ class LawAPIClient:
                 oc=params.get("OC"),
             )
 
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             logger.error(
                 "API Timeout",
                 extra={"request_id": request_id, "timeout_s": self.timeout}
             )
+            ctx_cause = isinstance(e, DeadlineTimeout) and e.by_context
             return create_error_response(
                 error_code=ErrorCode.TIMEOUT,
-                message=f"Request to law.go.kr timed out after {self.timeout}s",
+                message=(str(e) if isinstance(e, DeadlineTimeout)
+                         else f"Request to law.go.kr timed out after {self.timeout}s"),
+                **({"deadline": "context"} if ctx_cause else {}),
                 hints=[
                     "The upstream API may be slow or unavailable",
                     "Try reducing the query scope (fewer results)",

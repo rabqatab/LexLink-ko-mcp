@@ -30,6 +30,7 @@ Tests mock the upstream API (fixtures in `tests/fixtures/`). There is no coverag
 | `as_of.py` | pure helpers for `law_as_of` (version in force on a date, 부칙 article-level and relative-date scan) |
 | `precedent_status.py` | `prec_status`: case-number parsing, 참조판례 `(변경)` marker and sentence evidence, bounded scan of later 전원합의체 decisions |
 | `constitutional.py` | `law_constitutional_check`: 헌재 decisions naming a law article, 주문 outcome classification |
+| `citation_verdicts.py` | `citation_verdicts` (app-internal, #65): per-citation verdicts reusing `law_as_of`, `article_struct`, `prec_status` and `law_constitutional_check`; number normalization, unit lookup, conservative text extraction |
 | `article_text.py` | article text extraction (조문내용, 항/호/목 flattening) |
 | `citation.py` | HTML citation extraction (BeautifulSoup) for `article_citation` |
 | `parser.py`, `ranking.py` | response parsing and relevance ranking |
