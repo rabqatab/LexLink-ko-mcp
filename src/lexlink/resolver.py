@@ -211,6 +211,10 @@ class LawNameResolver:
     def alias_count(self) -> int:
         return len(self._aliases)
 
+    def known_names(self) -> set:
+        """Every alias and canonical law name this resolver knows (seed + learned)."""
+        return set(self._aliases) | set(self._aliases.values())
+
     def stats(self) -> dict:
         return {
             "total_aliases": len(self._aliases),
