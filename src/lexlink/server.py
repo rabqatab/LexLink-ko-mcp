@@ -306,6 +306,25 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             )
         return hang_c, ho_c, mok_c
 
+    def _unit_ambiguous_error(response: dict, raw: str, labels: list, jo_code, hang_c, ho_c, mok_c,
+                              response_type: str) -> dict:
+        """ARTICLE_UNIT_AMBIGUOUS: the 호 exists under several 항 and no hang was given."""
+        unit = describe_unit(hang_c, ho_c, mok_c)
+        law_name = extract_law_name(raw, response_type)
+        who = f"{law_name} {describe_jo(jo_code)}".strip() if jo_code else (law_name or "")
+        shown = ", ".join(labels)
+        return create_error_response(
+            error_code=ErrorCode.ARTICLE_UNIT_AMBIGUOUS,
+            message=f"{who}의 {unit}가 여러 항({shown})에 있습니다. hang을 지정하세요. "
+                    f"{unit} exists under several paragraphs ({shown}); pass hang.",
+            hints=[f"예: hang=2 처럼 항을 함께 지정하세요 (후보: {shown})",
+                   f"Pass hang together with ho (candidates: {shown})"],
+            request_id=response.get("request_id"),
+            jo=jo_code,
+            law_name=law_name,
+            unit={"hang": hang_c, "ho": ho_c, "mok": mok_c, "label": unit, "candidate_hang_labels": labels},
+        )
+
     def _check_unit_present(response: dict, jo_code, hang_c, ho_c, mok_c, response_type: str, refetch=None) -> dict:
         """law.go.kr sometimes ignores hang/ho/mok (nonexistent unit, or e.g. a 목 under 항 2-4) and
         returns the whole article with status ok. If the unit exists in that body it is selected
@@ -315,22 +334,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         raw = response.get("raw_content", "")
         state, new_raw, level = select_article_unit(raw, response_type, hang_c, ho_c, mok_c)
         if state == "ambiguous":
-            labels = new_raw
-            unit = describe_unit(hang_c, ho_c, mok_c)
-            law_name = extract_law_name(raw, response_type)
-            who = f"{law_name} {describe_jo(jo_code)}".strip() if jo_code else (law_name or "")
-            shown = ", ".join(labels)
-            return create_error_response(
-                error_code=ErrorCode.ARTICLE_UNIT_AMBIGUOUS,
-                message=f"{who}의 {unit}가 여러 항({shown})에 있습니다. hang을 지정하세요. "
-                        f"{unit} exists under several paragraphs ({shown}); pass hang.",
-                hints=[f"예: hang=2 처럼 항을 함께 지정하세요 (후보: {shown})",
-                       f"Pass hang together with ho (candidates: {shown})"],
-                request_id=response.get("request_id"),
-                jo=jo_code,
-                law_name=law_name,
-                unit={"hang": hang_c, "ho": ho_c, "mok": mok_c, "label": unit, "candidate_hang_labels": labels},
-            )
+            return _unit_ambiguous_error(response, raw, new_raw, jo_code, hang_c, ho_c, mok_c, response_type)
         if state == "missing" and refetch is not None:
             # upstream sometimes answers a 항/호/목 filter with a header-only unit (seen on eflawjosub);
             # re-read the whole article once and look for the unit there
@@ -338,6 +342,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 whole = refetch()
                 if whole.get("status") == "ok":
                     state, new_raw, level = select_article_unit(whole.get("raw_content", ""), response_type, hang_c, ho_c, mok_c)
+                    if state == "ambiguous":
+                        return _unit_ambiguous_error(response, whole.get("raw_content", ""), new_raw, jo_code,
+                                                     hang_c, ho_c, mok_c, response_type)
                     if state == "ok":   # the whole article is the unit (single 항, no filter needed)
                         response = dict(response, raw_content=whole.get("raw_content", ""))
                         raw = response["raw_content"]

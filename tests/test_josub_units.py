@@ -98,6 +98,8 @@ class Client:
     def get(self, endpoint, params, response_type="JSON"):
         CALLS.append(dict(params))
         art = ARTICLES.get(params.get("JO"))
+        if params.get("JO") == "001800":   # header-only when filtered, ambiguous whole article otherwise
+            art = {"조문번호": "18", "조문키": "0018001"} if params.get("HO") else ART_17
         if params.get("JO") == "004000" and params.get("HANG"):   # eflawjosub quirk: header-only unit
             art = {"조문번호": "40", "조문키": "0040001"}
         elif params.get("JO") == "004000":
@@ -360,3 +362,10 @@ def test_mok_label_matched_exactly():
     assert st == "filtered" and "가 내용" in raw and "가의2" not in raw
     only_branch = {"조문번호": "1", "항": {"항번호": "① ", "호": {"호번호": "1. ", "목": {"목번호": "가의2. ", "목내용": "x"}}}}
     assert select_article_unit(_raw(only_branch), "JSON", "000100", "000100", "가")[2] == "mok"
+
+
+@pytest.mark.unit
+def test_ambiguity_survives_the_reread(tool):
+    out = tool("eflaw_josub", id="001", jo="18", ho="1", type="JSON")
+    assert out["error_code"] == "ARTICLE_UNIT_AMBIGUOUS" and out["unit"]["candidate_hang_labels"] == ["②", "③"]
+    assert len(CALLS) == 2 and "HO" not in CALLS[-1]
