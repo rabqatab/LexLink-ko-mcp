@@ -4441,7 +4441,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from .article_text import (
         ArticleNotFoundError, VersionNotFoundError, normalize_article, article_label,
         extract_article, law_rows, select_law_rows, pick_current_version,
-        normalize_law_name, law_name_match_kind, closest_law_candidates,
+        normalize_law_name, law_name_match_kind, closest_law_candidates, same_law_name_spelling,
         dedupe_versions, revision_record, previous_version, parse_article_history,
         end_of_current_year, strip_html, compact_delegation_tree,
     )
@@ -4713,7 +4713,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             # "full" = only when the previous page was truncated (nothing more to find otherwise) |
             # "first_full" = only when the first search's page 1 was truncated (page 2 exists).
             exact_retry_requested = exact_retry
-            if exact_retry and get_resolver().resolve(law_name) != law_name:
+            if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
             stages: list = [({}, "first")]
             if include_repealed:
@@ -4757,13 +4757,22 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     break
             if kind is None:
                 # a registered alias (자통법 → 자본시장과 금융투자업에 관한 법률) the search rewrote to the official name
-                official = get_resolver().resolve(law_name)
-                if official and official != law_name and law_name_match_kind(searched_rows, official) == "exact":
+                # the cleaned name (#86: "「근기법」" resolves like "근기법"; quoting never changes the result)
+                official = get_resolver().resolve(query_name)
+                if official and official != query_name and law_name_match_kind(searched_rows, official) == "exact":
                     rows = select_law_rows(searched_rows, official, strict=True)
-                    kind = "alias"
-                    name_warnings.append(
-                        f"입력값 '{law_name}'은(는) 약칭입니다. 정식 법령명 "
-                        f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
+                    # #86: only the static seed table is "alias"; a learned 법령약칭명 is "abbreviation", the
+                    # same value (and caveat) the cold lsAbrv/target=law lookup below gives
+                    if get_resolver().is_seed_alias(query_name):
+                        kind = "alias"
+                        name_warnings.append(
+                            f"입력값 '{law_name}'은(는) 약칭입니다. 정식 법령명 "
+                            f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
+                    else:
+                        kind = "abbreviation"
+                        name_warnings.append(
+                            f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 "
+                            f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
             if kind is None and law_name_match_kind(searched_rows, law_name) == "abbreviation":
                 rows = select_law_rows(searched_rows, law_name, strict=True)
                 kind = "abbreviation"
@@ -4773,7 +4782,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if not rows and _abbrev_lookup:
                 # #81: target=eflaw does not search 법령약칭명, so a registered 약칭 that is not in the local
                 # alias table (성폭력처벌법, 집시법) is looked up once (cached lsAbrv list, else target=law)
-                official = _registered_abbreviation(law_name, resolved_oc)
+                official = _registered_abbreviation(query_name, resolved_oc)
                 if isinstance(official, dict):
                     return official   # upstream failure: never LAW_NOT_FOUND
                 if official and normalize_law_name(official) != normalize_law_name(law_name):
@@ -4798,10 +4807,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         f"{c['law_name']}(법령ID {c['law_id']})" if c["law_id"] else c["law_name"] for c in cands))
                     cn, wn = normalize_law_name(cands[0]["law_name"]), normalize_law_name(law_name)
                     if (include_repealed or exact_retry_requested) and cands[0]["law_id"] \
-                            and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
-                        # only law_as_of / law_info / upcoming_changes take a 법령ID
+                            and same_law_name_spelling(cands[0]["law_name"], law_name):
+                        # only law_as_of / law_info / upcoming_changes take a 법령ID; only for the same name
+                        # spelled differently (#86: never 민법 시행령 -> 난민법 시행령, a mere similar name)
                         hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
-                    if wn not in cn and cn not in wn:
+                    wd, cd = wn.replace("ㆍ", ""), cn.replace("ㆍ", "")   # a dropped ㆍ is the same name (#86)
+                    if wd not in cd and cd not in wd:
                         hints.append(f"'{law_name}'은(는) 약칭일 수 있으나 약칭표에 없습니다. 전체 공식 명칭"
                                      "(예: '정보통신망 이용촉진 및 정보보호 등에 관한 법률')으로 다시 호출하세요.")
                 # VALIDATION_ERROR + reason LAW_NOT_FOUND (+ closest candidates) for every caller (same as #65)
@@ -5877,7 +5888,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return None, [f"resolved_name_differs: 요청 '{requested}'은 약칭이며 '{got}'(법령ID {resolved.get('law_id', '')})로 조회했습니다."]
         cid = resolved.get("law_id", "")
         hints = ["정식 법령명 또는 법령약칭으로 다시 시도하거나, 법령ID(id/law_id)를 지정하세요.",
-                 f"가장 가까운 검색 결과 '{got}'의 법령ID는 {cid}입니다. 그 법령이 맞으면 id/law_id={cid}로 호출하세요."]
+                 f"가장 가까운 검색 결과 '{got}'의 법령ID는 {cid}입니다."]
+        if same_law_name_spelling(got, requested):   # #86: the ID-call line only for the same name
+            hints[1] += f" 그 법령이 맞으면 id/law_id={cid}로 호출하세요."
         if want not in _squash_law_name(got) and _squash_law_name(got) not in want:
             hints.append(f"'{requested}'은(는) 약칭일 수 있으나 약칭표에 없습니다. 전체 공식 명칭"
                          "(예: '정보통신망 이용촉진 및 정보보호 등에 관한 법률')으로 다시 호출하세요.")

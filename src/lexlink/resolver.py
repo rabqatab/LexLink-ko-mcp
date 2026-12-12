@@ -89,8 +89,11 @@ SEED_ALIASES = {
     "약사법": "약사법",
     "식품위생법": "식품위생법",
     "환경법": "환경정책기본법",
-    "AI기본법": "인공지능산업 육성 및 신뢰 기반 조성 등에 관한 법률",
+    "AI기본법": "인공지능 발전과 신뢰 기반 조성 등에 관한 기본법",
 }
+
+
+_SEED_KEYS = frozenset(k.lower().strip() for k in SEED_ALIASES)
 
 
 def abbreviation_row_rank(row: dict) -> tuple:
@@ -163,6 +166,20 @@ class LawNameResolver:
 
         # No resolution found — return original
         return q
+
+    def is_seed_alias(self, query: str) -> bool:
+        """True when ``query`` resolves through the static SEED_ALIASES table (as written or with a
+        시행령/시행규칙/시행세칙 suffix), never through a learned 법령약칭명. Seed entries are never replaced
+        by learning, so the answer does not depend on process state (#86)."""
+        if not query or not query.strip():
+            return False
+        q = query.strip()
+        if self._correct_typos(q).lower() in _SEED_KEYS:
+            return True
+        for suffix in (" 시행령", " 시행규칙", " 시행세칙"):
+            if q.endswith(suffix) and q[:-len(suffix)].lower().strip() in _SEED_KEYS:
+                return True
+        return False
 
     def get_law_id(self, name: str) -> Optional[str]:
         """Get law ID for a resolved name, if known."""

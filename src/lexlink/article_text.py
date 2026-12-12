@@ -483,6 +483,14 @@ def normalize_law_name(name: Any) -> str:
     return _LAW_NAME_STRIP.sub("", str(name or "").translate(_MIDDLE_DOTS))
 
 
+def same_law_name_spelling(a: Any, b: Any) -> bool:
+    """True when two law names differ only in spacing, quotes/brackets or middle dots (·/ㆍ, also a dot
+    present in one name and absent in the other). Only then may LAW_NOT_FOUND suggest calling the
+    candidate's 법령ID (#86): a name that merely contains the other (민법 vs 난민법) never qualifies."""
+    x, y = normalize_law_name(a).replace("ㆍ", ""), normalize_law_name(b).replace("ㆍ", "")
+    return bool(x) and x == y
+
+
 def law_name_match_kind(rows: Iterable[dict], law_name: str) -> Optional[str]:
     """How ``law_name`` matches the search rows: ``"exact"`` (a 법령명한글 equals it after
     :func:`normalize_law_name`), ``"abbreviation"`` (a 법령약칭명 equals it), else ``None``.
