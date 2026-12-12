@@ -46,6 +46,8 @@ def _body(art11=ART_11, art12=ART_12):
             f'<a name="J11:0" id="J11:0"></a>{art11}'
             f'<a name="J12:0" id="J12:0"></a>{art12}'
             '<a name="J12:2" id="J12:2"></a><div class="pgroup"><p>제12조의2(무링크)</p></div>'
+            # cited internal articles exist in the source body
+            '<a name="J21:0" id="J21:0"></a><p>x</p><a name="J1026:0" id="J1026:0"></a><p>x</p>'
             '<a name="arArea" id="arArea"></a>')
 
 
@@ -414,12 +416,20 @@ class VerifyClient:
 
 
 @pytest.mark.unit
-def test_tool_warns_when_drf_date_differs_and_drops_verified_name_warning(monkeypatch):
+@pytest.mark.parametrize("drf,page,as_warning", [
+    ("20990610", "20201210", False),  # usual: page shows the version in force, DRF a staged date
+    ("20990610", "20990101", True),   # the page itself shows a future version
+    ("20200101", "20201210", True),   # DRF date already in force but differs
+])
+def test_tool_date_note_and_verified_name(monkeypatch, drf, page, as_warning):
     async def fake_extract(mst, law_name, article, article_branch=0):
-        return {"success": True, "citation_count": 0, "citations": [], "ef_yd": "20261210",
+        return {"success": True, "citation_count": 0, "citations": [], "ef_yd": page,
                 "_upstream_requests": 2,
                 "warnings": [f"law.go.kr에서 mst={mst}의 법령명은 '근로기준법'입니다(law_name='근기법')", "W2"]}
 
+    from lexlink.cache import get_cache
+    get_cache().invalidate()  # lawService answers are cached across cases
+    VerifyClient.ef_yd = drf
     monkeypatch.setattr(server_mod, "LawAPIClient", VerifyClient)
     monkeypatch.setattr(server_mod.get_resolver(), "resolve", lambda n: "근로기준법")
     monkeypatch.setattr(citation_mod, "extract_article_citations", fake_extract)
@@ -427,8 +437,157 @@ def test_tool_warns_when_drf_date_differs_and_drops_verified_name_warning(monkey
     fn = server_mod.create_server()._tool_manager.get_tool("article_citation").fn
     out = asyncio.run(fn(mst="286771", law_name="근기법", article=23))
     assert "_upstream_requests" not in out
-    assert out["warnings"] == [
-        "이 MST의 기본정보 시행일자는 20270610이고 law.go.kr 화면은 시행일 20261210 버전을 보여 줍니다. "
-        "인용은 화면에 보이는 20261210 버전(ef_yd)에서 읽었습니다",
-        "W2",
-    ]
+    note = (f"이 MST의 기본정보 시행일자는 {drf}이고 law.go.kr 화면은 시행일 {page} 버전을 보여 줍니다. "
+            f"인용은 화면에 보이는 {page} 버전(ef_yd)에서 읽었습니다")
+    if as_warning:
+        assert out["warnings"] == [note, "W2"] and "version_note" not in out
+    else:
+        assert out["warnings"] == ["W2"] and out["version_note"] == note
+
+
+# ------------------------------------------------------------ re-review: M-a, M-b, S-a, nits
+
+def _law_body(arts, extra_anchors=()):
+    """Body with the given {article: html} plus empty anchors for other existing articles."""
+    parts = [f'<a name="J{a}:0" id="J{a}:0"></a><div class="pgroup">{h}</div>' for a, h in arts.items()]
+    parts += [f'<a name="J{a}:0" id="J{a}:0"></a><p>x</p>' for a in extra_anchors]
+    return "".join(parts)
+
+
+def _decree(monkeypatch, ex, arts, article, name="근로기준법 시행령", extra=()):
+    Fake(page=_page(mst="292561", ef_yd="20261208", name=name),
+         body=_law_body(arts, extra)).install(monkeypatch)
+    out, _ = _run(ex, "292561", name, article)
+    return out
+
+
+L = _link
+
+
+@pytest.mark.unit
+def test_same_article_gaps_keep_the_parent_law(monkeypatch, ex):
+    art = ('<p>1. ' + L("sfon1", "법") + ' ' + L("sfon2", "제51조") + L("sfon3", "제2항") + ', '
+           + L("sfon2", "제51조의2") + L("sfon3", "제1항") + ', 같은 조 제2항 단서, 같은 조 제5항 단서, '
+           + L("sfon2", "제52조") + L("sfon3", "제1항") + ', 같은 조 제2항제1호 단서, '
+           + L("sfon2", "제55조") + L("sfon3", "제2항") + ' 단서, ' + L("sfon2", "제59조") + L("sfon3", "제1항")
+           + ' 또는 ' + L("sfon2", "제62조") + '에 따른 서면 합의로 변경되는 경우</p>')
+    out = _decree(monkeypatch, ex, {8: art}, 8)
+    assert {c["type"] for c in out["citations"]} == {"external"}
+    assert {c["target_law_name"] for c in out["citations"]} == {"근로기준법"}
+    assert [c["target_article"] for c in out["citations"]] == [51, 51, 52, 55, 59, 62]
+
+
+@pytest.mark.unit
+def test_buchik_of_an_amending_law_is_not_an_internal_article(monkeypatch, ex):
+    art = ('<p>14. ' + L("sfon1", "법") + ' ' + L("sfon2", "제116조") + '에 따른 과태료의 부과 및 징수</p>'
+           '<p>15. 법률 제6974호 근로기준법중개정법률 부칙 ' + L("sfon2", "제2조")
+           + '에 따른 특례 신고의 수리</p><p>15의2. ' + L("sfon2", "제23조의7") + L("sfon3", "제1항") + '</p>')
+    out = _decree(monkeypatch, ex, {59: art}, 59, extra=(2,))
+    got = [(c["type"], c.get("target_law_name"), c.get("target_article")) for c in out["citations"]]
+    assert got[1] == ("external", "법률 제6974호 근로기준법중개정법률 부칙", 2)
+    # 제23조의7 is missing from this fake body: reattributed to the 법 named before, with a warning
+    assert got[2] == ("external", "근로기준법", 23)
+    assert any("'제23조의7 제1항'(제23조의7)는 이 법령 본문에 없는 조문이라" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+def test_same_sentence_bare_article_missing_in_source_goes_to_parent(monkeypatch, ex):
+    art = ('<p>' + L("sfon1", "법") + ' ' + L("sfon2", "제61조") + '에 따른 높이 제한: 공동주택에 한정하여 '
+           + L("sfon2", "제86조") + L("sfon3", "제3항") + '에 따른 기준 및 ' + L("sfon2", "제9조") + '</p>')
+    # 제86조 does not exist in the decree body, 제9조 does
+    out = _decree(monkeypatch, ex, {11: art}, 11, extra=(9,))
+    got = [(c["type"], c.get("target_law_name"), c.get("target_article")) for c in out["citations"]]
+    assert got == [("external", "근로기준법", 61), ("external", "근로기준법", 86), ("internal", None, 9)]
+    assert any("'제86조 제3항'(제86조)는 이 법령 본문에 없는 조문이라" in w for w in out["warnings"])
+    assert any("'제9조'는 같은 문장에서 근로기준법 조문 뒤에 나오지만" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+def test_rule_family_from_body_definitions(monkeypatch, ex):
+    arts = {
+        1: '<p>이 규칙은 ' + L("sfon1", "「건축법」") + ' ' + L("sfon2", "제49조") + '와 '
+           + L("sfon1", "같은 법 시행령") + ' ' + L("sfon2", "제87조") + '에 따른 …</p>',
+        2: '<p>' + L("sfon1", "「건축법 시행령」") + '(이하 “영”이라 한다) ' + L("sfon2", "제91조의3") + '</p>'
+           '<p>' + L("sfon1", "「건축법」") + '(이하 "법"이라 한다)</p>',
+        3: '<p>① ' + L("sfon1", "영") + ' ' + L("sfon2", "제91조의3") + L("sfon3", "제2항")
+           + '에 따른 건축물 … ' + L("sfon1", "영 별표 1") + ' 제2호가목 … ' + L("sfon1", "법") + ' '
+           + L("sfon2", "제62조") + '</p>',
+    }
+    out = _decree(monkeypatch, ex, arts, 3, name="건축물의 설비기준 등에 관한 규칙")
+    got = [(c["type"], c.get("target_law_name"), c.get("target_article")) for c in out["citations"]]
+    assert got == [("external", "건축법 시행령", 91), ("external", "건축법 시행령", None),
+                   ("external", "건축법", 62)]
+    assert "warnings" not in out
+
+
+@pytest.mark.unit
+def test_family_map_rules():
+    fm = CitationExtractor.family_map
+    assert fm("근로기준법 시행령") == {"법": "근로기준법", "영": None, "규칙": "근로기준법 시행규칙"}
+    assert fm("근로기준법 시행규칙") == {"법": "근로기준법", "영": "근로기준법 시행령", "규칙": None}
+    assert fm("건축물의 설비기준 등에 관한 규칙") == {"규칙": None}
+    assert fm("근로기준법") == {"법": None}
+    body = '<p>「건축법」 및 같은 법 시행령(이하 “영”이라 한다)</p><p>「건축법」(이하 "법"이라 한다)</p>'
+    assert fm("건축물의 설비기준 등에 관한 규칙", body) == {
+        "규칙": None, "영": "건축법 시행령", "법": "건축법"}
+
+
+@pytest.mark.unit
+def test_unmapped_bare_word_warns(monkeypatch, ex):
+    art = '<p>' + L("sfon1", "영") + ' ' + L("sfon2", "제3조") + '</p>'
+    Fake(body=_law_body({11: art}, (3,))).install(monkeypatch)
+    out, _ = _run(ex, "288701", "건축법", 11)
+    assert any("단독 '영' 링크가 어느 법령인지" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+def test_internal_target_missing_without_family_warns(monkeypatch, ex):
+    art = '<p>수급인이 ' + L("sfon2", "제44조의4") + L("sfon3", "제6항") + '을 위반하여</p>'
+    Fake(page=_page(name="근로기준법"), body=_law_body({116: art})).install(monkeypatch)
+    out, _ = _run(ex, "288701", "근로기준법", 116)
+    assert out["citations"][0]["type"] == "internal"
+    assert any("본문에 없는 조문인데 내부 인용으로" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+def test_low_density_warning_only_when_the_article_misses_links(monkeypatch, ex):
+    arts = {i: "<p>모든 국민은 …</p>" for i in range(1, 21)}
+    arts[1] = '<p>' + L("sfon2", "제2조") + '</p>'
+    arts[10] = "<p>모든 국민은 인간으로서의 존엄과 가치를 가지며</p>"
+    Fake(page=_page(name="대한민국헌법"), body=_law_body(arts)).install(monkeypatch)
+    out, _ = _run(ex, "288701", "대한민국헌법", 10)
+    assert "warnings" not in out
+    arts[10] = "<p>제2조에 따라</p>"
+    Fake(page=_page(name="대한민국헌법"), body=_law_body(arts)).install(monkeypatch)
+    out, _ = _run(CitationExtractor(request_delay=0), "288701", "대한민국헌법", 10)
+    assert any("인용 링크가 1개뿐" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+def test_coverage_nits():
+    ex = CitationExtractor(request_delay=0)
+    # 민법 제290조 ②: "제280조 내지 제289조 및 제1항" is this article's own ①, not a miss
+    cov = ex.link_coverage('<p>' + L("sfon2", "제280조 내지 제289조") + ' 및 제1항의 규정은</p>')
+    assert cov["continuations"] == [] and cov["unlinked"] == []
+    # after 본문/단서: "같은 조 제4항 본문ㆍ제7항"
+    cov = ex.link_coverage('<p>' + L("sfon2", "제5조") + ' 같은 조 ' + L("sfon3", "제4항") + ' 본문ㆍ제7항</p>')
+    assert cov["continuations"] == ["제4항 …제7항"]
+
+
+@pytest.mark.unit
+def test_warning_examples_are_deduplicated(monkeypatch, ex):
+    art = "<p>제21조 및 제21조, 제21조에 따른</p>"
+    Fake(body=_law_body({11: art}, (21,))).install(monkeypatch)
+    out, _ = _run(ex, "288701", "건축법", 11)
+    (w,) = [w for w in out["warnings"] if "링크 없는 언급" in w]
+    assert "링크 없는 언급이 3개" in w and "예: 제21조)" in w
+
+
+@pytest.mark.unit
+def test_decree_own_word_is_labelled_i_yeong_and_naeji_range_expands():
+    ex = CitationExtractor(request_delay=0)
+    cits = ex.parse_citations('<p>' + L("sfon1", "영") + ' ' + L("sfon2", "제3조") + '</p>', "근로기준법 시행령")
+    assert (cits[0].target_text, cits[0].citation_type) == ("이 영", "internal")
+    cits = ex.consolidate_citations(ex.parse_citations(
+        '<p>' + L("sfon2", "제216조 내지 제219조") + '</p>', "민법"))
+    assert [c.target_article for c in cits] == [216, 217, 218, 219]

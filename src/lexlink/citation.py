@@ -52,6 +52,10 @@ class Citation:
     range_text: Optional[str] = None          # "제46조부터 제48조" when this article comes from a range
     range_note: Optional[str] = None          # why a range could not be listed completely
     range_end: Optional[Tuple[int, int]] = None  # (article, branch) of the range end (parsing aid)
+    block: int = 0                            # paragraph/item element the link sits in (parsing aid)
+    family: bool = False                      # a bare 법/영/규칙 link mapped to a related law (parsing aid)
+    buchik: bool = False                      # article of a 부칙, not of a main body (parsing aid)
+    after_family: Optional[str] = None        # related law named earlier in the same sentence (parsing aid)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -169,7 +173,7 @@ class CitationExtractor:
     # Regex patterns
     ARTICLE_PATTERN = re.compile(r'제(\d+)조(?:의(\d+))?')
     # "제46조부터 제48조" inside one link: law.go.kr links the whole range once
-    RANGE_PATTERN = re.compile(r'제(\d+)조(?:의(\d+))?\s*(?:부터|에서)\s*제(\d+)조(?:의(\d+))?')
+    RANGE_PATTERN = re.compile(r'제(\d+)조(?:의(\d+))?\s*(?:부터|에서|내지)\s*제(\d+)조(?:의(\d+))?')
     MAX_RANGE_EXPANSION = 200
     PARAGRAPH_PATTERN = re.compile(r'제(\d+)항')
     ITEM_PATTERN = re.compile(r'제(\d+)호')
@@ -194,9 +198,20 @@ class CitationExtractor:
     # Text cross-check (#83 review): mentions of 제N조 / 「법명」 in the article text vs. in its links
     MENTION_PATTERN = re.compile(r'제\d+조(?:의\d+)?|「[^」]+」')
     # "제1026조제1호 및 제2호": an item/paragraph listed right after a link, left without a link
-    CONTINUATION_PATTERN = re.compile(r'^\s*(?:,|및|또는|ㆍ|와|과)\s*(제\d+(?:항|호))')
+    CONTINUATION_PATTERN = re.compile(
+        r'^\s*(?:(?:본문|단서|전단|후단)\s*)?(?:,|및|또는|ㆍ|와|과)\s*(제\d+(항|호))')
     LOW_LINK_DENSITY = 0.2      # links per article below this: the version is barely linked
     # "「근로기준법」(이하 "법"이라 한다) 제2조": the alias note does not break the citation
+    FAMILY_WORD_PATTERN = re.compile(r'^(법|영|규칙)(?=\s|$)')
+    # 「X」(이하 "영"이라 한다) / 같은 법 시행령(이하 "영"이라 한다)
+    FAMILY_DEF_PATTERN = re.compile(
+        r'(?:「(?P<name>[^」]+)」|같은\s*법\s*(?P<same>시행령|시행규칙))\s*(?:\([^()]{0,30}\)\s*)?'
+        r'\(\s*이하\s*[“"‘\']?\s*(?P<word>법|영|규칙)\s*[”"’\']?\s*(?:이)?라\s*한다\s*\)')
+    # "같은 조 제2항 단서, 같은 조 제5항 단서, ": a list gap that keeps the external law
+    LIST_GAP_PATTERN = re.compile(
+        r'(?:\s|,|ㆍ|및|또는|와|과|부터|까지|같은\s*조|제\d+(?:항|호)(?:의\d+)?|[가-하]목|'
+        r'본문|단서|전단|후단|각\s*호\s*외의\s*부분|각\s*호|의)+')
+    SENTENCE_BREAK_PATTERN = re.compile(r'다\.|\.(?:\s|$)|(?:^|[\s(])이\s*(?:법|영|규칙|조)')
     ALIAS_GAP_PATTERN = re.compile(r'\(이하\s*[^()]{0,40}?(?:이라|라)\s*한다\)')
     # Gap between two article links that keeps them in one list, e.g. ", ",
     # " 및 ", "부터 ", "까지, ", "까지 및 "
@@ -216,6 +231,7 @@ class CitationExtractor:
         self.request_delay = request_delay
         self._view_cache: Dict[tuple, Tuple[float, Dict[str, str]]] = {}  # (MST, KST day) -> (time, page defaults)
         self._body_cache: "OrderedDict[tuple, Tuple[float, str]]" = OrderedDict()  # (lsiSeq, efYd) -> body
+        self._family_cache: Dict[tuple, Dict[str, Optional[str]]] = {}  # (lsiSeq, efYd, name) -> family
 
     # ------------------------------------------------------------------ fetching
 
@@ -345,6 +361,51 @@ class CitationExtractor:
             self._body_cache.popitem(last=False)
         return body
 
+    def _family_for(self, view: Dict[str, str], source_name: str, body: str) -> Dict[str, Optional[str]]:
+        key = (view.get("lsiSeq"), view.get("efYd"), source_name)
+        cached = self._family_cache.get(key)
+        if cached is None:
+            cached = self.family_map(source_name, body)
+            if len(self._family_cache) >= 16:
+                self._family_cache.clear()
+            self._family_cache[key] = cached
+        return cached
+
+    @staticmethod
+    def _check_internal_targets(citations: List[Citation], anchors: set,
+                                family: Dict[str, Optional[str]], article_display: str,
+                                warnings: List[str]) -> None:
+        """An internal citation must name an article of the source body. If it does not, it
+        is reattributed to the related law (법/영) named last before it in this article, when
+        there is one, and a warning says so either way (#83 review)."""
+        related = {v for v in family.values() if v}
+        last_related: Optional[str] = None
+        for c in citations:
+            if c.citation_type == "external" and c.target_law_name in related:
+                last_related = c.target_law_name
+                continue
+            if c.citation_type != "internal" or c.buchik or c.target_article is None:
+                continue
+            label = f"제{c.target_article}조" + (f"의{c.target_article_branch}" if c.target_article_branch else "")
+            if (c.target_article, c.target_article_branch or 0) in anchors:
+                if c.after_family:
+                    warnings.append(
+                        f"{article_display}의 '{c.target_text}'는 같은 문장에서 {c.after_family} 조문 뒤에 나오지만 "
+                        f"이 법령에도 {label}가 있어 내부 인용으로 두었습니다. {c.after_family}의 조문일 수도 있으니 "
+                        "조문 본문으로 확인하세요")
+                continue
+            target = c.after_family or last_related
+            if target:
+                c.citation_type = "external"
+                c.target_law_name = target
+                warnings.append(
+                    f"{article_display}의 '{c.target_text}'({label})는 이 법령 본문에 없는 조문이라 앞서 나온 "
+                    f"{target}의 조문으로 적었습니다(추정). 조문 본문으로 확인하세요")
+            else:
+                warnings.append(
+                    f"{article_display}의 '{c.target_text}'({label})는 이 법령 본문에 없는 조문인데 내부 인용으로 "
+                    "표시되어 있습니다. 다른 법령의 조문일 수 있으니 조문 본문으로 확인하세요")
+
     def link_coverage(self, html: str) -> Dict[str, Any]:
         """Compare 제N조 / 「법명」 mentions in the article text with those inside its links.
 
@@ -358,16 +419,21 @@ class CitationExtractor:
         for t in soup.select("ul.lawico01, span.bl, span.sfon, div.babl"):
             t.decompose()
         links = soup.find_all('a', class_=lambda x: x and 'link' in x and 'sfon' in x)
-        in_text = Counter(m.replace(" ", "") for m in self.MENTION_PATTERN.findall(soup.get_text(" ")))
-        in_links = Counter(m.replace(" ", "") for a in links
+        norm = lambda m: re.sub(r'\s+', ' ', m).strip()
+        in_text = Counter(norm(m) for m in self.MENTION_PATTERN.findall(soup.get_text(" ")))
+        in_links = Counter(norm(m) for a in links
                            for m in self.MENTION_PATTERN.findall(a.get_text(" ")))
         unlinked = list((in_text - in_links).elements())
         continuations = []
+        unit_of = {'sfon3': '항', 'sfon4': '호'}
         for a in links:
+            unit = next((unit_of[c] for c in a.get('class', []) if c in unit_of), None)
             nxt = a.next_sibling
-            if isinstance(nxt, NavigableString):
+            if unit and isinstance(nxt, NavigableString):
+                # "제1026조제1호 및 제2호", "같은 조 제4항 본문ㆍ제7항"; a 항 after an article link
+                # ("제280조 내지 제289조 및 제1항") is this article's own paragraph, not a miss
                 m = self.CONTINUATION_PATTERN.match(str(nxt))
-                if m:
+                if m and m.group(2) == unit:
                     continuations.append(f"{a.get_text(strip=True)} …{m.group(1)}")
         return {"mentions": sum(in_text.values()), "linked": sum(in_links.values()),
                 "unlinked": unlinked, "continuations": continuations}
@@ -386,7 +452,9 @@ class CitationExtractor:
     def parse_citations(
         self,
         html: str,
-        source_law_name: str
+        source_law_name: str,
+        family: Optional[Dict[str, Optional[str]]] = None,
+        warnings: Optional[List[str]] = None,
     ) -> List[Citation]:
         """
         Parse citation links from article HTML.
@@ -394,6 +462,9 @@ class CitationExtractor:
         Args:
             html: Article HTML content
             source_law_name: Name of the source law (for internal/external classification)
+            family: what a bare 법/영/규칙 link names (see ``family_map``; None = the source
+                itself). Default: from the source name alone.
+            warnings: list that receives parsing warnings (unmapped 법/영 links)
 
         Returns:
             List of parsed citations (not yet consolidated)
@@ -407,6 +478,9 @@ class CitationExtractor:
             class_=lambda x: x and 'link' in x and 'sfon' in x
         )
 
+        if family is None:
+            family = self.family_map(source_law_name)
+
         # Most recently named external law (「법명」), used to resolve "같은 법".
         last_named_law: Optional[str] = None
 
@@ -415,31 +489,40 @@ class CitationExtractor:
             if not citation:
                 continue
             citation.gap_before = self._gap_before(link)
+            block = link.find_parent(['p', 'li', 'td'])
+            citation.block = id(block if block is not None else link.parent)
+
+            if citation.link_class == 'sfon2':
+                self._mark_buchik(citation, source_law_name)
 
             if citation.link_class == 'sfon1':
                 text = citation.target_text
-                family_name = (self._family_law(source_law_name, text)
-                               if text in ('법', '영', '규칙') else None)
-                if family_name and not citation.gap_before.rstrip().endswith('같은'):
-                    # in a 시행령/시행규칙, "법" is the parent law and "영"/"규칙" its
-                    # 시행령/시행규칙 (#83 review): external, not "이 법"
+                word_m = self.FAMILY_WORD_PATTERN.match(text)
+                word = word_m.group(1) if word_m else None
+                prefix = citation.gap_before.rstrip()
+                if word and not prefix.endswith('같은') and family.get(word):
+                    # "법"/"영"/"규칙" (also "영 별표 1") naming a related law: the body's own
+                    # (이하 "영"이라 한다) definition or the 시행령/시행규칙 name rule (#83 review)
                     citation.citation_type = "external"
-                    citation.target_law_name = family_name
-                    last_named_law = family_name
-                elif text in ('법', '영', '규칙'):
-                    # "같은 [법]": the 같은/이 prefix is plain text before the link
-                    prefix = citation.gap_before.rstrip()
+                    citation.target_law_name = family[word]
+                    citation.family = True
+                    last_named_law = family[word]
+                elif word and text == word:
                     if prefix.endswith('같은'):
-                        text = '같은 법' + {'법': '', '영': ' 시행령', '규칙': ' 시행규칙'}[text]
-                    elif prefix.endswith('이') and text == '법':
-                        text = '이 법'
+                        text = '같은 법' + {'법': '', '영': ' 시행령', '규칙': ' 시행규칙'}[word]
                     else:
-                        text = '이 법'  # never report a law named "법"/"영"
+                        text = {'법': '이 법', '영': '이 영', '규칙': '이 규칙'}[word]
+                        if word not in family and warnings is not None:
+                            warnings.append(
+                                f"단독 '{word}' 링크가 어느 법령인지 본문 정의나 법령명으로 정하지 못해 "
+                                f"{source_law_name}(내부)로 두었습니다. 조문 본문으로 확인하세요")
                     citation.target_text = text
                     citation.citation_type = "internal"
                     citation.target_law_name = source_law_name
-                if family_name and citation.citation_type == "external":
+                if citation.family:
                     pass
+                elif '이 영' in text or '이 규칙' in text:
+                    last_named_law = None
                 elif self.LAW_NAME_PATTERN.search(text):
                     last_named_law = citation.target_law_name
                 elif '같은 법' in text and '이 법' not in text:
@@ -456,12 +539,12 @@ class CitationExtractor:
                 citations.append(citation)
                 citations.extend(self._expand_range(citation, include_end=True))
                 continue
-            if (citation.link_class == 'sfon2' and citation.gap_before.strip() == '부터'
+            if (citation.link_class == 'sfon2' and citation.gap_before.strip() in ('부터', '내지')
                     and citations and citations[-1].link_class == 'sfon2'
                     and citations[-1].target_article is not None):
                 # "제46조" + "부터" + "제48조" as two links: add what lies between
                 start = citations[-1]
-                citation.range_text = f"{start.target_text}부터 {citation.target_text}"
+                citation.range_text = f"{start.target_text}{citation.gap_before.strip()} {citation.target_text}"
                 start.range_text = citation.range_text
                 start.range_end = (citation.target_article or 0, citation.target_article_branch or 0)
                 citations.extend(self._expand_range(start, include_end=False))
@@ -510,16 +593,61 @@ class CitationExtractor:
             ))
         return clones
 
-    @staticmethod
-    def _family_law(source_law_name: str, word: str) -> Optional[str]:
-        """In a 시행령/시행규칙, the law a bare "법"/"영"/"규칙" link names; None when it is the
-        source itself or the source is not a 시행령/시행규칙."""
-        m = re.match(r'^(.*\S)\s*(시행령|시행규칙)$', (source_law_name or "").strip())
-        if not m:
-            return None
-        parent, kind = m.group(1), m.group(2)
-        target = {'법': parent, '영': f"{parent} 시행령", '규칙': f"{parent} 시행규칙"}[word]
-        return None if target.endswith(kind) else target
+    @classmethod
+    def family_map(cls, source_law_name: str, body: str = "") -> Dict[str, Optional[str]]:
+        """What a bare "법"/"영"/"규칙" link names in ``source_law_name``: a law name, or None
+        for the source itself. A word missing from the map is unknown.
+
+        The body's own definitions win (「건축법 시행령」(이하 "영"이라 한다), also "같은 법
+        시행령(이하 …)"); the name rule fills the rest: in "X 시행령" 법 = X and 규칙 = X 시행규칙,
+        in "X 시행규칙" 법 = X and 영 = X 시행령. The source's own word (법 for a 법률, 영 for a
+        …령, 규칙 for a …규칙/…규정) is the source itself."""
+        source = (source_law_name or "").strip()
+        m = re.match(r'^(.*\S)\s*(시행령|시행규칙)$', source)
+        if m:
+            parent, kind = m.group(1), m.group(2)
+            family: Dict[str, Optional[str]] = (
+                {'법': parent, '영': None, '규칙': f"{parent} 시행규칙"} if kind == '시행령'
+                else {'법': parent, '영': f"{parent} 시행령", '규칙': None})
+        elif re.search(r'(규칙|규정)$', source):
+            family = {'규칙': None}
+        elif source.endswith('령'):
+            family = {'영': None}
+        else:
+            family = {'법': None}
+        if body:
+            text = re.sub(r'\s+', ' ', unescape(re.sub(r'<[^>]+>', ' ', body)))
+            found: Dict[str, str] = {}
+            for d in cls.FAMILY_DEF_PATTERN.finditer(text):
+                word = d.group('word')
+                if word in found:
+                    continue
+                name = d.group('name')
+                if name is None:  # "같은 법 시행령": the law named just before it
+                    before = cls.LAW_NAME_PATTERN.findall(text[max(0, d.start() - 300):d.start()])
+                    if not before:
+                        continue
+                    name = f"{before[-1].strip()} {d.group('same')}"
+                name = name.strip()
+                found[word] = name
+            for word, name in found.items():
+                family[word] = None if _name_key(name) == _name_key(source) else name
+        return family
+
+    def _mark_buchik(self, citation: Citation, source_law_name: str) -> None:
+        """"법률 제6974호 근로기준법중개정법률 부칙 제2조": an article of a 부칙, never a main-body
+        article of the source. Another law's 부칙 is external."""
+        gap = citation.gap_before.rstrip()
+        if not gap.endswith('부칙'):
+            return
+        citation.buchik = True
+        m = re.search(r'(법률\s*제\d+호\s*[^,.()]*?)\s*부칙$', gap)
+        if m:
+            citation.citation_type = "external"
+            citation.target_law_name = re.sub(r'\s+', ' ', m.group(1)).strip() + " 부칙"
+        else:
+            citation.citation_type = "internal"
+            citation.target_law_name = f"{source_law_name} 부칙"
 
     @staticmethod
     def _gap_before(link) -> str:
@@ -618,7 +746,8 @@ class CitationExtractor:
 
         return citation
 
-    def consolidate_citations(self, citations: List[Citation]) -> List[Citation]:
+    def consolidate_citations(self, citations: List[Citation],
+                              warnings: Optional[List[str]] = None) -> List[Citation]:
         """
         Consolidate sequential citations into complete references.
 
@@ -639,9 +768,22 @@ class CitationExtractor:
         consolidated = []
         current_external_law = None
         current_internal_article_idx = None  # Index of last internal article citation
+        # (law, block) of the last bare 법/영 link naming a related law, while the sentence lasts
+        family_ctx: Optional[Tuple[str, int]] = None
 
         for citation in citations:
+            if family_ctx and (citation.block != family_ctx[1]
+                               or self.SENTENCE_BREAK_PATTERN.search(citation.gap_before)):
+                family_ctx = None
+            if citation.link_class == 'sfon2' and citation.buchik:
+                consolidated.append(citation)
+                if citation.citation_type == "external":
+                    current_external_law, current_internal_article_idx = citation.target_law_name, None
+                else:
+                    current_external_law, current_internal_article_idx = None, len(consolidated) - 1
+                continue
             if citation.link_class == 'sfon1':
+                family_ctx = (citation.target_law_name, citation.block) if citation.family else None
                 # New law reference - resets internal article tracking
                 current_internal_article_idx = None
                 if citation.citation_type == "external":
@@ -688,7 +830,8 @@ class CitationExtractor:
                         # "「법」 제14조와 제15조": a bare article joined by a
                         # connector belongs to the same external law
                         gap = citation.gap_before.strip()
-                        if gap and self.LIST_CONNECTOR_PATTERN.fullmatch(gap):
+                        if gap and (self.LIST_CONNECTOR_PATTERN.fullmatch(gap)
+                                    or self.LIST_GAP_PATTERN.fullmatch(gap)):
                             consolidated.append(Citation(
                                 target_text=citation.target_text,
                                 target_ref_id=citation.target_ref_id,
@@ -703,6 +846,13 @@ class CitationExtractor:
                             ))
                             continue
                         # Else: external law already has article, treat as new internal
+
+                if family_ctx and citation.target_article is not None:
+                    # a bare article in the same sentence after "법 제N조 …" in a subordinate
+                    # law: the source's own article or the related law's. _check_internal_targets
+                    # decides with the source body (#83 review); measured on 건축법 시행령, most
+                    # such articles are the 시행령's own (제110조의7 "… 제86조제3항제1호").
+                    citation.after_family = family_ctx[0]
 
                 # New internal article reference - breaks external law context
                 current_external_law = None
@@ -878,19 +1028,20 @@ class CitationExtractor:
 
         version = f"lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']}"
         body_links = body.count("fncLsLawPop")
-        body_articles = len(re.findall(r'id="J\d+:\d+"', body))
+        anchors = {(int(a), int(b)) for a, b in re.findall(r'id="J(\d+):(\d+)"', body)}
+        coverage = self.link_coverage(html)
+        missing = len(coverage["unlinked"]) + len(coverage["continuations"])
         if body_links == 0:
             warnings.append(
                 f"law.go.kr 본문({version})에 인용 링크가 하나도 없습니다. "
                 "이 버전에는 법제처가 링크를 달아 두지 않은 것으로 보이며, 0건은 인용이 없다는 뜻이 아닙니다")
-        elif body_links < self.LOW_LINK_DENSITY * body_articles:
+        elif body_links < self.LOW_LINK_DENSITY * len(anchors) and missing:
+            # only when this article really misses links (헌법: few links, none missing)
             warnings.append(
-                f"law.go.kr 본문({version})은 조문 {body_articles}개에 인용 링크가 {body_links}개뿐입니다. "
+                f"law.go.kr 본문({version})은 조문 {len(anchors)}개에 인용 링크가 {body_links}개뿐입니다. "
                 "이 버전(연혁·시행예정 등)은 링크가 거의 달려 있지 않아 인용 목록이 크게 빠질 수 있습니다")
-        coverage = self.link_coverage(html)
-        missing = len(coverage["unlinked"]) + len(coverage["continuations"])
         if missing:
-            examples = (coverage["unlinked"] + coverage["continuations"])[:5]
+            examples = list(dict.fromkeys(coverage["unlinked"] + coverage["continuations"]))[:5]
             warnings.append(
                 f"{article_display} 본문에 링크 없는 언급이 {missing}개 있습니다"
                 f"(조문·법령 언급 {coverage['mentions']}개 중 링크된 것 {coverage['linked']}개"
@@ -898,11 +1049,14 @@ class CitationExtractor:
                 + f"; 예: {', '.join(examples)}). 링크 없는 언급은 인용 목록에 없으므로 "
                 "0건·누락은 인용이 없다는 뜻이 아닙니다. 조문 본문으로 확인하세요")
 
-        # Step 3: Parse citations
-        raw_citations = self.parse_citations(html, source_name)
+        # Step 3: Parse citations; bare 법/영/규칙 links follow the body's own definitions
+        family = self._family_for(view, source_name, body)
+        raw_citations = self.parse_citations(html, source_name, family, warnings)
 
         # Step 4: Consolidate citations
-        consolidated = self.consolidate_citations(raw_citations)
+        consolidated = self.consolidate_citations(raw_citations, warnings)
+        self._check_internal_targets(consolidated, anchors, family, article_display, warnings)
+        warnings[:] = list(dict.fromkeys(warnings))
 
         # Step 5: Convert to dict format
         citation_dicts = [c.to_dict() for c in consolidated]

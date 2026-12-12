@@ -3208,9 +3208,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                   if not w.startswith(f"law.go.kr에서 mst={mst}의 법령명은")]
         drf_ef_yd, page_ef_yd = verify_info.get("ef_yd"), result.get("ef_yd")
         if drf_ef_yd and page_ef_yd and drf_ef_yd != page_ef_yd:
-            warnings.append(
-                f"이 MST의 기본정보 시행일자는 {drf_ef_yd}이고 law.go.kr 화면은 시행일 {page_ef_yd} 버전을 "
-                f"보여 줍니다. 인용은 화면에 보이는 {page_ef_yd} 버전(ef_yd)에서 읽었습니다")
+            note = (f"이 MST의 기본정보 시행일자는 {drf_ef_yd}이고 law.go.kr 화면은 시행일 {page_ef_yd} 버전을 "
+                    f"보여 줍니다. 인용은 화면에 보이는 {page_ef_yd} 버전(ef_yd)에서 읽었습니다")
+            today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y%m%d")
+            if page_ef_yd > today or drf_ef_yd <= today:
+                warnings.append(note)
+            else:
+                # the usual case: the page shows the version in force, DRF names a staged date
+                result["version_note"] = note
         if warnings or extractor_warnings:
             result["warnings"] = warnings + extractor_warnings
         else:
