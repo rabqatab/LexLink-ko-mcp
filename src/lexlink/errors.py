@@ -41,6 +41,9 @@ class ErrorCode:
     ARTICLE_NOT_FOUND = "ARTICLE_NOT_FOUND"
     """The requested article (jo) is not present in the upstream response."""
 
+    ARTICLE_UNIT_AMBIGUOUS = "ARTICLE_UNIT_AMBIGUOUS"
+    """A ho (호) was requested without hang but exists under several 항: pass hang."""
+
     NOT_FOUND = "NOT_FOUND"
     """law.go.kr answered HTTP 200 with '일치하는 …가 없습니다': the id does not
     exist or its body is not provided."""

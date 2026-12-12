@@ -13,6 +13,7 @@ All notable changes to LexLink are documented here in both English and Korean.
 - New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
 - New: after the fetch the requested unit must be the only one returned at each level (항 -> 호 -> 목; JSON and XML). Otherwise the result is `ARTICLE_NOT_FOUND` with a `unit {hang, ho, mok, missing_level, label}` field and a Korean+English message such as "민법 제840조에는 제9호에 해당하는 단위가 없습니다" instead of a silent `ok`. A successful response is unchanged. HTML is not checked.
 - Upstream may also ignore a valid `HANG`/`HO`/`MOK` (seen: a 목 under 항 ②-④; `eflawjosub` answering a 항 filter with a header-only unit). LexLink then selects the unit locally from the returned (or, once, re-fetched) article and returns `status: ok` with only that unit, `unit_filtered_locally: true` and a `notes` entry. `ARTICLE_NOT_FOUND` is only for a unit really absent from the article. An article with a single unnumbered 항 (or none, e.g. 민법 제750조) counts as 제1항, so `hang=1` works there. Also accepted: `"①항"`, `"제①항"`, `"나목."`.
+- `ho` without `hang` where that 호 exists under several 항 returns `ARTICLE_UNIT_AMBIGUOUS` ("제1호가 여러 항(②, ③)에 있습니다. hang을 지정하세요", `unit.candidate_hang_labels`) instead of a misleading not-found. 목 labels are matched exactly (`가` never picks `가의2`).
 - Fix: `mok` was percent-encoded twice (`%25EB%2582%2598`) and therefore ignored upstream; it is now encoded once.
 - Docstrings lead with the plain forms; the 6-digit codes stay accepted.
 
@@ -752,6 +753,7 @@ All notable changes to LexLink are documented here in both English and Korean.
 - 신규: `hang`은 `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`~`"㊿"`, `"000200"`, `ho`는 `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`, `mok`은 `"가"`, `"가목"`, `"가."`, `"(가)"`를 받는다. 전각 숫자도 처리한다. 잘못된 값, `jo` 없는 `hang`/`ho`/`mok`, `ho` 없는 `mok`은 업스트림 호출 전에 힌트와 함께 `VALIDATION_ERROR`다.
 - 신규: 가져온 뒤 각 단계(항 -> 호 -> 목)에서 요청한 단위 하나만 왔는지 확인한다(JSON·XML). 아니면 조용한 `ok` 대신 `ARTICLE_NOT_FOUND` + `unit {hang, ho, mok, missing_level, label}`와 "민법 제840조에는 제9호에 해당하는 단위가 없습니다" 같은 한국어·영어 메시지를 준다. 성공 응답은 그대로이고 HTML은 확인하지 않는다.
 - 업스트림은 올바른 `HANG`/`HO`/`MOK`도 무시할 수 있다(항 ②~④ 아래 목, `eflawjosub`가 항 조건에 조문 머리만 돌려주는 경우). 이때 LexLink는 돌려받은(또는 한 번 다시 읽은) 조문에서 요청 단위를 직접 골라 그 단위만 `status: ok`, `unit_filtered_locally: true`, `notes`와 함께 준다. `ARTICLE_NOT_FOUND`는 조문에 그 단위가 실제로 없을 때만이다. 항이 하나뿐인(번호 없는) 조문이나 항이 없는 조문(민법 제750조 등)은 제1항으로 보므로 `hang=1`이 통한다. `"①항"`, `"제①항"`, `"나목."`도 받는다.
+- `hang` 없이 `ho`만 줬는데 그 호가 여러 항에 있으면 "없음" 대신 `ARTICLE_UNIT_AMBIGUOUS`("제1호가 여러 항(②, ③)에 있습니다. hang을 지정하세요", `unit.candidate_hang_labels`)를 돌려준다. 목 라벨은 정확히 일치할 때만 고른다(`가`가 `가의2`를 고르지 않음).
 - 수정: `mok`이 두 번 퍼센트 인코딩(`%25EB%2582%2598`)되어 업스트림이 무시했다. 한 번만 인코딩한다.
 - docstring은 번호 그대로의 형식을 먼저 보이고, 6자리 코드도 계속 받는다.
 

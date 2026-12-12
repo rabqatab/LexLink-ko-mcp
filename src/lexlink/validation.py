@@ -529,6 +529,7 @@ def select_article_unit(raw_content: Optional[str], response_type: str,
         ("filtered", raw, None)    unit found in a wider body; raw = JSON narrowed to it
         ("unfiltered", None, None) unit found but the body is XML (not narrowed locally)
         ("missing", None, level)   level ("hang" | "ho" | "mok") is absent from the article
+        ("ambiguous", [항 labels], "ho")  the 호 exists under several 항 and no hang was given
     """
     if not (hang or ho or mok):
         return ("ok", None, None)
@@ -580,15 +581,21 @@ def select_article_unit(raw_content: Optional[str], response_type: str,
             hos = _as_list(holder.get("호"))
             for x in _matches(hos, ho, "호번호", "호가지번호"):
                 cands.append((u, h, x, len(hos)))
+        if len(cands) > 1 and not hang:
+            labels = []
+            for _u, h, _x, _n in cands:
+                lab = str((h or {}).get("항번호") or "").strip()
+                labels.append(lab or "(번호 없음)")
+            return ("ambiguous", labels, "ho")   # same 호 under several 항: caller must pass hang
         if len(cands) != 1:
-            return ("missing", None, "ho")   # absent, or ambiguous without hang
+            return ("missing", None, "ho")
         u, h, x, n = cands[0]
         narrowed = narrowed and n == 1
         sel = (u, h, x)
         if mok:
             moks = _as_list(x.get("목"))
             hit = [m for m in moks if isinstance(m, dict)
-                   and fold_fullwidth_digits(m.get("목번호")).strip().startswith(mok)]
+                   and fold_fullwidth_digits(m.get("목번호")).strip().rstrip(".").strip() == mok]
             if not hit:
                 return ("missing", None, "mok")
             narrowed = narrowed and len(moks) == 1

@@ -41,7 +41,9 @@ ART_34 = {"조문번호": "34", "조문내용": "제34조(합성)", "항": [
     {"항번호": "② ", "항내용": "  ② 둘째", "호": [
         {"호번호": "1. ", "호내용": "  1. 일호", "목": [{"목번호": "가. ", "목내용": "    가. 일가"}, {"목번호": "나. ", "목내용": "    나. 일나"}]},
         {"호번호": "2. ", "호내용": "  2. 이호"}]}]}
-ARTICLES = {"084000": ART_840, "000700": ART_7, "000200": ART_2, "075000": ART_750, "000900": ART_9, "003400": ART_34, "004000": ART_34}
+ART_17 = {"조문번호": "17", "조문내용": "제17조(합성)", "항": [
+    {"항번호": "② ", "항내용": "  ② a", "호": [_ho(1, "이일")]}, {"항번호": "③ ", "항내용": "  ③ b", "호": [_ho(1, "삼일")]}]}
+ARTICLES = {"001700": ART_17, "084000": ART_840, "000700": ART_7, "000200": ART_2, "075000": ART_750, "000900": ART_9, "003400": ART_34, "004000": ART_34}
 
 
 def _num(code):
@@ -204,7 +206,8 @@ def test_select_article_unit_states():
     assert select_article_unit(whole, "JSON", "000300", None, None)[2] == "hang"
     # ambiguous 호 without 항 is not guessed
     amb = _raw({"조문번호": "1", "항": [{"항번호": "① ", "호": _ho(1, "a")}, {"항번호": "② ", "호": _ho(1, "b")}]})
-    assert select_article_unit(amb, "JSON", None, "000100", None)[2] == "ho"
+    assert select_article_unit(amb, "JSON", None, "000100", None) == ("ambiguous", ["①", "②"], "ho")
+    assert select_article_unit(amb, "JSON", "000200", "000100", None)[0] == "filtered"
 
 
 @pytest.mark.unit
@@ -337,3 +340,23 @@ def test_article_without_hang_is_its_own_hang_1(tool):
     ok = tool("law_josub", id="001", jo="750", hang="①", type="JSON")
     assert ok["status"] == "ok"
     assert tool("law_josub", id="001", jo="750", hang=2, type="JSON")["error_code"] == "ARTICLE_NOT_FOUND"
+
+
+@pytest.mark.unit
+def test_ambiguous_ho_without_hang_has_its_own_error(tool):
+    out = tool("law_josub", id="001", jo="17", ho="1", type="JSON")
+    assert out["status"] == "error" and out["error_code"] == "ARTICLE_UNIT_AMBIGUOUS"
+    assert out["unit"]["candidate_hang_labels"] == ["②", "③"] and "(②, ③)" in out["message"]
+    assert "여러 항" in out["message"] and "hang을 지정" in out["message"]
+    assert out["unit"]["candidate_hang_labels"]
+    assert len(CALLS) == 1   # no re-read call
+
+
+@pytest.mark.unit
+def test_mok_label_matched_exactly():
+    art = {"조문번호": "1", "항": {"항번호": "① ", "호": {"호번호": "1. ", "목": [
+        {"목번호": "가의2. ", "목내용": "가의2 내용"}, {"목번호": "가. ", "목내용": "가 내용"}]}}}
+    st, raw, _ = select_article_unit(_raw(art), "JSON", "000100", "000100", "가")
+    assert st == "filtered" and "가 내용" in raw and "가의2" not in raw
+    only_branch = {"조문번호": "1", "항": {"항번호": "① ", "호": {"호번호": "1. ", "목": {"목번호": "가의2. ", "목내용": "x"}}}}
+    assert select_article_unit(_raw(only_branch), "JSON", "000100", "000100", "가")[2] == "mok"
