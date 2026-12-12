@@ -241,7 +241,7 @@ def test_hints_offer_id_only_for_id_tools_and_high_similarity(tools):
 
 def test_name_resolved_from(tools):
     assert tools("law_as_of")(law_name="주택법", as_of="20230101")["name_resolved_from"] == "official"
-    assert tools("law_as_of")(law_name="자본시장법", as_of="20250601")["name_resolved_from"] in ("abbreviation", "alias")
+    assert tools("law_as_of")(law_name="자본시장법", as_of="20250601")["name_resolved_from"] == "alias"
     assert tools("law_as_of")(law_name="001809", as_of="20230101")["name_resolved_from"] == "id"
     assert tools("law_as_of")(law_name="주택법", as_of="20230101")["name_match"] == "exact"
     assert tools("law_amendment_summary")(law_name="민법", date_from="20100101")["name_resolved_from"] == "official"
@@ -427,7 +427,7 @@ def test_shared_abbreviation_lookup_prefers_current_row(monkeypatch, tools):
     finally:
         BASE_ROWS.remove(NEW_RE)
     assert out["status"] == "ok", out
-    assert out["law"]["law_id"] == "012480" and out["name_resolved_from"] in ("abbreviation", "alias")
+    assert out["law"]["law_id"] == "012480" and out["name_resolved_from"] == "abbreviation"
 
 
 def test_zero_row_search_still_gives_name_candidates(tools):
@@ -480,3 +480,134 @@ def test_learning_is_thread_safe():
     for t in ts:
         t.join()
     assert r.resolve("부동산거래신고법") == NEW_RE["법령명한글"]
+
+
+# ------------------------------------------------------------------ #86: ID-call hint only for the same name; stable name_resolved_from
+
+REFUGEE_DECREE = [_row("011878", "난민법 시행령", "8301", "20250101", "20241201", "9401", "일부개정", "현행", "대통령령")]
+PARTS = [_row("013000", "소재ㆍ부품시험법", "8302", "20250101", "20241201", "9402", "일부개정", "현행")]
+
+
+class SimilarNameFake(NamedFake):
+    def get(self, endpoint, params, response_type="JSON"):
+        q = params.get("query")
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and q in ("민법 시행령", "소재부품시험법"):
+            BaseFake.calls.append((endpoint, dict(params)))
+            rows = [] if params.get("target") == "law" else (REFUGEE_DECREE if q == "민법 시행령" else PARTS)
+            raw = json.dumps({"LawSearch": {"totalCnt": str(len(rows)), "page": "1", "law": rows}}, ensure_ascii=False)
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+        return super().get(endpoint, params, response_type)
+
+
+@pytest.fixture
+def similar_tools(monkeypatch, tools):
+    monkeypatch.setattr(server_mod, "LawAPIClient", SimilarNameFake)
+    server = server_mod.create_server()
+    return lambda name: server._tool_manager.get_tool(name).fn
+
+
+def test_containing_name_gets_no_id_call_hint(similar_tools):
+    # 민법 시행령 does not exist; 난민법 시행령 only contains the name: show it as a candidate, never "call its ID"
+    for tool, kw in (("law_as_of", {"as_of": "20250601"}), ("law_info", {}), ("upcoming_changes", {})):
+        out = similar_tools(tool)(law_name="민법 시행령", **kw)
+        assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND", (tool, out)
+        assert out["candidates"] == [{"law_name": "난민법 시행령", "law_id": "011878", "law_type": "대통령령"}]
+        assert any(h.startswith("가장 가까운 후보") and "011878" in h for h in out["hints"])
+        assert not any("호출하세요" in h and "011878" in h for h in out["hints"]), (tool, out["hints"])
+
+
+def test_dot_only_difference_keeps_id_call_hint(similar_tools):
+    out = similar_tools("law_as_of")(law_name="소재부품시험법", as_of="20250601")
+    assert out["reason"] == "LAW_NOT_FOUND" and out["candidates"][0]["law_id"] == "013000"
+    assert any("그 법령이 맞으면 법령ID 013000로 호출하세요" in h for h in out["hints"])
+
+
+def test_same_law_name_spelling():
+    from lexlink.article_text import same_law_name_spelling
+    assert same_law_name_spelling("개인정보보호법", "개인정보 보호법")          # spacing only
+    assert same_law_name_spelling("소재·부품법", "소재ㆍ부품법")              # · vs ㆍ
+    assert same_law_name_spelling("소재부품법", "소재ㆍ부품법")               # dot dropped
+    assert same_law_name_spelling("「민법」", " 민 법 ")
+    assert not same_law_name_spelling("민법 시행령", "난민법 시행령")         # containment
+    assert not same_law_name_spelling("민법", "난민법")
+    assert not same_law_name_spelling("주택법", "주택법 시행령")              # candidate adds characters
+    assert not same_law_name_spelling("", "")
+
+
+def test_name_resolved_from_does_not_depend_on_learning(abbrev_tools):
+    from lexlink.resolver import get_resolver
+    cold = abbrev_tools("law_as_of")(law_name="성폭력처벌법", as_of="20250601")
+    get_resolver().learn_from_results(SEX)          # the alias is now learned (as after any search)
+    assert get_resolver().resolve("성폭력처벌법") == SEX_OFFICIAL
+    warm = abbrev_tools("law_as_of")(law_name="성폭력처벌법", as_of="20250601")
+    assert cold["status"] == warm["status"] == "ok"
+    assert cold["name_resolved_from"] == warm["name_resolved_from"] == "abbreviation"
+    assert any("법령약칭명" in c for c in warm["caveats"])
+    # a static seed alias stays "alias"
+    assert tools_alias_kind(abbrev_tools) == "alias"
+
+
+def tools_alias_kind(t):
+    return t("law_as_of")(law_name="자본시장법", as_of="20250601")["name_resolved_from"]
+
+
+def test_is_seed_alias():
+    from lexlink.resolver import LawNameResolver
+    r = LawNameResolver()
+    r.learn_from_results([{"법령명한글": "가상의 시험에 관한 법률", "법령약칭명": "가상시험법", "현행연혁코드": "현행"}])
+    assert r.resolve("가상시험법") == "가상의 시험에 관한 법률" and not r.is_seed_alias("가상시험법")
+    assert r.is_seed_alias("근기법") and r.is_seed_alias("근기법 시행령") and not r.is_seed_alias("없는법")
+
+
+# ------------------------------------------------------------------ quoting never changes the result; seed targets are real names
+
+@pytest.mark.parametrize("name", ["근기법", "「근기법」", "'근기법'", "“근기법”"])
+def test_quoted_seed_alias_resolves_like_unquoted(monkeypatch, tools, name):
+    labor = [_row("001872", "근로기준법", "8401", "20250101", "20241201", "9501", "일부개정", "현행")]
+
+    class LaborFake(NamedFake):
+        def get(self, endpoint, params, response_type="JSON"):
+            if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and params.get("query") in ("근기법", "근로기준법"):
+                BaseFake.calls.append((endpoint, dict(params)))
+                raw = json.dumps({"LawSearch": {"totalCnt": "1", "page": "1", "law": labor}}, ensure_ascii=False)
+                return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+            return super().get(endpoint, params, response_type)
+
+    monkeypatch.setattr(server_mod, "LawAPIClient", LaborFake)
+    BASE_ROWS.extend(labor)
+    try:
+        out = server_mod.create_server()._tool_manager.get_tool("law_as_of").fn(law_name=name, as_of="20250601")
+    finally:
+        BASE_ROWS.remove(labor[0])
+    assert out["status"] == "ok", out
+    assert out["law"]["law_name"] == "근로기준법" and out["name_resolved_from"] == "alias"
+
+
+# 법령명한글 of every SEED_ALIASES target, each found as an exact current name by lawSearch target=law
+# (live check 2026-12-13, sequential calls). A new or changed seed target must be added here only after
+# such a check: a stale target (e.g. the former AI기본법 "인공지능산업 육성 및 신뢰 기반 조성 등에 관한 법률")
+# silently never resolves.
+RECORDED_OFFICIAL_NAMES = {
+    "가사소송법", "개인정보 보호법", "건축법", "관세법", "국세기본법", "국토의 계획 및 이용에 관한 법률", "군형법",
+    "근로기준법", "대외무역법", "대한민국헌법", "도로교통법", "독점규제 및 공정거래에 관한 법률", "민법", "민사소송법",
+    "민사집행법", "법인세법", "병역법", "부동산 가격공시에 관한 법률", "부정경쟁방지 및 영업비밀보호에 관한 법률",
+    "산업안전보건법", "상가건물 임대차보호법", "상법", "소득세법", "식품위생법", "약관의 규제에 관한 법률", "약사법",
+    "여신전문금융업법", "외국환거래법", "의료법", "인공지능 발전과 신뢰 기반 조성 등에 관한 기본법",
+    "자본시장과 금융투자업에 관한 법률", "전기통신사업법", "전자금융거래법", "전자상거래 등에서의 소비자보호에 관한 법률",
+    "전자서명법", "정보통신망 이용촉진 및 정보보호 등에 관한 법률", "주택임대차보호법", "중대재해 처벌 등에 관한 법률",
+    "특정범죄 가중처벌 등에 관한 법률", "행정소송법", "행정절차법", "형법", "형사소송법", "화학물질관리법",
+    "화학물질의 등록 및 평가 등에 관한 법률", "환경정책기본법",
+}
+
+
+def test_every_seed_alias_target_is_a_recorded_official_name():
+    from lexlink.resolver import SEED_ALIASES
+    stale = sorted({f"{k} -> {v}" for k, v in SEED_ALIASES.items() if v not in RECORDED_OFFICIAL_NAMES})
+    assert not stale, f"seed targets not in the recorded official-name list: {stale}"
+    assert SEED_ALIASES["AI기본법"] == "인공지능 발전과 신뢰 기반 조성 등에 관한 기본법"
+
+
+def test_not_in_abbreviation_table_hint_ignores_middle_dot(similar_tools):
+    out = similar_tools("law_as_of")(law_name="소재부품시험법", as_of="20250601")
+    assert any("법령ID 013000로 호출하세요" in h for h in out["hints"])
+    assert not any("약칭표에 없습니다" in h for h in out["hints"])
