@@ -376,18 +376,18 @@ def test_m1_partial_name_match_is_never_verified():
     c = out["citations"][0]
     assert c["verdict"] == "ambiguous" and "name_partial" in c["reasons"]
     assert calls["cc"] == 0            # no 헌재 search for a law that may be the wrong one
-    # the same for a missing article in the wrongly resolved law (상법 -> 국가배상법)
-    nf = {"status": "error", "error_code": "ARTICLE_NOT_FOUND", "law_name": "국가배상법",
+    # since #78 law_as_of resolves names strictly, so ARTICLE_NOT_FOUND names the cited law
+    nf = {"status": "error", "error_code": "ARTICLE_NOT_FOUND", "law_name": "상법",
           "version": {"mst": "9", "effective_date": "20200101"}}
-    out, _ = _run([{"law_name": "상법", "article": 401}], nf, _body("국가배상법", {}))
-    assert out["citations"][0]["verdict"] == "ambiguous" and out["citations"][0]["reasons"] == ["name_partial"]
+    out, _ = _run([{"law_name": "상법", "article": 9999}], nf, _body("상법", {}))
+    assert out["citations"][0]["verdict"] == "not_found"
     # a deleted unit of a partially matched law is not reported as deleted either
     body = _body("가축보호법", _unit(15, "x", "제15조(x)", items=["1. 삭제 <2020.1.1>"]))
     out, _ = _run([{"law_name": "보호법", "article": 15, "item": 1}], _ok("가축보호법", name_match="partial"), body)
     assert out["citations"][0]["verdict"] == "ambiguous"
-    # a registered abbreviation is fine
+    # a registered abbreviation is fine (law_as_of: exact, name_resolved_from alias)
     body = _body("근로기준법", _unit(2, "정의", "제2조(정의) ..."))
-    out, _ = _run([{"law_name": "근기법", "article": 2}], _ok("근로기준법", name_match="partial"), body)
+    out, _ = _run([{"law_name": "근기법", "article": 2}], _ok("근로기준법", name_resolved_from="alias"), body)
     assert out["citations"][0]["verdict"] == "verified"
     # law_id with a different law_name: law_name_mismatch
     out, _ = _run([{"law_id": "1", "law_name": "형법", "article": 840}], _ok("민법"), MINBEOP_840)

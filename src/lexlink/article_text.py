@@ -51,6 +51,9 @@ __all__ = [
     "extract_article_text",
     "law_rows",
     "select_law_rows",
+    "normalize_law_name",
+    "law_name_match_kind",
+    "closest_law_candidates",
     "pick_current_version",
     "dedupe_versions",
     "revision_record",
@@ -470,29 +473,77 @@ def _squash(name: str) -> str:
     return re.sub(r"\s+", "", name or "")
 
 
-def select_law_rows(rows: Iterable[dict], law_name: str) -> list[dict]:
+_LAW_NAME_STRIP = re.compile(r"[\s「」『』\"'“”‘’]+")
+_MIDDLE_DOTS = str.maketrans({"·": "ㆍ", "・": "ㆍ", "‧": "ㆍ", "∙": "ㆍ"})
+
+
+def normalize_law_name(name: Any) -> str:
+    """Comparison key for a law name: whitespace-insensitive, any middle dot → ㆍ (U+318D),
+    「」『』 and straight/curly quotes removed."""
+    return _LAW_NAME_STRIP.sub("", str(name or "").translate(_MIDDLE_DOTS))
+
+
+def law_name_match_kind(rows: Iterable[dict], law_name: str) -> Optional[str]:
+    """How ``law_name`` matches the search rows: ``"exact"`` (a 법령명한글 equals it after
+    :func:`normalize_law_name`), ``"abbreviation"`` (a 법령약칭명 equals it), else ``None``.
+    Name containment is deliberately not a match."""
+    target = normalize_law_name(law_name)
+    if not target:
+        return None
+    rows = [r for r in rows if isinstance(r, dict)]
+    if any(normalize_law_name(r.get("법령명한글")) == target for r in rows):
+        return "exact"
+    if any(normalize_law_name(r.get("법령약칭명")) == target for r in rows):
+        return "abbreviation"
+    return None
+
+
+def closest_law_candidates(rows: Iterable[dict], law_name: str, limit: int = 3) -> list[dict]:
+    """The ``limit`` distinct (법령ID, 법령명한글) rows whose names look most like ``law_name``."""
+    import difflib
+    target = normalize_law_name(law_name)
+    seen: dict = {}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("법령명한글"):
+            continue
+        key = (r.get("법령ID", ""), r["법령명한글"])
+        if key in seen:
+            continue
+        n = normalize_law_name(r["법령명한글"])
+        score = difflib.SequenceMatcher(None, target, n).ratio() + (0.5 if target and (target in n or n in target) else 0)
+        seen[key] = (score, {"law_name": r["법령명한글"], "law_id": r.get("법령ID", ""),
+                             "law_type": r.get("법령구분명", "")})
+    return [v[1] for v in sorted(seen.values(), key=lambda v: -v[0])[:limit]]
+
+
+def select_law_rows(rows: Iterable[dict], law_name: str, strict: bool = False) -> list[dict]:
     """Return the rows belonging to the single law that best matches ``law_name``.
 
-    Preference: exact ``법령명한글`` match → name containment; within the match
-    set 법률 beats 시행령/시행규칙 unless the user named the 시행령/시행규칙
-    themselves. All rows (every 연혁/현행/시행예정 version) of the chosen
-    ``법령ID`` are returned, newest 공포일자 first.
+    Preference: exact ``법령명한글`` match (normalized, see :func:`normalize_law_name`) →
+    name containment → exact 법령약칭명; within the match set 법률 beats 시행령/시행규칙
+    unless the user named the 시행령/시행규칙 themselves. All rows (every
+    연혁/현행/시행예정 version) of the chosen ``법령ID`` are returned, newest 공포일자 first.
+
+    ``strict=True`` drops the containment step (exact name, then exact 법령약칭명) and returns
+    ``[]`` when neither matches, so a caller never silently continues with another law.
     """
     rows = [r for r in rows if isinstance(r, dict)]
     if not rows:
         return []
-    target = _squash(law_name)
+    target = normalize_law_name(law_name)
     wants_sub = target.endswith(("시행령", "시행규칙", "규칙", "령"))
 
-    exact = [r for r in rows if _squash(r.get("법령명한글", "")) == target]
+    exact = [r for r in rows if normalize_law_name(r.get("법령명한글", "")) == target]
+    if not exact and not strict:
+        exact = [r for r in rows if target and (target in normalize_law_name(r.get("법령명한글", "")) or normalize_law_name(r.get("법령명한글", "")) in target)]
     if not exact:
-        exact = [r for r in rows if target and (target in _squash(r.get("법령명한글", "")) or _squash(r.get("법령명한글", "")) in target)]
-    if not exact:
-        exact = [r for r in rows if _squash(r.get("법령약칭명", "")) == target]
+        exact = [r for r in rows if normalize_law_name(r.get("법령약칭명", "")) == target]
+    if strict and not exact:
+        return []
     pool = exact or rows
 
     def rank(row: dict) -> tuple:
-        name = _squash(row.get("법령명한글", ""))
+        name = normalize_law_name(row.get("법령명한글", ""))
         kind = row.get("법령구분명", "")
         is_statute = 0 if kind == "법률" else 1
         if wants_sub:
@@ -504,7 +555,7 @@ def select_law_rows(rows: Iterable[dict], law_name: str) -> list[dict]:
     if law_id:
         chosen = [r for r in rows if r.get("법령ID") == law_id]
     else:
-        chosen = [r for r in rows if _squash(r.get("법령명한글", "")) == _squash(best.get("법령명한글", ""))]
+        chosen = [r for r in rows if normalize_law_name(r.get("법령명한글", "")) == normalize_law_name(best.get("법령명한글", ""))]
     return sorted(chosen, key=_version_sort_key, reverse=True)
 
 

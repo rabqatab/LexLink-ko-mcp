@@ -1,6 +1,6 @@
 # AGENTS.md
 
-LexLink is a Model Context Protocol (MCP) server over the Korean National Law Information API (law.go.kr DRF). It exposes 68 tools, 9 prompts and 2 resources. Version: v2.2.0 plus the Unreleased section of CHANGELOG.md (`__version__` is read from package metadata and reported as MCP `serverInfo.version`).
+LexLink is a Model Context Protocol (MCP) server over the Korean National Law Information API (law.go.kr DRF). It exposes 70 tools, 9 prompts and 2 resources. Version: v2.2.0 plus the Unreleased section of CHANGELOG.md (`__version__` is read from package metadata and reported as MCP `serverInfo.version`).
 
 Do not trust counts or lists in docs, including this file. Generate them from the server:
 

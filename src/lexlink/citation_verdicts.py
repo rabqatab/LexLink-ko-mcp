@@ -880,10 +880,8 @@ def _judge_statute(si, d, ctx) -> dict:
                 return _unverif_result([], unverifiable_reason(body) if body.get("status") == "error" else "upstream_error",
                                        body if body.get("status") == "error" else None,
                                        "조문 없음 응답의 본문을 해석하지 못했습니다(빈 응답 등).", checks)
-            if not si["law_id"] and not _name_matches(si["law_name"], law_name, ctx["resolve_alias"]):
-                checks["law"]["name_match"] = "partial"
-                return {"verdict": "ambiguous", "reasons": ["name_partial"], "checks": checks,
-                        "source_text": None, "source_url": None}
+            # law_as_of resolves names strictly (#78: exact name, 법령약칭명 or registered alias, else
+            # LAW_NOT_FOUND), so the law named in ARTICLE_NOT_FOUND is the cited law
             return {"verdict": "not_found", "reasons": ["article_not_found"], "checks": checks,
                     "source_text": None, "source_url": law_page_url(law_name)}
         if code == ErrorCode.VALIDATION_ERROR and r.get("reason") == "LAW_NOT_FOUND":
@@ -905,9 +903,12 @@ def _judge_statute(si, d, ctx) -> dict:
             flags.add("mismatch")
             _add(reasons, "law_name_mismatch")
             checks["law"]["quoted_name"] = si["law_name"]
-    elif not _name_matches(si["law_name"], law_name, ctx["resolve_alias"], r.get("name_match")):
+    elif r.get("name_match") not in ("exact", "id"):
+        # guard only: since #78 law_as_of answers exact/id or LAW_NOT_FOUND, never a partial match
         name_partial = True
         _add(reasons, "name_partial")
+    if r.get("name_resolved_from"):
+        checks["law"]["name_resolved_from"] = r["name_resolved_from"]
     if r.get("same_name_predecessor"):
         _add(reasons, "predecessor")
         checks["law"]["predecessor"] = {k: r["same_name_predecessor"].get(k) for k in ("law_id", "replaced_law_id", "law_name")}
