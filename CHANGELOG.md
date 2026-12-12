@@ -8,6 +8,16 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### MCP 2026-07-28 support: `mcp` 2.3 (phase 1)
+- Dependency: `mcp>=2.3,<2.4` (was `>=1.26.0,<1.27`). The SDK now pulls in `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`; `python-dotenv`, `pydantic-settings` and `httpx-sse` are no longer installed. LexLink's own `httpx` use is unchanged.
+- One `/mcp` endpoint serves both protocol eras (the SDK routes on `MCP-Protocol-Version`): 2025-11-25 and older keep `initialize` + `Mcp-Session-Id` exactly as before (LexAgent's TS SDK 1.32.2 is unaffected); 2026-07-28 clients use sessionless single POSTs (`server/discover`, `Mcp-Method`/`Mcp-Name` headers checked against the body -> `400 -32020` on mismatch, `GET`/`DELETE` -> `405`). stdio is dual-era too.
+- Listed surface unchanged: every tool name, schema, description, annotation and `_meta["lexlink/policy"]`, the prompts, resources and templates, `serverInfo` and the instructions are identical over the 2025-11-25 wire (`tests/test_surface_snapshot.py` against 965c068). Only `initialize.capabilities.experimental: {}` is no longer sent. 2026-07-28 results add the protocol's envelope fields (`resultType`, `ttlMs`/`cacheScope`, `_meta["io.modelcontextprotocol/serverInfo"]`). `subscriptions/listen` is not served (LexLink never sends change events), so the capabilities say `listChanged: false` in both eras.
+- The four 1.26 SDK monkeypatches are replaced by one `ServerMiddleware` (`_helpers.LexLinkRequestMiddleware`) that runs in both eras and on stdio: per-request `X-LexLink-OC` for `tools/call`/`resources/read`/`prompts/get`, `result._meta["lexlink/upstream_calls"]`, the caller's OC masked in results and in JSON-RPC errors. The SDK runs sync tools in worker threads itself. SDK log records (2.x logs `str(exc)` of failed tools) get an OC-masking filter.
+- Request log: the upstream count is handed over per HTTP request (not per session id + JSON-RPC id), so sessionless requests are counted; `client_name`/`client_version` also come from `params._meta["io.modelcontextprotocol/clientInfo"]`; new `protocol_version` field (from the header); `server/discover` and `subscriptions/listen` are known methods.
+- Sessions: 2026-07-28 requests bypass session binding (no reservation, no `503 too_many_sessions`, no session 404; an `Mcp-Session-Id` on them is ignored); SSE never bypasses. The SDK's own idle timer and session cap are disabled, so `LEXLINK_SESSION_IDLE_TTL_SEC` and `LEXLINK_MAX_SESSIONS` stay the only ones. The `session_not_found` 404 body is now recognised by content (the 2.x SDK sends `"id": null`).
+- New `LEXLINK_MAX_REQUEST_BODY_BYTES` (default 8 MiB, same as mcp-gateway's limit): mcp 2.x answers larger bodies with 413 (1.26 had no limit).
+- `lexlink://law/{name}`: the SDK percent-decodes the template value once; LexLink no longer decodes it a second time, and the not-found body no longer has `decoded_from`.
+
 #### Ops-log follow-ups (issue #58)
 - Wrong 6-digit `jo` (`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): when the decoded article is missing and a conservative alternative reading exists in the same law (e.g. `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`), the `ARTICLE_NOT_FOUND` error gains a hint "뜻한 조문이 제568조라면 jo=\"056800\" 또는 jo=\"568\"" and `suggested_jo`. One extra upstream call, only on this error path, and only when the caller passed a bare 6-digit string. Lookups are never changed.
 - Request log: `tools/call` rows add value-free result summaries when present: `result_total`, `result_rows`, `warning_codes`, `note_codes`, `search_scope`, `search_defaulted`, `query_routed_to_nb`, plus `gateway_request_id` from a valid `X-Request-Id` header. No query text, argument values, OC or tokens.
@@ -738,6 +748,16 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### MCP 2026-07-28 지원: `mcp` 2.3 (1단계)
+- 의존성: `mcp>=2.3,<2.4`(이전 `>=1.26.0,<1.27`). SDK가 `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`를 함께 설치하고 `python-dotenv`, `pydantic-settings`, `httpx-sse`는 더 이상 설치되지 않습니다. LexLink 자체의 `httpx` 사용은 그대로입니다.
+- `/mcp` 하나가 두 프로토콜 세대를 모두 받습니다(SDK가 `MCP-Protocol-Version`으로 분기). 2025-11-25 이하는 지금처럼 `initialize` + `Mcp-Session-Id`(LexAgent의 TS SDK 1.32.2는 영향 없음), 2026-07-28 클라이언트는 세션 없는 단일 POST(`server/discover`, `Mcp-Method`/`Mcp-Name` 헤더를 본문과 대조해 다르면 `400 -32020`, `GET`/`DELETE`는 `405`). stdio도 두 세대를 모두 받습니다.
+- 목록 표면은 그대로입니다. 도구 이름·스키마·설명·annotations·`_meta["lexlink/policy"]`, 프롬프트·리소스·템플릿, `serverInfo`, instructions가 2025-11-25 전송에서 965c068과 같습니다(`tests/test_surface_snapshot.py`). `initialize.capabilities.experimental: {}`만 더 이상 보내지 않습니다. 2026-07-28 결과에는 프로토콜 봉투 필드(`resultType`, `ttlMs`/`cacheScope`, `_meta["io.modelcontextprotocol/serverInfo"]`)가 붙습니다. LexLink는 변경 알림을 보내지 않으므로 `subscriptions/listen`을 제공하지 않고, 두 세대 모두 capabilities가 `listChanged: false`입니다.
+- 1.26용 SDK 몽키패치 4개를 `ServerMiddleware` 하나(`_helpers.LexLinkRequestMiddleware`)로 바꿨습니다. 두 세대와 stdio에서 모두 동작합니다: `tools/call`/`resources/read`/`prompts/get`의 요청별 `X-LexLink-OC`, `result._meta["lexlink/upstream_calls"]`, 결과와 JSON-RPC 오류 안의 호출자 OC 마스킹. 동기 도구는 SDK가 직접 워커 스레드에서 실행합니다. SDK 로그(2.x는 실패한 도구의 `str(exc)`를 기록)에는 OC 마스킹 필터를 붙였습니다.
+- 요청 로그: 업스트림 호출 수를 세션 id + JSON-RPC id가 아니라 HTTP 요청 단위로 넘기므로 세션 없는 요청도 셉니다. `client_name`/`client_version`은 `params._meta["io.modelcontextprotocol/clientInfo"]`에서도 읽고, `protocol_version` 필드(헤더 값)를 추가했으며, `server/discover`와 `subscriptions/listen`을 알려진 메서드로 기록합니다.
+- 세션: 2026-07-28 요청은 세션 바인딩을 거치지 않습니다(슬롯 예약 없음, `503 too_many_sessions` 없음, 세션 404 없음, 붙어 온 `Mcp-Session-Id`는 무시). SSE는 우회하지 않습니다. SDK 자체의 유휴 타이머와 세션 상한은 껐으므로 `LEXLINK_SESSION_IDLE_TTL_SEC`와 `LEXLINK_MAX_SESSIONS`만 적용됩니다. `session_not_found` 404 본문 교체는 바이트가 아니라 내용으로 판별합니다(2.x SDK는 `"id": null`).
+- 새 `LEXLINK_MAX_REQUEST_BODY_BYTES`(기본 8 MiB, mcp-gateway 상한과 같음): mcp 2.x는 더 큰 본문에 413을 돌려줍니다(1.26은 제한 없음).
+- `lexlink://law/{name}`: SDK가 템플릿 값을 한 번 퍼센트 디코딩하므로 LexLink는 다시 디코딩하지 않고, 찾지 못함 응답에 `decoded_from`이 더 이상 없습니다.
 
 #### 운영 로그 후속 (이슈 #58)
 - 잘못된 6자리 `jo`(`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): 해석한 조문이 없고 같은 법령에 보수적 대안 해석이 존재하면(예: `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`) `ARTICLE_NOT_FOUND` 오류에 "제568조를 와 `suggested_jo`가 붙습니다. 호출자가 6자리 숫자 문자열을 그대로 넘긴 경우의 이 오류 경로에서만 업스트림 호출이 1회 늘며, 조회 자체는 바뀌지 않습니다.
