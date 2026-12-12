@@ -9,6 +9,7 @@ All tools default to JSON format. XML and HTML are also supported.
 
 import asyncio
 import datetime
+import difflib
 import json
 import logging
 import os
@@ -4248,6 +4249,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from .article_text import (
         ArticleNotFoundError, VersionNotFoundError, normalize_article, article_label,
         extract_article, law_rows, select_law_rows, pick_current_version,
+        normalize_law_name, law_name_match_kind, closest_law_candidates,
         dedupe_versions, revision_record, previous_version, parse_article_history,
         end_of_current_year, strip_html, compact_delegation_tree,
     )
@@ -4379,6 +4381,21 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     HISTORY_MAX_PAGES = 30  # safety cap: 100 rows/page
 
+    def _search_body_valid(result: dict, response_type: str) -> bool:
+        """True when a search body is a readable list payload (a root object with totalCnt)."""
+        raw = result.get("raw_content") if isinstance(result, dict) else None
+        if not raw:
+            ranked = result.get("ranked_data") if isinstance(result, dict) else None
+            return isinstance(ranked, dict)
+        if str(response_type).upper() == "XML":
+            return "<totalCnt>" in raw
+        try:
+            jd = json.loads(raw)
+        except ValueError:
+            return False
+        root = next(iter(jd.values())) if isinstance(jd, dict) and jd else None
+        return isinstance(root, dict) and "totalCnt" in root
+
     def _upstream_failure_response(law_name: str, failure: dict) -> dict:
         return create_error_response(
             error_code=failure["error_code"],
@@ -4393,11 +4410,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               need_history: bool = False, law_id: str = "",
                               include_repealed: bool = False,
                               max_pages: int = HISTORY_MAX_PAGES,
-                              exact_retry: bool = False) -> dict:
+                              exact_retry: bool = False, use_law_cache: bool = False) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
-        Step 1: eflaw search by name → rows for the best-matching 법령ID
-                (exact 법령명한글, 법률 preferred unless the user named a 시행령/시행규칙).
+        include_repealed: also look for laws with no 현행 row (retries with nw=1,2,3 and page 2).
+
+        Step 1: eflaw search by name → rows for the 법령ID whose 법령명한글 equals the name
+                (normalized; 법률 preferred unless the user named a 시행령/시행규칙). The search
+                is capped at 100 rows (연혁 included), so when the first page is full and has
+                no exact row it is retried for 현행 laws only (nw=3). A 법령약칭명 match is
+                accepted with a warning. Anything else returns a LAW_NOT_FOUND error with the
+                closest names (never a containment match).
         Step 2 (need_history): eflaw search filtered by LID (paged, nw=1,2,3: JSON
                 returns only the 현행 row without it) → every 연혁/현행/시행예정 row
                 of that law, de-duplicated by MST.
@@ -4405,29 +4428,68 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         An upstream failure returns the error response itself (``status == "error"``)
         so callers can pass it on instead of reporting "법령을 찾을 수 없습니다".
         """
+        if use_law_cache and need_history and not law_id and law_name:
+            # (opt-in: the cached path skips the name search, so it lacks same_name_laws; callers that
+            # report same-name laws, e.g. law_as_of, do not use it)
+            # seeded / learned 법령명→법령ID cache (only entries that carry a 법령구분 = verified against
+            # law.go.kr): an exact official name needs no name search. The result must name the same law,
+            # otherwise (stale id) fall through to the search below.
+            want_name = normalize_law_name(_clean_law_name(law_name))
+            with _law_cache_lock:
+                hit = next((e for e in _law_cache.values()
+                            if e.get("type") and e.get("id") and normalize_law_name(e.get("full_name")) == want_name), None)
+            if hit:
+                cached = _resolve_law_versions("", resolved_oc, response_type, need_history=True,
+                                               law_id=str(hit["id"]), include_repealed=include_repealed,
+                                               max_pages=max_pages)
+                if (cached.get("status") != "error" and cached.get("versions")
+                        and normalize_law_name(cached.get("law_name")) == want_name):
+                    cached["from_law_cache"] = True
+                    cached["name_resolved_from"] = "official"
+                    return cached
         if law_id:
             rows: list = []
+            name_warnings: list = []
+            kind = "id"
             head: dict = {"법령ID": law_id}
         else:
             rows = []
             searched_rows: list = []
-            target_name = re.sub(r"\s+", "", law_name)
+            name_warnings: list = []
+            # quote marks / 「」 are never part of a name: strip them from the query (a clean name is unchanged)
+            query_name = _clean_law_name(law_name) or law_name
             # include_repealed: a repealed law has no 현행 row, so the default (current-only)
             # name search cannot see it; retry once with nw=1,2,3 unless an exact name matched.
-            # exact_retry: the default search returns 연혁 rows too and can be filled by a longer name
-            # (공영주택법 ahead of 주택법); nw=3 (현행 only) then has the exact row.
-            # (an alias such as 자통법 never equals an official name: no retry for those)
+            # The name search returns 연혁 rows too and is capped at 100 rows, so when that page is
+            # full and holds no exact name (주택법 → 공영주택법, 상법 → 국가배상법), look at 현행
+            # laws only (nw=3: a handful of rows) and, for include_repealed, the next page.
+            # exact_retry=True (law_info/upcoming_changes) retries nw=3 even when page 1 was not full.
+            # when: "first" | "not_full" = legacy repeat for repealed laws, skipped when page 1 was
+            # full (law.go.kr then returns the very same 100 rows with nw=1,2,3) |
+            # "full" = only when the previous page was truncated (nothing more to find otherwise) |
+            # "first_full" = only when the first search's page 1 was truncated (page 2 exists).
+            exact_retry_requested = exact_retry
             if exact_retry and get_resolver().resolve(law_name) != law_name:
-                exact_retry = False
-            variants = [{}] + ([{"nw": "3"}] if exact_retry else []) + ([{"nw": "1,2,3"}] if include_repealed else [])
-            first = None
-            for extra in variants:
+                exact_retry = False  # an alias never equals an official name: no unconditional retry for it
+            stages: list = [({}, "first")]
+            if include_repealed:
+                stages.append(({"nw": "1,2,3"}, "not_full"))
+            stages += [({"nw": "3"}, "always" if exact_retry else "full")]
+            if include_repealed:
+                stages.append(({"nw": "1,2,3", "page": 2}, "first_full"))
+            last_full = False
+            first_full = False
+            kind = None
+            for extra, when in stages:
+                if (when == "full" and not last_full) or (when == "not_full" and last_full) \
+                        or (when == "first_full" and not first_full):
+                    continue
                 search_params = {
                     "oc": resolved_oc, "target": "eflaw", "type": response_type,
-                    "query": law_name, "display": 100, "page": 1, **extra,
+                    "query": query_name, "display": 100, "page": 1, **extra,
                 }
                 search_result = run_search(
-                    get_client=_get_client, target="eflaw", query=law_name,
+                    get_client=_get_client, target="eflaw", query=query_name,
                     snake_params=search_params, response_type=response_type, display=100,
                     ranking_field="법령명한글", list_type="law",
                     over_fetch_key="numOfRows",
@@ -4435,20 +4497,53 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 err = _result_error(search_result, "eflaw 법령 검색")
                 if err:
                     return _upstream_failure_response(law_name, err)
-                searched_rows = law_rows(search_result)
-                rows = select_law_rows(searched_rows, law_name)
-                if first is None:
-                    first = (searched_rows, rows)
-                if any(re.sub(r"\s+", "", r.get("법령명한글", "")) == target_name for r in rows):
+                stage_rows = law_rows(search_result)
+                if not stage_rows and not _search_body_valid(search_result, response_type):
+                    # an empty/{}/truncated body is an upstream failure, never "law not found"
+                    return _upstream_failure_response(law_name, {"source": "eflaw 법령 검색 (응답 해석 불가)",
+                                                                 "error_code": ErrorCode.UPSTREAM_ERROR})
+                _, stage_total = _items_from_result(search_result, response_type)
+                last_full = len(stage_rows) >= 100 or stage_total > len(stage_rows)
+                if when == "first":
+                    first_full = last_full
+                searched_rows = searched_rows + stage_rows
+                if law_name_match_kind(stage_rows, law_name) == "exact":
+                    rows = select_law_rows(stage_rows, law_name, strict=True)
+                    kind = "exact"
                     break
-            else:
-                if exact_retry and first is not None:
-                    searched_rows, rows = first  # no exact name anywhere: keep the first search's best guess
+            if kind is None:
+                # a registered alias (자통법 → 자본시장과 금융투자업에 관한 법률) the search rewrote to the official name
+                official = get_resolver().resolve(law_name)
+                if official and official != law_name and law_name_match_kind(searched_rows, official) == "exact":
+                    rows = select_law_rows(searched_rows, official, strict=True)
+                    kind = "alias"
+                    name_warnings.append(
+                        f"입력값 '{law_name}'은(는) 약칭입니다. 정식 법령명 "
+                        f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
+            if kind is None and law_name_match_kind(searched_rows, law_name) == "abbreviation":
+                rows = select_law_rows(searched_rows, law_name, strict=True)
+                kind = "abbreviation"
+                name_warnings.append(
+                    f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 "
+                    f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
             if not rows:
+                cands = closest_law_candidates(searched_rows, law_name)
+                hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
+                         "비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
+                if cands:
+                    hints.insert(0, "가장 가까운 후보: " + ", ".join(
+                        f"{c['law_name']}(법령ID {c['law_id']})" for c in cands))
+                    cn, wn = normalize_law_name(cands[0]["law_name"]), normalize_law_name(law_name)
+                    if (include_repealed or exact_retry_requested) and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.75:
+                        # only law_as_of / law_info / upcoming_changes take a 법령ID
+                        hints.append(f"그 법령이 맞으면 법령ID {cands[0]['law_id']}로 호출하세요.")
+                    if wn not in cn and cn not in wn:
+                        hints.append(f"'{law_name}'은(는) 약칭일 수 있으나 약칭표에 없습니다. 전체 공식 명칭"
+                                     "(예: '정보통신망 이용촉진 및 정보보호 등에 관한 법률')으로 다시 호출하세요.")
+                # VALIDATION_ERROR + reason LAW_NOT_FOUND (+ closest candidates) for every caller (same as #65)
                 raise ToolValidationError(
-                    f"법령 '{law_name}'을(를) 찾을 수 없습니다.",
-                    hints=["정식 법령명(예: '저작권법', '근로기준법')으로 다시 시도하세요."],
-                )
+                    f"법령 '{law_name}'을(를) 찾을 수 없습니다: 법령명 또는 법령약칭명이 정확히 일치하는 법령이 없습니다.",
+                    hints=hints, extra={"reason": "LAW_NOT_FOUND", "candidates": cands})
             head = rows[0]
             law_id = head.get("법령ID", "")
         info = {
@@ -4465,6 +4560,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if rid and rid != law_id and rid not in same_name and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
                 same_name[rid] = {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", "")}
         info["same_name_laws"] = list(same_name.values())
+        info["name_resolved_from"] = "official" if kind == "exact" else kind
+        if name_warnings:
+            info["name_warnings"] = list(name_warnings)  # not "warnings": those mean a truncated history
 
         all_rows = list(rows)
         if need_history and law_id:
@@ -5017,10 +5115,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if _e:
                 failures.append(_e)
 
-            s_rows = select_law_rows(law_rows(s_result), top["law_name"])
+            s_rows = select_law_rows(law_rows(s_result), top["law_name"], strict=True)
+            _e2 = None
+            if not s_rows and not _e:
+                # 100+ 연혁 rows can crowd the exact row out of the 20 shown: look at 현행 laws only
+                retry_params = dict(search_params, nw="3")
+                r_result = run_search(
+                    get_client=_get_client, target="eflaw", query=top["law_name"],
+                    snake_params=retry_params, response_type=type, display=20,
+                    ranking_field="법령명한글", list_type="law",
+                    over_fetch_key="numOfRows",
+                )
+                api_calls += 1
+                _e2 = _result_error(r_result, "eflaw")
+                if _e2:
+                    failures.append(_e2)
+                s_rows = select_law_rows(law_rows(r_result), top["law_name"], strict=True)
             current_row = pick_current_version(s_rows)
             if current_row:
                 mst = current_row.get("법령일련번호", "")
+            elif _e or _e2:
+                resolver_warnings.append(
+                    f"citations_skipped: '{top['law_name']}' 법령 검색이 실패해 인용 관계를 조회하지 않았습니다 "
+                    "(법령이 없다는 뜻이 아닙니다)")
+            else:
+                resolver_warnings.append(
+                    f"citations_skipped: '{top['law_name']}'과(와) 이름이 같은 법령을 찾지 못해 인용 관계를 조회하지 않았습니다 "
+                    "(비슷한 이름의 다른 법령으로 대신 조회하지 않습니다)")
 
             if top.get("low_relevance"):
                 resolver_warnings.append(
@@ -5204,6 +5325,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "terms_mapped": 0,
             "disclaimer": "이 도구는 조문 원문을 그대로 돌려줍니다. 법률 자문이 아닙니다.",
         }
+        result["name_resolved_from"] = law_info.get("name_resolved_from", "official")
+        if law_info.get("name_warnings"):
+            result["warnings"] = list(law_info["name_warnings"])
         result["note"] = (
             "조문을 쉬운 말로 바꾸지 않았습니다(text_simplified: false): simplified_text는 original_text와 같은 법률 원문입니다. "
             "용어 해설(term_glossary)은 제공하지 않습니다(glossary_status: withheld): 법령용어DB의 '동의어' 연결에 법적 의미가 다른 "
@@ -5258,7 +5382,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         validate_date_range(f"{date_from}~{date_to}", "date_from~date_to")
 
         # Resolve to one 법령ID and fetch all of its versions (eflaw, LID filter)
-        law_info = _resolve_law_versions(law_name, resolved_oc, fmt, need_history=True)
+        law_info = _resolve_law_versions(law_name, resolved_oc, fmt, need_history=True, use_law_cache=True)
         if law_info.get("status") == "error":
             return law_info
 
@@ -5298,8 +5422,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "date_filter_field": "시행일자" if basis == "effective" else "공포일자",
             "source": "eflaw_search (target=eflaw, 법령ID filter; 현행연혁코드 = status)",
         }
-        if law_info.get("warnings"):
-            out["warnings"] = law_info["warnings"]
+        out["name_resolved_from"] = law_info.get("name_resolved_from", "official")
+        if law_info.get("warnings") or law_info.get("name_warnings"):
+            out["warnings"] = list(law_info.get("name_warnings") or []) + list(law_info.get("warnings") or [])
         return out
 
     # ==================== TOOL 49: article_amendment_diff ====================
@@ -5460,11 +5585,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         return re.sub(r"[「」『』\"'“”‘’]", "", name or "").replace("·", "ㆍ").strip()
 
     def _squash_law_name(name: str) -> str:
-        return re.sub(r"\s+", "", _clean_law_name(name))
+        return normalize_law_name(name)
 
     def _name_check(requested: str, resolved: dict):
         """(error response | None, warnings): the resolved law must be the requested one.
 
+        Defensive: _resolve_law_versions already returns only an exact/약칭/별칭 match (or LAW_NOT_FOUND),
+        so a mismatch here means a stale or hand-built ``resolved``.
         Same name (whitespace and ·/ㆍ ignored) passes. A 법령약칭명 match passes with a
         ``resolved_name_differs`` warning. Anything else is NOT_FOUND, never another law.
         """
@@ -5922,7 +6049,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         validate_date_range(f"{date_from}~{date_to}", "date_from~date_to")
 
         # Step 1: Resolve the law and list every version of that single 법령ID
-        law_info = _resolve_law_versions(law_name, resolved_oc, fmt, need_history=True)
+        law_info = _resolve_law_versions(law_name, resolved_oc, fmt, need_history=True, use_law_cache=True)
         if law_info.get("status") == "error":
             return law_info
         all_versions = [revision_record(r) for r in law_info["versions"]]
@@ -5940,8 +6067,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "total_revisions": len(revisions),
             "period": f"{date_from}~{date_to}",
         }
-        if law_info.get("warnings"):
-            result["warnings"] = law_info["warnings"]
+        result["name_resolved_from"] = law_info.get("name_resolved_from", "official")
+        if law_info.get("warnings") or law_info.get("name_warnings"):
+            result["warnings"] = list(law_info.get("name_warnings") or []) + list(law_info.get("warnings") or [])
 
         if not article or str(article).strip() in ("0", ""):
             return result
@@ -6205,7 +6333,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "ministry": law_info.get("소관부처명", ""),
         }
 
-        warnings: list[str] = []
+        warnings: list[str] = list(resolved.get("name_warnings") or [])
 
         # Step 2: Get delegation tree
         delegated_entries: list = []
@@ -6424,13 +6552,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             in_force_period {start, end, end_inclusive, open_ended} (end = day before the next version's 시행일, null if
             none; also on article, period rows and the ARTICLE_NOT_FOUND error), data_warnings (suspect upstream
             snapshots: SUSPECT_SNAPSHOT_*; text is never altered), announcement_order_inversion, period.next_cursor.
-            Also: name_match ("exact"|"id"|"partial"), same_name_predecessor (an older 법령ID with the
+            Also: name_match ("exact"|"id"; "partial" is no longer produced: a name that is not the official name or a registered abbreviation is an error), same_name_predecessor (an older 법령ID with the
             same name was used), selected_version_later_effective_dates, truncated_fields (SLIM).
             status "ok" with in_force false: reason BEFORE_FIRST_ENFORCEMENT,
             BEFORE_EARLIEST_AVAILABLE_VERSION or AFTER_REPEAL (not an error).
             status "ok" with in_force null: reason NOT_CURRENT_UPSTREAM (D is on/after the last
             listed version of a law upstream no longer lists as 현행 or 시행예정: unknown, not "in force").
-            status "error": VALIDATION_ERROR (bad date/article/law), ARTICLE_NOT_FOUND
+            status "error": VALIDATION_ERROR (bad date/article; unknown law name: reason LAW_NOT_FOUND + hints/candidates with the closest name and 법령ID), ARTICLE_NOT_FOUND
             (article absent in that revision, with the date context) or the upstream
             error code (an upstream failure is never reported as "not found").
 
@@ -6471,12 +6599,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 hints=["정식 법령명 또는 6자리 법령ID로 다시 시도하세요."],
             )
 
-        def _sq(x) -> str:
-            return re.sub(r"\s+", "", str(x or ""))
+        _sq = normalize_law_name
 
-        known_names = {_sq(r.get("법령명한글")) for r in info["rows"]} | {_sq(r.get("법령약칭명")) for r in info["rows"]}
-        known_names.discard("")
-        name_match = "id" if by_id else ("exact" if _sq(name) in known_names else "partial")
+        # the resolver only returns a law whose name equals the input, or a registered 약칭/별칭 (then one
+        # caveat comes from info["name_warnings"]); a looser match is LAW_NOT_FOUND, so never "partial"
+        name_match = "id" if by_id else "exact"
 
         orig_cands, orig_info = cands, info
         predecessor, other_ids, other_laws, pred_failed = None, [], [], False
@@ -6520,6 +6647,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "as_of": d,
             "today": today,
             "name_match": name_match,
+            "name_resolved_from": info.get("name_resolved_from", "id" if by_id else "official"),
             "total_versions": len(cands),
             "data_warnings": [],
             "source": "eflaw_search (LID, nw=1,2,3) + lawService target=eflaw (MST, efYd)",
@@ -6528,10 +6656,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "시행일자 기준 판정입니다. 부칙에서 조문별로 시행일을 달리 정한 경우, 법제처가 (MST, 시행일)별로 "
             "제공하는 본문을 그대로 신뢰한 것이며 조문별 개별 시행일은 따로 검증하지 않았습니다.",
         ]
-        if name_match == "partial":
-            caveats.append(
-                f"입력값 '{name}': 법령명과 정확히 일치하지 않아 '{info['law_name']}'(법령ID {info['law_id']})로 "
-                "해석했습니다. 다른 법령이면 정식 법령명으로 다시 조회하세요.")
         if predecessor:
             out["same_name_predecessor"] = predecessor
             out["law"]["law_id"] = predecessor["law_id"]
@@ -6561,7 +6685,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             caveats.append("위헌결정으로 인한 효력상실(예: 형법 제241조 2015-02-26)은 eflaw 시행일 데이터에 반영되지 않을 수 있습니다. "
                            "헌재 위헌·헌법불합치 단서는 law_constitutional_check(law_name, article)로 따로 확인하세요(in_force에는 반영되지 않음).")
         # history truncation notices produced by _resolve_law_versions (if any)
-        for key in ("warnings", "history_warnings"):
+        for key in ("name_warnings", "warnings", "history_warnings"):
             for w in info.get(key) or []:
                 caveats.append(str(w))
         if info.get("history_truncated"):

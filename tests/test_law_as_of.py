@@ -289,9 +289,9 @@ def test_law_by_id(as_of):
     assert not any(p.get("query") for e, p in FakeClient.calls)
 
 
-def test_unknown_law_is_validation_error(as_of):
+def test_unknown_law_is_validation_error_with_reason(as_of):
     out = as_of(law_name="없는법령", as_of="20150101")
-    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
 
 
 # ------------------------------------------------------------------ output content

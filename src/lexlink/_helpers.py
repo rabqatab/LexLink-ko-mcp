@@ -44,10 +44,11 @@ def stringify_id(*values: Optional[Union[str, int]]) -> tuple:
 
 
 class ToolValidationError(ValueError):
-    """ValueError subclass that carries hints for the error response."""
-    def __init__(self, message: str, hints: Optional[list[str]] = None):
+    """ValueError subclass that carries hints (and optional extra fields) for the error response."""
+    def __init__(self, message: str, hints: Optional[list[str]] = None, extra: Optional[dict] = None):
         super().__init__(message)
         self.hints = hints
+        self.extra = dict(extra or {})
 
 
 def run_coroutine_sync(coro):
@@ -87,6 +88,7 @@ def handle_tool_error(func):
                     error_code=ErrorCode.VALIDATION_ERROR,
                     message=msg,
                     hints=e.hints,
+                    **getattr(e, "extra", {}),
                 )
             except ValueError as e:
                 msg = _redacted_error_text(e, kwargs)
@@ -118,6 +120,7 @@ def handle_tool_error(func):
                     error_code=ErrorCode.VALIDATION_ERROR,
                     message=msg,
                     hints=e.hints,
+                    **getattr(e, "extra", {}),
                 )
             except ValueError as e:
                 msg = _redacted_error_text(e, kwargs)
