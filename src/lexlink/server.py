@@ -2443,7 +2443,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         def constitutional_fn(name: str, num: int, branch: int) -> dict:
             # max_scan at the cap (12): fewer incomplete_search results (they make a citation ambiguous)
             return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=name,
-                                            article=num, article_branch=branch, max_scan=MAX_SCAN_LIMIT)
+                                            article=num, article_branch=branch, max_scan=MAX_SCAN_LIMIT,
+                                            official=True)  # the name comes from law_as_of
 
         import time as _time
         from .citation_verdicts import BUDGET_S
