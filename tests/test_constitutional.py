@@ -148,6 +148,12 @@ LAW_ROWS = {
     ("상법", "3"): [lrow("해상법", "020000"), lrow("상법", "001702")],
 }
 LISTS["상법 제2조"] = []
+# #81: a registered 법령약칭명 that is not in the local alias table: target=eflaw does not find it,
+# target=law matches 법령약칭명
+DEMO = "집회 및 시위에 관한 법률"
+LAW_ROWS[("집시법", "law")] = [lrow(DEMO, "001234", "집시법")]
+LAW_ROWS[DEMO] = [lrow(DEMO, "001234", "집시법")]
+LISTS[f"{DEMO} 제10조"] = []
 
 
 class FakeClient:
@@ -167,6 +173,8 @@ class FakeClient:
         if endpoint == "/DRF/lawSearch.do":
             if params.get("target") in ("law", "eflaw"):
                 rows = LAW_ROWS.get((params["query"], params.get("nw")), LAW_ROWS.get(params["query"], []))
+                if params.get("target") == "law" and (params["query"], "law") in LAW_ROWS:
+                    rows = LAW_ROWS[(params["query"], "law")]
                 if params.get("nw") == "3" and (params["query"], "3") not in LAW_ROWS:
                     rows = [r for r in rows if r["법령명한글"] == params["query"]]
                 raw = {"LawSearch": {"totalCnt": str(len(rows)), "law": rows}}
@@ -348,3 +356,12 @@ def test_unreadable_order_is_never_clean():
         service=lambda i: {"전문": "본문 없음", "사건번호": "2000헌바1", "사건명": row["사건명"]})
     assert res["decisions"][0]["outcome"] == "불명"
     assert res["decision_status"] == cn.NEEDS_REVIEW
+
+
+def test_registered_abbreviation_outside_alias_table(check):
+    out = check(law_name="집시법", article=10)
+    assert out["status"] == "ok", out
+    sc = out["searched_scope"]
+    assert sc["law_name_official"] == DEMO and sc["law_name_resolved_by"] == "abbreviation"
+    assert any("약칭" in c for c in out["caveats"])
+    assert sum(1 for _, p in FakeClient.calls if p.get("target") == "law") == 1

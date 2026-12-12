@@ -769,3 +769,9 @@ def test_worker_read_timeout_is_min_of_remaining_and_30s():
     finally:
         uc.reset_deadline(token)
     assert seen[0] == 30.0 and 4 < seen[1] <= 5
+
+
+def test_bound_words_nits():
+    t = "1년 내의 기간에, 10일 내로 하되 1천만원을 넘는 금액이나 3년을 넘지 아니하는 기간"
+    assert _nums(["1년 이내", "10일 이내", "1천만원 초과", "3년 이하", "3년 초과"], t) == \
+        ["match", "match", "match", "match", "bound_mismatch"]

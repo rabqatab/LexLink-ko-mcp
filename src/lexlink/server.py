@@ -4527,6 +4527,35 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     HISTORY_MAX_PAGES = 30  # safety cap: 100 rows/page
 
+    def _registered_abbreviation(name: str, resolved_oc: str):
+        """Official 법령명한글 for a registered 법령약칭명 (#81), None when there is none, or an upstream
+        failure response. Uses the lsAbrv list when it is already cached (free), else one
+        lawSearch target=law (that target matches 법령약칭명; target=eflaw does not)."""
+        want = normalize_law_name(name)
+        if not want:
+            return None
+        cached = get_cache().get("lsAbrv", map_params_to_upstream({"oc": resolved_oc, "target": "lsAbrv", "type": "JSON"}))
+        if cached is not None and cached.get("status") == "ok":
+            _, root = parse_json_root(cached.get("raw_content", ""))
+            rows = [r for r in as_list(root.get("law"))] if isinstance(root, dict) else []
+            if rows:
+                hit = next((r for r in rows if isinstance(r, dict)
+                            and normalize_law_name(r.get("법령약칭명")) == want), None)
+                return (hit.get("법령명한글") or None) if hit else None
+        params = {"oc": resolved_oc, "target": "law", "type": "JSON", "query": name, "display": 100, "page": 1}
+        res = run_search(get_client=_get_client, target="law", query=name, snake_params=params,
+                         response_type="JSON", display=100)
+        err = _result_error(res, "law 법령약칭 검색")
+        if err:
+            return _upstream_failure_response(name, err)
+        rows = law_rows(res)
+        if not rows and not _search_body_valid(res, "JSON"):
+            return _upstream_failure_response(name, {"source": "law 법령약칭 검색 (응답 해석 불가)",
+                                                     "error_code": ErrorCode.UPSTREAM_ERROR})
+        hit = next((r for r in rows if normalize_law_name(r.get("법령약칭명")) == want), None) \
+            or next((r for r in rows if normalize_law_name(r.get("법령명한글")) == want), None)
+        return (hit.get("법령명한글") or None) if hit else None
+
     def _search_body_valid(result: dict, response_type: str) -> bool:
         """True when a search body is a readable list payload (a root object with totalCnt)."""
         raw = result.get("raw_content") if isinstance(result, dict) else None
@@ -4556,7 +4585,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               need_history: bool = False, law_id: str = "",
                               include_repealed: bool = False,
                               max_pages: int = HISTORY_MAX_PAGES,
-                              exact_retry: bool = False, use_law_cache: bool = False) -> dict:
+                              exact_retry: bool = False, use_law_cache: bool = False,
+                              _abbrev_lookup: bool = True) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         include_repealed: also look for laws with no 현행 row (retries with nw=1,2,3 and page 2).
@@ -4672,6 +4702,25 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 name_warnings.append(
                     f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 "
                     f"'{rows[0].get('법령명한글', '')}'(법령ID {rows[0].get('법령ID', '')})로 해석했습니다.")
+            if not rows and _abbrev_lookup:
+                # #81: target=eflaw does not search 법령약칭명, so a registered 약칭 that is not in the local
+                # alias table (성폭력처벌법, 집시법) is looked up once (cached lsAbrv list, else target=law)
+                official = _registered_abbreviation(law_name, resolved_oc)
+                if isinstance(official, dict):
+                    return official   # upstream failure: never LAW_NOT_FOUND
+                if official and normalize_law_name(official) != normalize_law_name(law_name):
+                    sub = _resolve_law_versions(official, resolved_oc, response_type, need_history=need_history,
+                                                include_repealed=include_repealed, max_pages=max_pages,
+                                                exact_retry=exact_retry, use_law_cache=use_law_cache,
+                                                _abbrev_lookup=False)
+                    if sub.get("status") == "error":
+                        return sub
+                    sub = dict(sub)
+                    sub["name_resolved_from"] = "abbreviation"
+                    sub["name_warnings"] = [
+                        f"입력값 '{law_name}'은(는) 법령약칭명입니다. 정식 법령명 '{sub.get('law_name', official)}'"
+                        f"(법령ID {sub.get('law_id', '')})로 해석했습니다."] + list(sub.get("name_warnings") or [])
+                    return sub
             if not rows:
                 cands = closest_law_candidates(searched_rows, law_name)
                 hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
