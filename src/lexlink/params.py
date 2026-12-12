@@ -220,11 +220,9 @@ def map_params_to_upstream(snake_params: dict) -> dict:
         # Get upstream key from mapping (default to original if not in map)
         upstream_key = PARAM_MAP.get(snake_key, snake_key)
 
-        # Special handling for MOK (UTF-8 percent-encoding)
-        if upstream_key == "MOK" and isinstance(value, str):
-            upstream_params[upstream_key] = encode_mok(value)
-        else:
-            upstream_params[upstream_key] = value
+        # MOK stays a plain string: build_url's urlencode already UTF-8 percent-encodes it once.
+        # (Pre-encoding with encode_mok made it %25EA..., which upstream silently ignores.)
+        upstream_params[upstream_key] = value
 
     return upstream_params
 

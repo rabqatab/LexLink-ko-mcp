@@ -8,6 +8,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
+- Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
+- New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
+- New: after the fetch the requested unit must be the only one returned at each level (항 -> 호 -> 목; JSON and XML). Otherwise the result is `ARTICLE_NOT_FOUND` with a `unit {hang, ho, mok, missing_level, label}` field and a Korean+English message such as "민법 제840조에는 제9호에 해당하는 단위가 없습니다" instead of a silent `ok`. A successful response is unchanged. HTML is not checked.
+- Upstream may also ignore a valid `HANG`/`HO`/`MOK` (seen: a 목 under 항 ②-④; `eflawjosub` answering a 항 filter with a header-only unit). LexLink then selects the unit locally from the returned (or, once, re-fetched) article and returns `status: ok` with only that unit, `unit_filtered_locally: true` and a `notes` entry. `ARTICLE_NOT_FOUND` is only for a unit really absent from the article. An article with a single unnumbered 항 (or none, e.g. 민법 제750조) counts as 제1항, so `hang=1` works there. Also accepted: `"①항"`, `"제①항"`, `"나목."`.
+- `ho` without `hang` where that 호 exists under several 항 returns `ARTICLE_UNIT_AMBIGUOUS` ("제1호가 여러 항(②, ③)에 있습니다. hang을 지정하세요", `unit.candidate_hang_labels`) instead of a misleading not-found. 목 labels are matched exactly (`가` never picks `가의2`).
+- Fix: `mok` was percent-encoded twice (`%25EB%2582%2598`) and therefore ignored upstream; it is now encoded once.
+- Docstrings lead with the plain forms; the 6-digit codes stay accepted.
+
 #### MCP 2026-07-28 support: `mcp` 2.3 (phase 1)
 - Dependency: `mcp==2.3.0`, pinned exactly (was `>=1.26.0,<1.27`). The SDK now pulls in `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`; `python-dotenv`, `pydantic-settings` and `httpx-sse` are no longer installed. LexLink's own `httpx` use is unchanged.
 - One `/mcp` endpoint serves both protocol eras (the SDK routes on `MCP-Protocol-Version`): 2025-11-25 and older keep `initialize` + `Mcp-Session-Id` exactly as before (LexAgent's TS SDK 1.32.2 is unaffected); 2026-07-28 clients use sessionless single POSTs (`server/discover`, `Mcp-Method`/`Mcp-Name` headers checked against the body -> `400 -32020` on mismatch, `GET`/`DELETE` -> `405`). stdio is dual-era too.
@@ -753,6 +762,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
+- 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.
+- 신규: `hang`은 `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`~`"㊿"`, `"000200"`, `ho`는 `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`, `mok`은 `"가"`, `"가목"`, `"가."`, `"(가)"`를 받는다. 전각 숫자도 처리한다. 잘못된 값, `jo` 없는 `hang`/`ho`/`mok`, `ho` 없는 `mok`은 업스트림 호출 전에 힌트와 함께 `VALIDATION_ERROR`다.
+- 신규: 가져온 뒤 각 단계(항 -> 호 -> 목)에서 요청한 단위 하나만 왔는지 확인한다(JSON·XML). 아니면 조용한 `ok` 대신 `ARTICLE_NOT_FOUND` + `unit {hang, ho, mok, missing_level, label}`와 "민법 제840조에는 제9호에 해당하는 단위가 없습니다" 같은 한국어·영어 메시지를 준다. 성공 응답은 그대로이고 HTML은 확인하지 않는다.
+- 업스트림은 올바른 `HANG`/`HO`/`MOK`도 무시할 수 있다(항 ②~④ 아래 목, `eflawjosub`가 항 조건에 조문 머리만 돌려주는 경우). 이때 LexLink는 돌려받은(또는 한 번 다시 읽은) 조문에서 요청 단위를 직접 골라 그 단위만 `status: ok`, `unit_filtered_locally: true`, `notes`와 함께 준다. `ARTICLE_NOT_FOUND`는 조문에 그 단위가 실제로 없을 때만이다. 항이 하나뿐인(번호 없는) 조문이나 항이 없는 조문(민법 제750조 등)은 제1항으로 보므로 `hang=1`이 통한다. `"①항"`, `"제①항"`, `"나목."`도 받는다.
+- `hang` 없이 `ho`만 줬는데 그 호가 여러 항에 있으면 "없음" 대신 `ARTICLE_UNIT_AMBIGUOUS`("제1호가 여러 항(②, ③)에 있습니다. hang을 지정하세요", `unit.candidate_hang_labels`)를 돌려준다. 목 라벨은 정확히 일치할 때만 고른다(`가`가 `가의2`를 고르지 않음).
+- 수정: `mok`이 두 번 퍼센트 인코딩(`%25EB%2582%2598`)되어 업스트림이 무시했다. 한 번만 인코딩한다.
+- docstring은 번호 그대로의 형식을 먼저 보이고, 6자리 코드도 계속 받는다.
 
 #### MCP 2026-07-28 지원: `mcp` 2.3 (1단계)
 - 의존성: `mcp==2.3.0` 정확히 고정(이전 `>=1.26.0,<1.27`). SDK가 `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`를 함께 설치하고 `python-dotenv`, `pydantic-settings`, `httpx-sse`는 더 이상 설치되지 않습니다. LexLink 자체의 `httpx` 사용은 그대로입니다.

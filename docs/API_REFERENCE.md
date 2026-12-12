@@ -337,6 +337,8 @@ http://www.law.go.kr/DRF/lawSearch.do?OC=test&target=eflaw&query=자동차관리
 | chrClsCd | char | 원문/한글 여부 (010202: 한글, 010201: 원문) |
 
 > **LexLink `jo` 정규화 (v2.2.0):** `eflaw_service`, `law_service`, `eflaw_josub`, `law_josub`은 `35`, `35의5`, `제35조의5`, `35-5`, `003505`를 모두 받아 업스트림용 6자리 코드(`003505`)로 변환한다. 형식이 잘못되면 `VALIDATION_ERROR`, 해당 조문이 응답에 없으면 `ARTICLE_NOT_FOUND`.
+> **LexLink `hang`/`ho`/`mok` 정규화 (Unreleased):** `eflaw_josub`, `law_josub`은 항·호·목을 번호 그대로 받는다. `hang`: `2`, `"제2항"`, `"②"`; `ho`: `6`, `"제6호"`, `"2의2"`(= 제2호의2); `mok`: `"가"`, `"가목"`, `"가."`. 6자리 코드(`000200`, `000600`, 제2호의2 = `000202`)도 받는다. 업스트림 실측(2026-12-12): HANG/HO는 6자리(4자리 번호 + 2자리 가지번호)만 인식하고 `HO=6` 같은 값이나 없는 항·호·목은 **오류 없이 무시되어 조문 전체가 `ok`로 온다**(`HANG=②`는 `{}`). MOK은 한 글자이며 UTF-8을 한 번만 퍼센트 인코딩해야 한다(이중 인코딩·`나목`은 무시됨). `mok`은 `ho`와 함께, 항이 번호로 매겨진 조문의 `ho`/`mok`은 `hang`과 함께 써야 한다. 형식 오류·`jo` 없음·`ho` 없는 `mok`은 `VALIDATION_ERROR`, 응답에 요청한 단위만 오지 않은 경우(없는 단위)는 `ARTICLE_NOT_FOUND` + `unit {hang, ho, mok, missing_level, label}`이다(성공 응답 형태는 그대로). 업스트림이 올바른 HANG/HO/MOK를 무시하고 조문 전체를 돌려주는 경우(항 ②~④ 아래 목 등)에는 LexLink가 요청 단위를 직접 골라 `ok`로 주고 `unit_filtered_locally: true`와 `notes`를 붙인다. 항이 하나뿐이거나 없는 조문은 `hang=1`로 조회할 수 있다. `hang` 없이 `ho`만 줬는데 그 호가 여러 항에 있으면 `ARTICLE_UNIT_AMBIGUOUS`(`unit.candidate_hang_labels`에 후보 항)로 `hang` 지정을 요구한다.
+
 > **`ef_yd` 규칙 (LexLink 도구, Unreleased):** `ef_yd`는 해당 MST 자신의 시행일을 고르는 개정본 선택자다. `mst` 없이 `id` + `ef_yd`만 주면 `VALIDATION_ERROR`(업스트림이 무시하거나 `{}`를 돌려줌), `mst` + `ef_yd`면 `id`는 보내지 않는다(`id`를 같이 보내면 업스트림이 현재본을 반환). `mst`를 쓸 때는 `ef_yd` 또는 `id`가 필요하다. 특정 날짜에 시행 중이던 본문은 `law_as_of`를 쓴다(1.2.3절). `ef_yd`는 정수/문자열 모두 허용. `lm`은 업스트림에 대문자 `LM`으로 전송되며 `lm`만으로 조회할 수 있다.
 > **계정 신청 주의:** `eflaw` **본문**(`lawService.do?target=eflaw`)은 OC에 해당 API가 신청돼 있지 않으면 "미신청된 목록/본문에 대한 접근입니다" HTML을 반환한다 → LexLink는 `API_NOT_SUBSCRIBED` 오류로 변환하고 `law_service`/`eflaw_josub`을 대안으로 안내한다 (Appendix C). 같은 페이지가 잘못된 인자(없는 id, 해당 MST에 없는 `ef_yd`)와 본문 API만 미신청인 계정에도 나옵니다(바이트 단위로 동일). 그래서 본문(lawService) 호출에서 이 페이지가 오면 같은 target의 목록 조회를 **추가로 1회** 호출합니다(오류 경로에서만, 10초 제한): 목록도 미신청이면 `API_NOT_SUBSCRIBED`, 목록이 정상이면 원인을 알 수 없으므로(인자 거부 또는 본문 API만 미신청) `UPSTREAM_HTML_ERROR` + `may_be_not_subscribed: true`(대안 도구 안내 유지), 확인 불가면 '확인하지 못함' 힌트가 붙은 `API_NOT_SUBSCRIBED`입니다. 잘못된 `type`은 호출 전 `VALIDATION_ERROR`입니다.
 
@@ -468,9 +470,9 @@ http://www.law.go.kr/DRF/lawService.do?OC=test&target=lsHistory&MST=9094&type=HT
 | MST | char | 법령 마스터 번호 |
 | efYd | int(필수) | 법령의 시행일자 |
 | JO | char(필수) | 조 번호 6자리 (000200: 제2조, 001002: 제10조의2) |
-| HANG | char | 항 번호 6자리 (000200: 제2항) |
-| HO | char | 호 번호 6자리 |
-| MOK | char | 목 한자리 문자 (가,나,다,라…) UTF-8 인코딩 필요 |
+| HANG | char | 항 번호 6자리 (000200: 제2항). LexLink는 `2`, `제2항`, `②`도 받아 변환 |
+| HO | char | 호 번호 6자리 (000600: 제6호, 000202: 제2호의2). LexLink는 `6`, `제6호`, `2의2`도 받아 변환 |
+| MOK | char | 목 한자리 문자 (가,나,다,라…) UTF-8 인코딩 필요. LexLink는 `가목`, `가.`도 받음 |
 
 **Sample URLs:**
 ```
