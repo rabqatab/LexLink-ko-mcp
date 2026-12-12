@@ -231,6 +231,30 @@ def describe_jo(code: str) -> str:
     return f"제{article}조의{branch}" if branch else f"제{article}조"
 
 
+def jo_alternative_codes(code: str) -> list:
+    """Plausible intended 6-digit codes when a 6-digit jo decoded to a missing article.
+
+    Conservative: only the "article number mis-padded" mistakes seen in practice.
+    "005680" decodes to 제56조의80 but was meant as 제568조 (056800). Candidates
+    differ from the decoded reading and have at most 2 entries; the caller must
+    check that a candidate article actually exists before suggesting it.
+    """
+    if not code or not re.fullmatch(r"[0-9]{6}", code):
+        return []
+    article, branch = int(code[:4]), int(code[4:])
+    out: list = []
+
+    def add(art: int) -> None:
+        if 1 <= art <= 9999:
+            cand = f"{art:04d}00"
+            if cand != code and cand not in out:
+                out.append(cand)
+
+    if branch and code[5] == "0":        # 005680 -> 00568 -> 568
+        add(int(code[:5]))
+    return out[:2]
+
+
 # Matches a real article element (<조문>, <조문 id=...>, <조문단위>), but NOT
 # 기본정보 fields such as <조문시행일자문자열> / <조문별시행일자>.
 _XML_ARTICLE_RE = re.compile(r"<조문(?:단위)?(?:\s[^>]*)?>")

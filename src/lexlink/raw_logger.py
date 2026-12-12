@@ -342,6 +342,77 @@ def _tool_payload(result: dict) -> Optional[dict]:
     return None
 
 
+_CODE_RE = re.compile(r"^[a-z0-9_]{2,40}$")
+_DICT_CODE_RE = re.compile(r"^[A-Za-z0-9_]{2,40}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_CODES = 10
+
+
+def _short_codes(*values: Any) -> list:
+    """Short machine codes from warning/note values (never their free text)."""
+    out: list = []
+    for value in values:
+        items = value if isinstance(value, list) else [value]
+        for item in items:
+            code = None
+            if isinstance(item, str):
+                head = item.split(":", 1)[0].strip()
+                if _CODE_RE.match(head):
+                    code = head
+            elif isinstance(item, dict) and isinstance(item.get("code"), str):
+                if _DICT_CODE_RE.match(item["code"]):
+                    code = item["code"]
+            if code and code not in out:
+                out.append(code)
+    return out[:_MAX_CODES]
+
+
+def _first_row_list(node: Any, depth: int = 0) -> Optional[list]:
+    if isinstance(node, list):
+        return node
+    if depth < 3 and isinstance(node, dict):
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                found = _first_row_list(v, depth + 1)
+                if found is not None:
+                    return found
+    return None
+
+
+def summarize_result(payload: Optional[dict]) -> dict:
+    """Value-free summary of a tool result: counts, short codes and flags only."""
+    if not isinstance(payload, dict):
+        return {}
+    out: dict = {}
+    ranked = payload.get("ranked_data")
+    if isinstance(ranked, dict):
+        total = ranked.get("totalCnt")
+        try:
+            if total not in (None, "") and not isinstance(total, bool):
+                out["result_total"] = int(str(total).strip())
+        except ValueError:
+            pass
+        rows = _first_row_list(ranked)
+        if rows is not None:
+            out["result_rows"] = len(rows)
+    warn = _short_codes(payload.get("warning"), payload.get("warnings"))
+    if warn:
+        out["warning_codes"] = warn
+    notes = _short_codes(payload.get("note"), payload.get("notes"))
+    if notes:
+        out["note_codes"] = notes
+    applied = payload.get("search_applied")
+    if isinstance(applied, dict):
+        scope = applied.get("search")
+        if isinstance(scope, (int, str)) and not isinstance(scope, bool) and re.fullmatch(r"[0-9]{1,2}", str(scope)):
+            out["search_scope"] = int(scope)
+        if isinstance(applied.get("defaulted"), bool):
+            out["search_defaulted"] = applied["defaulted"]
+    if payload.get("query_routed_to_nb") is True:
+        out["query_routed_to_nb"] = True
+    return out
+
+
 def build_entry(
     *,
     req_body: bytes,
@@ -362,6 +433,7 @@ def build_entry(
     client_version: Optional[str] = None,
     upstream_calls: Optional[int] = None,
     oc_source: Optional[str] = None,
+    gateway_request_id: Optional[str] = None,
 ) -> Optional[dict]:
     """Build one log entry, or None if this request should not be logged.
 
@@ -455,6 +527,9 @@ def build_entry(
         "client_version": client_version,
         "upstream_calls": upstream_calls if method == "tools/call" else None,
         "oc_source": oc_source if method == "tools/call" else None,
+        **(summarize_result(payload) if method == "tools/call" else {}),
+        "gateway_request_id": (gateway_request_id if isinstance(gateway_request_id, str)
+                               and _REQUEST_ID_RE.match(gateway_request_id) else None),
         "truncated_capture": True if truncated_capture else None,
     }
     if log_bodies or log_arguments:
@@ -522,6 +597,7 @@ class LoggingMiddleware:
         req_headers = {k.lower(): v for k, v in scope.get("headers", [])}
         req_session = _clean_text(req_headers.get(b"mcp-session-id", b"").decode("latin-1"), 100)
         user_agent = req_headers.get(b"user-agent", b"").decode("utf-8", "replace")
+        gateway_request_id = req_headers.get(b"x-request-id", b"").decode("latin-1")
 
         async def wrapped_receive():
             message = await receive()
@@ -594,6 +670,7 @@ class LoggingMiddleware:
                     client_version=client_version,
                     upstream_calls=upstream_calls,
                     oc_source=request_oc_source,
+                    gateway_request_id=gateway_request_id,
                 )
                 if entry is not None:
                     self.writer.write(entry)

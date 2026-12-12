@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### Ops-log follow-ups (issue #58)
+- Wrong 6-digit `jo` (`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): when the decoded article is missing and a conservative alternative reading exists in the same law (e.g. `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`), the `ARTICLE_NOT_FOUND` error gains a hint "제568조를 뜻했다면 jo=\"056800\" 또는 jo=\"568\"" and `suggested_jo`. At most two extra upstream calls, only on that error path. Lookups are never changed.
+- Request log: `tools/call` rows add value-free result summaries when present: `result_total`, `result_rows`, `warning_codes`, `note_codes`, `search_scope`, `search_defaulted`, `query_routed_to_nb`, plus `gateway_request_id` from a valid `X-Request-Id` header. No query text, argument values, OC or tokens.
+- HTTP 404 for an unknown/expired MCP session keeps its status but the JSON-RPC error body now carries `error.data.error_code: "session_not_found"` and an English+Korean message to re-initialize (new `initialize` without `Mcp-Session-Id`) and resend.
+
 #### detc/expc/decc_search default to full-text scope (+ detc case-number routing)
 - **Default change:** `detc_search`, `expc_search` and `decc_search` with a keyword `query` now search the body text (`search=2`) instead of the decision/title name (`search=1`), exactly like `prec_search`. Measured in experiment 020 (870 searches), hit@20 for issue-term queries: detc 0.00 -> 0.82, expc 0.22 -> 0.79, decc 0.01 -> 0.42; statute/article queries were not worse (detc 0.33 -> 0.50, expc 0.61 -> 0.75, decc 0.00 -> 0.09). `search` is now `Optional[int] = None`; pass `search=1` for the old name-only search. `query="*"` sends no search scope. The response carries `search_applied {search, scope, defaulted}`.
 - Ranking: title re-ranking (사건명/안건명) only for `search=1` without `sort`; full-text results keep the upstream order (relevance order, not date order for these three tools).
@@ -733,6 +738,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 운영 로그 후속 (이슈 #58)
+- 잘못된 6자리 `jo`(`law_service`, `eflaw_service`, `law_josub`, `eflaw_josub`): 해석한 조문이 없고 같은 법령에 보수적 대안 해석이 존재하면(예: `005680` = 제56조의80 -> 제568조 = `056800`/`"568"`) `ARTICLE_NOT_FOUND` 오류에 "제568조를 뜻했다면 jo=\"056800\" 또는 jo=\"568\"" 안내와 `suggested_jo`가 붙습니다. 오류 경로에서만 업스트림 호출이 최대 2회 늘며, 조회 자체는 바뀌지 않습니다.
+- 요청 로그: `tools/call` 행에 값이 아닌 결과 요약을 추가합니다(있을 때만): `result_total`, `result_rows`, `warning_codes`, `note_codes`, `search_scope`, `search_defaulted`, `query_routed_to_nb`, 유효한 `X-Request-Id` 헤더의 `gateway_request_id`. 검색어·인자 값·OC·토큰은 기록하지 않습니다.
+- 알 수 없거나 만료된 MCP 세션의 HTTP 404는 상태 코드는 그대로 두고, JSON-RPC 오류 본문에 `error.data.error_code: "session_not_found"`와 재초기화(`Mcp-Session-Id` 없이 새 `initialize` 후 요청 재전송) 안내(영어+한국어)를 담습니다.
 
 #### detc/expc/decc_search 기본 검색범위를 본문 전문검색으로 변경 (+ detc 사건번호 라우팅)
 - **기본값 변경:** `detc_search`, `expc_search`, `decc_search`는 키워드 `query`일 때 결정명·안건명(`search=1`) 대신 본문(`search=2`)을 검색합니다(`prec_search`와 같은 규칙). 실험 020(870회 검색)의 쟁점어 hit@20: detc 0.00 -> 0.82, expc 0.22 -> 0.79, decc 0.01 -> 0.42. 조문·법령 질의도 나빠지지 않았습니다(detc 0.33 -> 0.50, expc 0.61 -> 0.75, decc 0.00 -> 0.09). `search`는 `Optional[int] = None`이며 이전 동작은 `search=1`로 지정합니다. `query="*"`는 검색범위를 보내지 않습니다. 응답에 `search_applied {search, scope, defaulted}`가 붙습니다.

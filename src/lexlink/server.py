@@ -28,7 +28,7 @@ from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, describe_jo, require_text, reject_blank,
-    response_has_article, extract_law_name, format_article_number,
+    response_has_article, extract_law_name, format_article_number, jo_alternative_codes,
 )
 from .parser import parse_xml_response, extract_law_list, update_law_list
 from .cache import get_cache
@@ -411,6 +411,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             jo=jo_code,
             law_name=law_name,
         )
+
+    def _check_article_present_suggest(response: dict, jo_code: Optional[str], response_type: str,
+                                       probe) -> dict:
+        """_check_article_present, plus: when a 6-digit jo decoded to a missing article,
+        probe plausible alternative readings (probe(code) -> response) and add a hint for
+        the ones that exist. Only runs on the error path; probe failures are ignored."""
+        result = _check_article_present(response, jo_code, response_type)
+        if result is response or not jo_code or result.get("status") != "error":
+            return result
+        found = []
+        for cand in jo_alternative_codes(jo_code):
+            try:
+                alt = probe(cand)
+                if alt.get("status") == "ok" and response_has_article(alt.get("raw_content", ""), response_type):
+                    found.append(cand)
+            except Exception:
+                continue
+        if found:
+            hints = list(result.get("hints") or [])
+            for cand in found:
+                art = str(int(cand[:4]))
+                hints.insert(0, f'{describe_jo(cand)}을(를) 뜻했다면 jo="{cand}" 또는 jo="{art}"로 조회하세요. '
+                                f'If you meant {describe_jo(cand)}, use jo="{cand}" or jo="{art}".')
+            result = dict(result)
+            result["hints"] = hints
+            result["suggested_jo"] = found
+        return result
 
     # ==================== MCP Resources: Law ID Cache ====================
 
@@ -824,7 +851,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type,
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type,
+                                  size_mode="law", has_jo=True))
 
     # ==================== TOOL 4: law_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -912,7 +943,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo))
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type,
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type,
+                                  size_mode="law", has_jo=True))
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -986,7 +1021,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="eflawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type,
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1046,7 +1084,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mok: snake_params["mok"] = mok
         response = run_service(get_client=_get_client, target="lawjosub",
                                snake_params=snake_params, response_type=type)
-        return _check_article_present(response, jo, type)
+        return _check_article_present_suggest(
+            response, jo, type,
+            lambda c: run_service(get_client=_get_client, target=snake_params["target"],
+                                  snake_params={**snake_params, "jo": c}, response_type=type))
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

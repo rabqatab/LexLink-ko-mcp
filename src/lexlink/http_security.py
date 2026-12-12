@@ -330,10 +330,23 @@ class RateLimitMiddleware:
 # Byte-identical to what mcp's StreamableHTTPSessionManager sends for an
 # unknown session id (404, application/json), so a foreign id is
 # indistinguishable from a non-existent one.
-_STREAMABLE_NOT_FOUND = (
+_SDK_NOT_FOUND = (
     b'{"jsonrpc":"2.0","id":"server-error",'
     b'"error":{"code":-32600,"message":"Session not found"}}'
 )
+# What we send instead (status stays 404): a machine-readable marker plus a
+# short English + Korean instruction, so clients can re-initialize on their own.
+_STREAMABLE_NOT_FOUND = json.dumps({
+    "jsonrpc": "2.0", "id": "server-error",
+    "error": {
+        "code": -32600,
+        "message": ("Session not found (expired or unknown). Send a new `initialize` request "
+                    "without the Mcp-Session-Id header, then resend your request. "
+                    "세션을 찾을 수 없습니다(만료되었거나 알 수 없음). Mcp-Session-Id 헤더 없이 새 "
+                    "`initialize` 요청을 보낸 뒤 원래 요청을 다시 보내세요."),
+        "data": {"error_code": "session_not_found"},
+    },
+}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 # Same for SSE POST /messages/ (starlette Response without media_type: no
 # content-type header at all).
 _SSE_NOT_FOUND = b"Could not find session"
@@ -626,8 +639,29 @@ class SessionBindingMiddleware:
         sse_buf: Optional[bytearray] = bytearray() if (creating and method == "GET") else None
         sse_key: Optional[str] = None
 
+        held_404: list = []
+
         async def wrapped_send(message):
             nonlocal status, sse_buf, sse_key, created, doomed
+            if held_404:
+                # SDK "Session not found" 404: swap in the actionable body
+                start = held_404.pop()
+                if message["type"] == "http.response.body" and message.get("body") == _SDK_NOT_FOUND \
+                        and not message.get("more_body"):
+                    hdrs = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
+                    hdrs.append((b"content-length", str(len(_STREAMABLE_NOT_FOUND)).encode()))
+                    await send({**start, "headers": hdrs})
+                    await send({**message, "body": _STREAMABLE_NOT_FOUND})
+                    return
+                await send(start)
+                await send(message)
+                return
+            if message["type"] == "http.response.start" and message["status"] == 404 and not sse_messages:
+                ct = dict((k.lower(), v) for k, v in message.get("headers", [])).get(b"content-type", b"")
+                if ct.startswith(b"application/json"):
+                    status = 404
+                    held_404.append(message)
+                    return
             if message["type"] == "http.response.start":
                 status = message["status"]
                 if creating:

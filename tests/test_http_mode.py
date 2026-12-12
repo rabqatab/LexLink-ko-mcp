@@ -1599,3 +1599,56 @@ def test_upstream_calls_meta_in_process_and_errors(monkeypatch):
     assert r1.content and not r1.isError
     assert all("lexlink/upstream_calls" not in (t.meta or {}) for t in listed.tools)
     assert all("lexlink/policy" in (t.meta or {}) for t in listed.tools)
+
+
+# ------------------------------------------------- result summary / request id / 404 body
+
+def _search_payload():
+    return {"status": "ok", "ranked_data": {"totalCnt": "42", "law": [{"a": 1}, {"a": 2}]},
+            "warnings": ["nb_prefix_match: SECRET-QUERY matched", "Not A Code: x", {"code": "SOME_CODE"}, "nb_prefix_match: again"],
+            "notes": ["routed_to_nb: 2013헌바1"], "search_applied": {"search": 2, "scope": "본문", "defaulted": True},
+            "query_routed_to_nb": True, "routed_nb": "2013헌바1"}
+
+
+def test_log_row_has_result_summary_without_values(tmp_path):
+    body = tool_call_body()
+    entries, raw = run_logged(json_app(tool_result(_search_payload())), body, tmp_path)
+    e = entries[0]
+    assert e["result_total"] == 42 and e["result_rows"] == 2
+    assert e["warning_codes"] == ["nb_prefix_match", "SOME_CODE"]
+    assert e["note_codes"] == ["routed_to_nb"]
+    assert e["search_scope"] == 2 and e["search_defaulted"] is True and e["query_routed_to_nb"] is True
+    for leak in ("SECRET-QUERY", "2013헌바1", "fake-oc-arg-9999", "matched"):
+        assert leak not in raw
+
+
+def test_gateway_request_id_only_when_valid(tmp_path):
+    def run(rid):
+        writer = LogWriter(tmp_path / rid[:3].replace("/", "x"))
+        mw = LoggingMiddleware(json_app(tool_result({"status": "ok"})), writer=writer, tool_schemas=SCHEMAS)
+        asyncio.run(call(mw, make_scope(headers=[("x-request-id", rid)]), tool_call_body()))
+        writer.flush()
+        d = writer.dir if hasattr(writer, "dir") else None
+        files = list((tmp_path / rid[:3].replace("/", "x")).glob("*.jsonl"))
+        return json.loads(files[0].read_text().splitlines()[0])
+    assert run("req-ABC_123")["gateway_request_id"] == "req-ABC_123"
+    assert "gateway_request_id" not in run("bad id with spaces")
+    assert "gateway_request_id" not in run("x" * 65)
+
+
+def test_unknown_session_404_body_has_marker():
+    from lexlink.http_security import SessionBindingMiddleware, _SDK_NOT_FOUND
+    inner = json_app(_SDK_NOT_FOUND, status=404)
+    mw = SessionBindingMiddleware(inner)
+    sent = asyncio.run(call(mw, make_scope(headers=[("mcp-session-id", "a" * 32)]), b"{}"))
+    start = [m for m in sent if m["type"] == "http.response.start"][0]
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert start["status"] == 404
+    data = json.loads(body)
+    assert data["error"]["data"]["error_code"] == "session_not_found"
+    assert "initialize" in data["error"]["message"] and "세션" in data["error"]["message"]
+    assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
+    # other 404s are untouched
+    sent = asyncio.run(call(SessionBindingMiddleware(json_app({"x": 1}, status=404)),
+                            make_scope(headers=[("mcp-session-id", "a" * 32)]), b"{}"))
+    assert b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body") == b'{"x": 1}'
