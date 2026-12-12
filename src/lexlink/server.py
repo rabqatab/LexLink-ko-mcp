@@ -4166,7 +4166,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from ._helpers import ToolValidationError, slim_enabled
     from .as_of import (
         normalize_as_of, build_candidates, select_as_of, describe, day_before, is_repeal,
-        is_deleted_article, bupchik_units, scan_bupchik, expired_unknown,
+        is_deleted_article, bupchik_units, scan_bupchik, transitional_provisions, expired_unknown,
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date,
     )
@@ -6556,6 +6556,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             staged_checked = True
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
+                    # additive: 적용례·경과조치 of amendments promulgated after D that name this article
+                    # (never feeds partial_effect / in_force; computed after the scan above)
+                    try:
+                        latest_c = cands[-1]
+                        if latest_c["mst"] == mst and latest_c["effective_date"] == eff:
+                            later_units = []
+                        else:
+                            lfull = run_service(
+                                get_client=_get_client, target="eflaw", response_type=fmt,
+                                snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
+                                              "mst": latest_c["mst"], "ef_yd": latest_c["effective_date"]},
+                                sections="full")
+                            if lfull.get("status") != "ok":
+                                raise RuntimeError("later 부칙 unavailable")
+                            later_units = bupchik_units(parse_law_payload(lfull.get("raw_content", ""), fmt))
+                        trans = transitional_provisions(later_units, wanted[0], wanted[1], d)
+                        out["transitional_provisions"] = trans[:3] if slim else trans
+                        if slim and len(trans) > 3:
+                            omitted.append("transitional_provisions[3:]")
+                        if trans:
+                            caveats.append(
+                                f"{label}: 기준일({d}) 이후 공포된 개정의 부칙에 이 조문을 언급한 적용례·경과조치가 "
+                                f"{len(trans)}건 있습니다(transitional_provisions, 원문 발췌). 기준일 당시 적용 여부는 "
+                                "각 부칙 원문으로 확인하세요.")
+                    except Exception:  # best effort, additive only
+                        out["transitional_provisions"] = None
+                        caveats.append("이후 개정의 부칙을 조회하지 못해 적용례·경과조치(transitional_provisions)를 확인하지 못했습니다.")
                     pe = out["partial_effect"]
                     if slim and len(staged) > 2:
                         omitted.append("partial_effect.article_scan.matches[2:]")

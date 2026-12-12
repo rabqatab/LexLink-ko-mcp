@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_as_of`: `transitional_provisions` (issue #72)
+- New field with `article`: 적용례 and 경과조치 passages from the 부칙 of amendments promulgated after the 기준일 that name the queried article (가지조문, "제A조부터 제C조까지", 각 호 lists; article matching shared with `scan_bupchik`). Each item: `bupchik`, `announced_date`, `announcement_no`, `section` (e.g. `제2조(적용례)`), `kind`, original `text` (700 characters, `text_truncated`). Pure 시행일 clauses and "다음과 같이 개정한다" passages are not listed. Law-wide provisions that do not name the article are left out (the official MCP attaches them all, e.g. 13 items about 4KB).
+- Source: one extra `lawService` call for the law's latest version (its 부칙 holds every amendment). Best effort: on failure `transitional_provisions` is `null` with a caveat. A caveat notes when items exist; slim mode keeps 3.
+- Additive only: `partial_effect.possible`, `partial_effect.article_scan.article_staged_enforcement_found` and all other fields are computed as before from the chosen version's own 부칙 (regression tests compare them with and without later 부칙). Live: 주택임대차보호법 제6조 @2019-01-01 gives the 2020 계약갱신 적용례 (부칙 제17363호); 소득세법 제55조 @2022-01-01 gives a 경과조치 (제19196호); 민법 제840조 and 근로기준법 제53조 @2018-08-01 give none.
+
 #### `law_josub` / `eflaw_josub`: plain `hang`/`ho`/`mok` and no silent whole-article answers (issue #61)
 - Bug: `eflaw_josub(id="001706", jo="840", ho="6")` (민법 제840조 제6호) returned `status: ok` with the whole article, because law.go.kr only understands the 6-digit code (`HO=000600`) and silently ignores anything else, and also ignores a unit that does not exist. Measured live 2026-12-12: HANG/HO = 4-digit number + 2-digit branch (`000600` = 제6호, `000202` = 제2호의2, `000200` as HANG = 제2항); `HANG=②` gives `{}`; MOK is one Hangul letter percent-encoded once; MOK without HO, or HO/MOK without HANG on an article with numbered 항, is ignored.
 - New: `hang` accepts `2`, `"2"`, `"2항"`, `"제2항"`, `"②"`..`"㊿"`, `"000200"`; `ho` accepts `6`, `"6호"`, `"제6호"`, `"2의2"`, `"제2호의2"`, `"000600"`/`"000202"`; `mok` accepts `"가"`, `"가목"`, `"가."`, `"(가)"`. Full-width digits work. Bad values, a `hang`/`ho`/`mok` without `jo`, or a `mok` without `ho` are a `VALIDATION_ERROR` with hints, before any upstream call.
@@ -762,6 +767,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_as_of`: `transitional_provisions` (이슈 #72)
+- `article`을 주면 새 필드가 붙습니다. 기준일 이후 공포된 개정의 부칙 가운데 조회한 조문을 언급한 적용례·경과조치 원문입니다(가지조문, "제A조부터 제C조까지", 각 호 인식은 `scan_bupchik`과 같은 매칭). 항목: `bupchik`, `announced_date`, `announcement_no`, `section`(예: `제2조(적용례)`), `kind`, 원문 `text`(700자, `text_truncated`). 시행일 조항과 "다음과 같이 개정한다" 부분은 싣지 않고, 조문을 언급하지 않은 법 전체 규정도 싣지 않습니다(공식 MCP는 13건, 약 4KB를 모두 붙임).
+- 출처: 그 법의 최신 버전 `lawService` 1회 추가 호출(부칙에 모든 개정이 들어 있음). 실패하면 `transitional_provisions`는 `null`이고 caveat가 붙습니다. 항목이 있으면 caveat로 알리며 slim 모드는 3건만 둡니다.
+- 더하기만 합니다. `partial_effect.possible`, `partial_effect.article_scan.article_staged_enforcement_found`와 그 밖의 필드는 이전과 같이 선택된 버전 자신의 부칙으로 계산합니다(이후 부칙 유무에 따른 회귀 테스트). 실측: 주택임대차보호법 제6조 @2019-01-01은 2020년 계약갱신 적용례(부칙 제17363호), 소득세법 제55조 @2022-01-01은 경과조치(제19196호), 민법 제840조와 근로기준법 제53조 @2018-08-01은 없음.
 
 #### `law_josub` / `eflaw_josub`: `hang`/`ho`/`mok` 번호 그대로 입력, 조용한 조문 전체 응답 제거 (이슈 #61)
 - 버그: `eflaw_josub(id="001706", jo="840", ho="6")`(민법 제840조 제6호)이 `status: ok`로 조문 전체를 돌려줬다. law.go.kr은 6자리 코드(`HO=000600`)만 알아듣고 그 밖의 값은 오류 없이 무시하며, 존재하지 않는 항·호·목도 똑같이 무시한다. 2026-12-12 실측: HANG/HO = 4자리 번호 + 2자리 가지번호(`000600` = 제6호, `000202` = 제2호의2, HANG `000200` = 제2항), `HANG=②`는 `{}`, MOK은 한 글자를 한 번만 퍼센트 인코딩, HO 없는 MOK이나 항이 번호로 매겨진 조문에서 HANG 없는 HO/MOK는 무시된다.

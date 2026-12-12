@@ -401,6 +401,72 @@ def scan_bupchik(units: list[dict], article: int, branch: int, d: str, limit: in
     return hits
 
 
+_SECTION_TITLE_RE = re.compile(r"^\s*(제\d+조(?:의\d+)?)\s*\(([^)]*)\)")
+
+
+def _transitional_kind(title: str, text: str) -> str:
+    """'적용례' / '경과조치' for a 부칙 passage, '' when it is neither (시행일 clauses, 개정 instructions)."""
+    if "적용례" in title:
+        return "적용례"
+    if "경과조치" in title:
+        return "경과조치"
+    if "종전의 규정" in text or "종전 규정" in text or "경과조치" in text:
+        return "경과조치"
+    if "적용한다" in text or "적용하지 아니한다" in text or "적용되지 아니한다" in text:
+        return "적용례"
+    return ""
+
+
+def transitional_provisions(units: list[dict], article: int, branch: int, d: str,
+                            limit: int = 8, max_chars: int = 700) -> list[dict]:
+    """적용례·경과조치 passages of the 부칙 of amendments promulgated after ``d`` that name ``제N조[의B]``.
+
+    Reuses the article matching of ``scan_bupchik`` (가지조문, "제A조부터 제C조까지", 각 호 lists;
+    not another law's article, not the 부칙's own 제N조 number). Pure 시행일 clauses and
+    "다음과 같이 개정한다" passages are left out (the former is ``partial_effect.article_scan``'s job).
+    A passage is one 항-sized chunk under the nearest 제N조(제목) heading. Original text, cut to ``max_chars``.
+    """
+    items: list[dict] = []
+    for unit in units:
+        announced = str(unit.get("부칙공포일자", "") or "")
+        if not announced or announced <= d:
+            continue
+        lines = _flatten_lines(unit.get("부칙내용"))
+        header = lines[0].strip() if lines and lines[0].lstrip().startswith("부칙") else ""
+        chunks: list[list[str]] = []
+        for ln in lines:
+            if not chunks or _NEW_CHUNK_RE.match(ln):
+                chunks.append([ln])
+            else:
+                chunks[-1].append(ln)
+        section = ""
+        for chunk in chunks:
+            m = _SECTION_TITLE_RE.match(chunk[0])
+            if m:
+                section = f"{m.group(1)}({m.group(2)})"
+            text = "\n".join(s.strip() for s in chunk)
+            if "다음과 같이 개정한다" in text:
+                continue
+            title = section
+            kind = _transitional_kind(title, text)
+            if not kind:
+                continue
+            named = any(_names_article(sent, article, branch, at_chunk_start=(li == 0))
+                        for li, line in enumerate(chunk)
+                        for sent_ in _SENT_SPLIT_RE.split(line.strip())
+                        for sent in _CLAUSE_SPLIT_RE.split(sent_))
+            if not named:
+                continue
+            items.append({"bupchik": header or str(unit.get("부칙공포번호", "") or ""),
+                          "announced_date": announced,
+                          "announcement_no": str(unit.get("부칙공포번호", "") or ""),
+                          "section": section, "kind": kind,
+                          "text": text[:max_chars], "text_truncated": len(text) > max_chars})
+            if len(items) >= limit:
+                return items
+    return items
+
+
 def expired_unknown(cands: list[dict]) -> bool:
     """True when upstream lists no 현행 / 시행예정 row and the last version is not a repeal.
 
