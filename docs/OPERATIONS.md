@@ -32,7 +32,7 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 | 연결 | `initialize` → `Mcp-Session-Id`, 이후 요청마다 세션 헤더. 끝낼 때 `DELETE` | 세션 없음. 요청마다 `params._meta`에 `io.modelcontextprotocol/protocolVersion`·`clientCapabilities`(·`clientInfo`). 버전 확인은 `server/discover` |
 | 헤더 | 기존과 같음 | `Mcp-Method`(본문 `method`와 같아야 함), `tools/call`·`prompts/get`은 `Mcp-Name`=`params.name`, `resources/read`는 `Mcp-Name`=`params.uri`. 다르거나 없으면 `400`, JSON-RPC `-32020`. 비 ASCII 값은 `=?base64?…?=` |
 | GET/DELETE | SSE 스트림 / 세션 종료 | `405`(`Allow: POST`) |
-| 세션 바인딩·상한·유휴 만료 | 적용(`LEXLINK_MAX_SESSIONS`, `LEXLINK_SESSION_IDLE_TTL_SEC`) | 적용 안 함. 503 `too_many_sessions`도, 세션 404도 없음. 함께 온 `Mcp-Session-Id`는 무시 |
+| 세션 바인딩·상한·유휴 만료 | 적용(`LEXLINK_MAX_SESSIONS`, `LEXLINK_SESSION_IDLE_TTL_SEC`) | 적용 안 함. 503 `too_many_sessions`도, 세션 404도 없음. 함께 온 `Mcp-Session-Id`는 SDK에 넘기기 전에 지움 |
 | 인증·속도 제한·Host 검증·요청 로그·요청별 OC | 적용 | 적용 |
 
 - 도구 목록(`_meta["lexlink/policy"]` 포함)과 도구 결과는 두 세대가 같습니다. 2026 세대 결과에는 프로토콜 봉투 필드(`resultType`, `ttlMs`/`cacheScope`, `_meta["io.modelcontextprotocol/serverInfo"]`)가 더 붙습니다. 캐시 힌트는 설정하지 않았으므로 `ttlMs: 0`, `cacheScope: "private"`입니다.
@@ -42,7 +42,17 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 - stdio도 두 세대를 모두 받습니다.
 - SSE 전송(`TRANSPORT=sse`)은 2025 세대 전용이며 세션 바인딩을 우회하지 않습니다.
 
-의존성: `mcp>=2.3,<2.4`. SDK가 `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`를 함께 설치합니다(OpenTelemetry 미들웨어가 기본으로 켜져 있으나 수집기 설정이 없으면 기록하지 않음).
+의존성: `mcp==2.3.0`(정확히 고정). SDK가 `mcp-types`, `httpx2`, `opentelemetry-api`, `pyjwt[crypto]`를 함께 설치합니다. SDK가 기본으로 넣는 OpenTelemetry 미들웨어는 LexLink가 뺍니다(트레이스를 내보내지 않음).
+
+2025 세대 전송에서 965c068(mcp 1.26)과 달라진 점(도구·프롬프트·리소스 목록과 도구 결과는 같음):
+- `initialize` capabilities에 `experimental: {}`가 없습니다.
+- `lexlink://law/`(빈 이름)는 `invalid_name` 결과를 돌려줍니다(이전 오류 코드 0 "Unknown resource"). 없는 리소스는 `-32602`이고 `error.data.uri`가 붙습니다(이전 코드 0). `resources/read`는 지금처럼 보낸 URI를 그대로 돌려줍니다.
+- 없는 메서드는 `-32601 Method not found`(이전 `-32602`).
+- 전송 단계 오류(파싱 오류, 잘못된 요청, 세션 404)는 `"id": null`이고 메시지 문구가 다릅니다. 세션 404 본문은 LexLink가 EN/KO 안내로 바꿉니다.
+- `Accept`가 없거나 `Accept: */*`인 요청도 처리합니다(이전 406).
+- 세션 요청에 핸드셰이크 버전이 아닌 `MCP-Protocol-Version`(예: `2026-07-28`, 잘못된 값)을 붙이면 2026 경로로 가서 HTTP 400 `-32602`입니다(이전 400 `-32600` "Unsupported protocol version").
+
+공유 응답 캐시: 호출자 자신의 `X-LexLink-OC`가 응답 본문에 글자 그대로 들어 있으면(업스트림이 자유 문장에 OC를 되풀이하는 경우 등) 그 응답은 그 호출자에게만 마스킹해 돌려주고 캐시에 넣지 않습니다. 아주 짧거나 흔한 문자열인 OC는 그만큼 캐시 적중이 줄어듭니다.
 
 타이머와 상한(하나씩만 적용):
 - 세션 유휴 만료는 `LEXLINK_SESSION_IDLE_TTL_SEC`(기본 3600초) 하나뿐입니다. SDK 자체의 `session_idle_timeout`(SDK 기본 1800초)은 끕니다.
@@ -84,7 +94,7 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 
 기본 로그(JSONL, 하루 한 파일)에는 다음만 남습니다.
 
-`timestamp`, `token_id`(토큰 SHA-256 앞 12자; 토큰/이름 아님), `method`(알려진 MCP 메서드만, 그 외 `<unknown>`), `tool_name`(등록된 도구만, 그 외 `<unknown>`), 해당 도구 스키마에 선언된 인자 **키 이름**(값 없음; 선언되지 않은 키는 개수만 `unknown_arg_keys`), `status`(ok/error), `error_code`, `http_status`, `response_bytes`(상한을 넘어도 전체 크기), `duration_ms`, `client_ip`, `user_agent`(헤더, 200자 제한), `client_name`/`client_version`(요청 자신의 `params._meta["io.modelcontextprotocol/clientInfo"]`(2026-07-28 요청은 매번 보냄)가 있으면 그 값, 없으면 세션의 `initialize` 요청 `clientInfo`; 세션 값은 `mcp-session-id`별로 메모리에 기억하고 DELETE 시 삭제, 값은 100자 제한, 해당 세션을 만든 토큰의 요청에만 붙음; Streamable HTTP만), `protocol_version`(요청 헤더 `MCP-Protocol-Version`, 날짜 형식일 때만; 2025 세대 `initialize` 요청에는 헤더가 없어 생략), `tools/call`의 `upstream_calls`(그 도구 호출이 law.go.kr로 보낸 HTTP 요청 수, 캐시 적중이면 0, 301/302 리다이렉트는 1회로 셈). 같은 값이 `tools/call` 응답 `result._meta["lexlink/upstream_calls"]`(정수, 오류 결과 포함)로도 나가므로 MCP 트래픽만 보는 게이트웨이가 읽을 수 있습니다(HTTP와 stdio 공통; `content`/`structuredContent`는 그대로). `tools/call` 항목에는 결과 요약(값 아님, 있을 때만)도 붙습니다: `result_total`(업스트림 totalCnt 정수), `result_rows`(ranked_data 행 수), `warning_codes`/`note_codes`(`warning(s)`/`note(s)` 항목의 짧은 코드, 예 `nb_prefix_match`; `^[a-z0-9_]{2,40}$`에 맞는 `:` 앞부분 또는 dict의 `code`만, 중복 제거, 최대 10개; 문장은 기록하지 않음), `search_scope`(`search_applied.search`)와 `search_defaulted`, `query_routed_to_nb`(사건번호가 nb로 넘겨졌는지 true만; 번호 자체는 기록하지 않음). 도구 오류 코드는 기존 `error_code`에 그대로 남습니다. 요청 헤더 `X-Request-Id`가 `^[A-Za-z0-9_-]{1,64}$`에 맞으면 `gateway_request_id`로 기록해 게이트웨이 로그와 잇습니다(맞지 않으면 생략). 검색어·인자 값·OC·토큰은 이 필드들에 들어가지 않습니다. 클라이언트가 보낸 문자열은 제어문자를 제거하고 길이를 제한합니다. 캡처 상한을 넘으면 `truncated_capture: true`가 붙습니다.
+`timestamp`, `token_id`(토큰 SHA-256 앞 12자; 토큰/이름 아님), `method`(알려진 MCP 메서드만, 그 외 `<unknown>`), `tool_name`(등록된 도구만, 그 외 `<unknown>`), 해당 도구 스키마에 선언된 인자 **키 이름**(값 없음; 선언되지 않은 키는 개수만 `unknown_arg_keys`), `status`(ok/error), `error_code`, `http_status`, `response_bytes`(상한을 넘어도 전체 크기), `duration_ms`, `client_ip`, `user_agent`(헤더, 200자 제한), `client_name`/`client_version`(요청 자신의 `params._meta["io.modelcontextprotocol/clientInfo"]`(2026-07-28 요청은 매번 보냄)가 있으면 그 값, 없으면 세션의 `initialize` 요청 `clientInfo`; 세션 값은 `mcp-session-id`별로 메모리에 기억하고 DELETE 시 삭제, 값은 100자 제한, 해당 세션을 만든 토큰의 요청에만 붙음; Streamable HTTP만), `protocol_version`(요청 헤더 `MCP-Protocol-Version`, 날짜 형식일 때만; 2025 세대 `initialize` 요청에는 헤더가 없어 생략), `tools/call`의 `oc_source`(`header`/`server`, 헤더가 있었지만 거절되면 `invalid`; 값은 기록하지 않음), `tools/call`의 `upstream_calls`(그 도구 호출이 law.go.kr로 보낸 HTTP 요청 수, 캐시 적중이면 0, 301/302 리다이렉트는 1회로 셈). 같은 값이 `tools/call` 응답 `result._meta["lexlink/upstream_calls"]`(정수, 오류 결과 포함)로도 나가므로 MCP 트래픽만 보는 게이트웨이가 읽을 수 있습니다(HTTP와 stdio 공통; `content`/`structuredContent`는 그대로). `tools/call` 항목에는 결과 요약(값 아님, 있을 때만)도 붙습니다: `result_total`(업스트림 totalCnt 정수), `result_rows`(ranked_data 행 수), `warning_codes`/`note_codes`(`warning(s)`/`note(s)` 항목의 짧은 코드, 예 `nb_prefix_match`; `^[a-z0-9_]{2,40}$`에 맞는 `:` 앞부분 또는 dict의 `code`만, 중복 제거, 최대 10개; 문장은 기록하지 않음), `search_scope`(`search_applied.search`)와 `search_defaulted`, `query_routed_to_nb`(사건번호가 nb로 넘겨졌는지 true만; 번호 자체는 기록하지 않음). 도구 오류 코드는 기존 `error_code`에 그대로 남습니다. 요청 헤더 `X-Request-Id`가 `^[A-Za-z0-9_-]{1,64}$`에 맞으면 `gateway_request_id`로 기록해 게이트웨이 로그와 잇습니다(맞지 않으면 생략). 검색어·인자 값·OC·토큰은 이 필드들에 들어가지 않습니다. 클라이언트가 보낸 문자열은 제어문자를 제거하고 길이를 제한합니다. 캡처 상한을 넘으면 `truncated_capture: true`가 붙습니다.
 
 - 인자 값, 결과 본문, `Authorization` 헤더, 토큰은 기본으로 기록되지 않습니다.
 - `LEXLINK_LOG_ARGUMENTS=true`는 질의 내용(인자 값)만 남기고 결과 본문은 남기지 않습니다. 마찬가지로 개인정보 처리 방침을 확인한 뒤 사용하세요. `oc`/`token`/`authorization` 계열 키 제거와 OC 마스킹은 `LEXLINK_LOG_BODIES`와 같습니다.
@@ -99,10 +109,11 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 - 세션은 만든 토큰에 묶입니다(`SessionBindingMiddleware`). 다른 토큰이 `Mcp-Session-Id`(Streamable HTTP) 또는 `session_id` 쿼리(SSE `/messages/`)로 남의 세션을 POST/GET/DELETE 하면 앱을 호출하지 않고, 존재하지 않는 세션과 동일한 404를 돌려주므로 세션 존재 여부도 드러나지 않습니다. 세션 헤더 없는 모든 요청(메서드·쿼리 무관)은 세션을 만들 수 있으므로 앱 호출 전에 슬롯을 예약하고, 응답의 세션 id는 항상 바인딩합니다(2xx가 아닌 응답으로 만들어진 세션은 즉시 종료·해제). 쿼리 `session_id`는 SSE `/messages/`에서만 검사합니다. 서로 다른 세션 id를 여러 개 보내면 존재하지 않는 세션과 같은 404입니다. 바인딩은 소유자의 DELETE(2xx) 또는 종료 확인 뒤에만 제거되며(앱의 404만으로는 제거하지 않음), SSE 스트림이 끝나면 id는 모든 토큰에 404가 됩니다.
 - 바인딩은 메모리에 최대 `LEXLINK_MAX_SESSIONS`개(기본 10000)만 보관합니다. 오래된 항목을 쫓아내면 그 세션이 "바인딩 없는 세션"이 되어 다른 토큰이 쓸 수 있으므로, 상한에 도달하면 새 세션 생성을 503(`too_many_sessions`, `Retry-After`)으로 거절합니다(기존 세션은 유지). 클라이언트가 DELETE 없이 사라져도 `LEXLINK_SESSION_IDLE_TTL_SEC`(기본 3600초, `0`이면 끔) 동안 활동이 없으면 서버가 세션 자체를 종료(내부 DELETE)한 뒤 바인딩을 제거해 슬롯이 반환됩니다. 진행 중인 요청이나 열린 GET 스트림이 있는 세션은 유휴가 아니며, 종료에 실패하면 바인딩을 유지하고 세션별 지수 백오프(스윕 간격 min(TTL/4, 60)초에서 시작해 최대 15분)로 재시도하며 경고는 한 줄만 남깁니다(세션 id·트레이스백 없음). 내부 DELETE의 Host는 421/404가 아닌 응답을 받은 요청의 값만 쓰고, 없으면 `LEXLINK_ALLOWED_HOSTS`의 첫 항목을 씁니다. 만료된 세션 id로 온 요청은 소유자 포함 모든 토큰에 존재하지 않는 세션과 같은 404를 반환하므로 클라이언트는 새 세션을 시작하면 됩니다. 인증 없음 모드에서도 동작합니다. SSE 세션은 GET 스트림이 곧 세션이라 스트림 종료 시 정리되며 별도 만료가 없습니다. 단일 프로세스 한정입니다.
 - 알려진 한계: SSE 스트림이 끝난 뒤 mcp `SseServerTransport` 안에 세션당 작은 객체가 남을 수 있으며(비공개 속성이라 접근하지 않음) 프로세스 재시작으로 정리됩니다. Streamable HTTP에서는 `mcp` 2.x가 실패한 세션 생성 요청(421 등)과 종료된 세션을 스스로 버리므로 이전의 `_server_instances` 정리 코드는 없앴습니다. `LEXLINK_SESSION_IDLE_TTL_SEC=0`이면 유휴 만료는 없고 종료 실패한 비정상 세션만 스위퍼가 재시도합니다.
-- `mcp`는 `>=2.3,<2.4`로 고정되어 있습니다. 2026-07-28 우회는 SDK의 세대 분기 규칙(`MCP-Protocol-Version`이 initialize 핸드셰이크 버전 목록에 없으면 2026 세대)을 `http_security.is_modern_request`가 그대로 따라 하는 데 의존하고, 유휴 만료는 내부 DELETE(헤더 없음 → 2025 세대 경로)에 의존합니다. 상한을 올릴 때는 두 동작과 SDK 404 본문(`"message": "Session not found"`)을 다시 확인하세요(`tests/test_dual_protocol.py`).
+- `mcp`는 `==2.3.0`으로 고정되어 있습니다. 2026-07-28 우회는 SDK의 세대 분기 규칙(`MCP-Protocol-Version`이 initialize 핸드셰이크 버전 목록에 없으면 2026 세대)을 `http_security.is_modern_request`가 그대로 따라 하는 데 의존하고, 유휴 만료는 내부 DELETE(헤더 없음 → 2025 세대 경로)에 의존합니다. 상한을 올릴 때는 두 동작과 SDK 404 본문(`"message": "Session not found"`)을 다시 확인하세요(`tests/test_dual_protocol.py`).
 - 인증 없음 모드(`LEXLINK_ALLOW_NO_AUTH=true`)에서는 모든 요청의 token_id가 `noauth`로 같으므로 세션 바인딩은 아무 효과가 없습니다(세션 ID를 아는 누구나 사용 가능).
 - 401 응답은 로그에 남지 않고(인증이 가장 바깥 미들웨어) 속도 제한도 받지 않습니다. uvicorn 액세스 로그에서만 확인할 수 있습니다.
 - 동기 도구 함수는 워커 스레드(`anyio.to_thread`, 기본 최대 40개)에서 실행되어 느린 업스트림 호출이 이벤트 루프를 막지 않습니다(측정: `lsDelegated_service` 건축법 4.4~5.1초 동안 `cache_stats` 지연 1.56~4.07초 -> 0.00~0.02초). 업스트림 부하는 여전히 토큰별 `LEXLINK_MAX_CONCURRENCY`가 제한합니다. 한계: 워커는 최대 40개라, 40개 이상의 호출이 업스트림에서 멈춰 있으면 대기 중인 동기 도구(`cache_stats` 포함)가 그 뒤에 줄을 섭니다(측정: 12초짜리 호출 45개를 동시에 보내자 `cache_stats`가 10.56초 대기). 클라이언트가 호출을 취소해도 워커 스레드의 업스트림 요청은 응답이 돌아오거나 타임아웃(`LEXLINK_TIMEOUT`, 기본 60초)이 될 때까지 계속 실행됩니다. 타임아웃을 짧게 두면 멈춘 호출이 워커를 점유하는 시간이 줄어듭니다.
+- HTTP 모드는 SDK 로거 `mcp.server.mcpserver.server`, `mcp.server.mcpserver.resolve`를 WARNING으로 올립니다. 2.x는 실패한 리소스 읽기의 URI(법령명 등 질의 내용)와 도구 오류 문구를 INFO로 남기기 때문입니다. 예상하지 못한 도구 예외는 ERROR로 남고 OC는 마스킹됩니다.
 - 이전 형식(요청/응답 병합 로그)을 읽는 `log_processor.py`는 새 형식을 처리하지 않습니다.
 
 ### 실제 서버로 확인한 동작
