@@ -191,10 +191,56 @@ _CUT_RE = re.compile(r"^(?P<path>[^:]+): (?P<b>\d+)(?P<u>자|건) 중 (?P<a>\d+)
 
 
 NEXT_OFFSET_WARNING = "주의: next_offset은 잘린 부분을 건너뜀 — max_chars를 줄여 다시 호출"
-# #84: one article larger than the SLIM limit; a smaller max_chars cannot help, a 항 at a time can
-ONE_UNIT_WARNING = ("주의: 이 조문은 SLIM 크기 한도보다 커서 전부 받을 수 없음(next_offset은 잘린 부분을 건너뜀) — "
-                    "law_josub/eflaw_josub에 jo와 hang을 주어 항 단위로 조회")
+# #84: one article larger than the SLIM limit; a smaller max_chars cannot help, a smaller unit can
+ONE_UNIT_WARNING = "주의: 이 조문은 SLIM 크기 한도보다 커서 전부 받을 수 없음(next_offset은 잘린 부분을 건너뜀)"
 SKIP_WARNINGS = (NEXT_OFFSET_WARNING, ONE_UNIT_WARNING)
+_UNIT_LEVELS = {"항": 1, "paragraphs": 1, "호": 2, "items": 2, "목": 3, "subitems": 3}
+
+
+def _numbered_hang(result: dict) -> bool:
+    """True when the (first) article of the response has numbered 항 (항번호)."""
+    try:
+        from .sizing import _raw_units
+        units = _raw_units(result) or []
+    except Exception:
+        return True
+    if not units:
+        return True
+    hang = units[0].get("항")
+    items = hang if isinstance(hang, list) else [hang] if isinstance(hang, dict) else []
+    return any(isinstance(h, dict) and str(h.get("항번호") or "").strip() for h in items)
+
+
+def unit_hint(result: dict, slim_cut: list) -> str:
+    """What actually gets a cut article whole under SLIM: the josub unit arguments one level
+    below the deepest 항/호/목 list the guard cut (no hang for an article without numbered 항)."""
+    need = 0
+    for entry in slim_cut:
+        m = _CUT_RE.match(str(entry))
+        if not m:
+            continue
+        path = m.group("path")
+        if not (path.startswith("article") or _in_article_unit(path)):
+            continue
+        need = max([need] + [_UNIT_LEVELS[x] for x in path.split(".") if x in _UNIT_LEVELS])
+    if need == 0:
+        return "조문 본문 자체가 한도보다 큼 — SLIM_RESPONSE 없이 조회"
+    numbered = _numbered_hang(result)
+    if need == 1 and numbered:
+        return "law_josub/eflaw_josub에 jo와 hang을 주어 항 단위로 조회(한 항도 크면 ho까지)"
+    args = (["jo", "hang"] if numbered else ["jo"]) + ["ho"] + (["mok"] if need >= 3 else [])
+    unit = "목" if need >= 3 else "호"
+    listed = " 와 ".join(args).replace(" 와 ", "와 ") if len(args) == 2 else ", ".join(args)
+    return f"law_josub/eflaw_josub에 {listed}를 주어 {unit} 단위로 조회"
+
+
+def _warning_tail(statement: str) -> Optional[str]:
+    """The skip warning at the end of a statement (with its hint), or None."""
+    for w in SKIP_WARNINGS:
+        i = statement.find(w)
+        if i >= 0:
+            return statement[i:].rstrip(".")
+    return None
 PAGED_LISTS = ("조문단위", "lexlink_toc")  # paged item lists: a dropped item is skipped by next_offset
 
 
@@ -239,7 +285,7 @@ def _skip_warning(result: dict, slim_cut: list) -> Optional[str]:
         elif m.group("u") == "자" and (leaf in body_leaves or path == "raw_content"):
             text = True
     if nested and not dropped and _units_on_page(result) == 1:
-        return ONE_UNIT_WARNING
+        return f"{ONE_UNIT_WARNING} — {unit_hint(result, slim_cut)}"
     return NEXT_OFFSET_WARNING if (nested or dropped or text) else None
 
 
@@ -529,13 +575,15 @@ def _short_forms(statement: str):
         warn = []
         if "SLIM_RESPONSE" in statement and "SLIM_RESPONSE" not in head:
             warn.append("[SLIM_RESPONSE로 잘림]")
-        warn += [w for w in SKIP_WARNINGS if w in statement and w not in head]
+        tail = _warning_tail(statement)
+        if tail and tail not in head:
+            warn.append(tail)
         text = head + "…" + ("".join(" " + w for w in warn))
         if len(text) < seen:
             seen = len(text)
             yield text
     warn = ([w for w in ("[SLIM_RESPONSE로 잘림]",) if "SLIM_RESPONSE" in statement]
-            + [w for w in SKIP_WARNINGS if w in statement])
+            + [w for w in (_warning_tail(statement),) if w])
     if warn and len(" ".join(warn)) < seen:
         yield " ".join(warn)
 
@@ -574,12 +622,18 @@ def amend_own_statement(result: dict, out: dict, slim_cut: list, limit_bytes: Op
         if m and (m.group("path").startswith("article") or _in_article_unit(m.group("path"))):
             article_cut = True
     base = _COUNTS_RE.sub(ARTICLE_CUT_NOTE, st, count=1) if article_cut else st
+    short = _COUNTS_RE.sub("SLIM_RESPONSE로 잘림", st, count=1) if article_cut else st
+    if article_cut and short == st:      # a statement without the counts: say it was cut
+        base, short = st + ". " + ARTICLE_CUT_NOTE, st + ". SLIM_RESPONSE로 잘림"
     warn = _skip_warning(result, slim_cut)
-    variants = [base + f". {warn}" if warn else base]
-    if warn and base != st:
-        variants.append(base)
-    if article_cut and base != st:
-        variants.append(_COUNTS_RE.sub("SLIM_RESPONSE로 잘림", st, count=1))
+    head = st.split(", ")[0]
+    variants = []
+    if warn:  # the skip warning survives whenever anything with it fits
+        variants += [base + f". {warn}", short + f". {warn}", head + f". {warn}", warn]
+    if article_cut:
+        hint = unit_hint(result, slim_cut)
+        variants += [base + f". 전부 받으려면 {hint}", short + f". 전부 받으려면 {hint}"]
+    variants += [base, short]
     for text in variants:
         if text == st:
             return out
@@ -588,6 +642,27 @@ def amend_own_statement(result: dict, out: dict, slim_cut: list, limit_bytes: Op
         if limit_bytes is None or _json_size(cand) <= limit_bytes:
             return cand
     return out
+
+
+def toc_page_note(result: dict, out: dict, args: Optional[dict], limit_bytes: Optional[int]) -> dict:
+    """A tool's own statement (#64 article view) on a TOC page with a next page (brief + jo):
+    add which TOC entries this page holds and the next offset. Left as is when it does not fit."""
+    from ._helpers import _json_size
+    st, toc, nxt = out.get("statement"), result.get("lexlink_toc"), result.get("next_offset")
+    if not isinstance(st, str) or not isinstance(toc, list) or nxt is None:
+        return out
+    try:
+        start = int((args or {}).get("offset") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    total = result.get("toc_total")
+    note = (f"목차 {_n(total) + '개 중 ' if isinstance(total, int) else ''}{start + 1}~{start + len(toc)}번째만"
+            f"(다음 offset={nxt})")
+    cand = dict(out)
+    cand["statement"] = st.rstrip(".") + f"; {note}"
+    if limit_bytes is not None and _json_size(cand) > limit_bytes:
+        return out
+    return cand
 
 
 def with_statement(tool: str, fn, limit=None):
@@ -614,8 +689,10 @@ def with_statement(tool: str, fn, limit=None):
         if not isinstance(out, dict) or not isinstance(res, dict):
             return out
         cut = _new_cut_fields(res, out)
-        if "statement" in res and cut is not None and "statement" in out:
-            return amend_own_statement(res, out, cut, SLIM_MAX_BYTES if slim_enabled() else None)
+        if "statement" in res and "statement" in out:
+            lim = SLIM_MAX_BYTES if slim_enabled() else None
+            out = toc_page_note(res, out, _args(a, kw), lim)
+            return amend_own_statement(res, out, cut, lim) if cut is not None else out
         st = _statement_for(tool, res, _args(a, kw), cut)
         if not st or "statement" in out:
             return out

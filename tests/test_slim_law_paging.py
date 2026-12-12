@@ -202,6 +202,17 @@ def test_slim_large_jo_article_statement_does_not_claim_the_cut_counts(call, mon
     units = json.loads(StubClient.payload["law"])["법령"]["조문"]["조문단위"]
     assert [e for p in pages for e in p["lexlink_toc"]] == [sizing.toc_entry(u) for u in units]
     assert all("항 31개" not in p["statement"] for p in pages)
+    assert "law_josub/eflaw_josub에 jo와 hang을 주어 항 단위로 조회" in one["statement"]   # plain jo call: josub hint
+    assert pages[0]["statement"].count("다음 offset=") == 1 and f"목차 {pages[0]['toc_total']}개 중 1~" in pages[0]["statement"]
+
+
+def test_brief_with_jo_statement_names_the_toc_page_without_slim(call):
+    StubClient.payload["law"] = toc_law()
+    StubClient.payload["jo"] = jo_article()
+    first = call("law_service", mst="1", jo="000200", sections="brief", max_chars=1000)
+    n = first["next_offset"]
+    assert first["statement"].endswith(f"; 목차 {first['toc_total']:,}개 중 1~{n}번째만(다음 offset={n})")
+    assert first["statement"].startswith("합성민법 제2조(정의)")
 
 
 # ---------------------------------------------------------------- without SLIM: unchanged
