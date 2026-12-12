@@ -2386,9 +2386,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         unsupported; a failure is never not_found), ``checks``, ``source_text`` (cited unit, at most
         1500 chars), ``source_url``; statutes add ``constitutional``, precedents ``hit`` and
         ``overruled``. English keys only. Law names resolve strictly through law_as_of (official
-        name, 법령약칭명 or registered alias). An unresolved name with near matches is ambiguous +
-        law_name_unresolved with ``closest_law_candidates``; not_found + law_not_found only when
-        there is no candidate.
+        name, 법령약칭명 or registered alias). A name that does not resolve is not_found +
+        law_not_found (the name as written does not exist), with ``closest_law_candidates`` as
+        "did you mean" information when there are near matches.
         quoted_numbers are compared with the cited unit only (2년 = 24개월, 1주 = 7일, old "3월내" =
         3개월): another value of the same kind is a mismatch, a number absent from the unit is
         ambiguous. A requested check that fails never yields verified.
@@ -4530,33 +4530,22 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     HISTORY_MAX_PAGES = 30  # safety cap: 100 rows/page
 
     def _name_only_candidates(name: str, resolved_oc: str, limit: int = 3) -> list:
-        """Near-match candidates when the name search returned no row at all ("개인정보법"): known
-        names and aliases (resolver) plus the lsAbrv list when it is already cached (no upstream
-        call). difflib ratio >= 0.75 on the normalized names; at most ``limit``."""
+        """Near-match candidates when the name search returned no row at all ("개인정보법"). The pool is
+        the STATIC seed alias table only (never the lsAbrv cache or learned aliases), so the same name
+        always gives the same candidates whatever the cache holds. difflib ratio >= 0.8, at most
+        ``limit``. No upstream call."""
+        from .resolver import SEED_ALIASES
         want = normalize_law_name(name)
         if not want:
             return []
-        pool: dict = {}   # official name -> (best score, law_id)
-
-        def consider(key: str, official: str, law_id: str = "") -> None:
-            if not key or not official:
-                return
-            score = difflib.SequenceMatcher(None, want, normalize_law_name(key)).ratio()
-            if score >= 0.75 and score > pool.get(official, (0, ""))[0]:
-                pool[official] = (score, law_id or pool.get(official, (0, ""))[1])
-
-        resolver = get_resolver()
-        for key, official in resolver.alias_items():
-            consider(key, official, resolver.get_law_id(official) or "")
-        cached = get_cache().get("lsAbrv", map_params_to_upstream({"oc": resolved_oc, "target": "lsAbrv", "type": "JSON"}))
-        if cached is not None and cached.get("status") == "ok":
-            _, root = parse_json_root(cached.get("raw_content", ""))
-            for r in (as_list(root.get("law")) if isinstance(root, dict) else []):
-                if isinstance(r, dict):
-                    for key in (r.get("법령약칭명"), r.get("법령명한글")):
-                        consider(str(key or ""), str(r.get("법령명한글") or ""), str(r.get("법령ID") or ""))
-        best = sorted(pool.items(), key=lambda kv: -kv[1][0])[:limit]
-        return [{"law_name": n, "law_id": lid, "law_type": ""} for n, (_, lid) in best]
+        pool: dict = {}   # official name -> best score
+        for key, official in SEED_ALIASES.items():
+            for k in (key, official):
+                score = difflib.SequenceMatcher(None, want, normalize_law_name(k)).ratio()
+                if score >= 0.8 and score > pool.get(official, 0):
+                    pool[official] = score
+        best = sorted(pool.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+        return [{"law_name": n, "law_id": "", "law_type": ""} for n, _ in best]
 
     def _registered_abbreviation(name: str, resolved_oc: str):
         """Official 법령명한글 for a registered 법령약칭명 (#81), None when there is none, or an upstream

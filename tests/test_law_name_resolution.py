@@ -439,15 +439,26 @@ def test_zero_row_search_still_gives_name_candidates(tools):
     assert not any(p.get("target") == "lsAbrv" for _, p in BaseFake.calls)   # no lsAbrv fetch
 
 
-def test_zero_row_candidates_use_a_cached_lsabrv_list(tools):
+def test_zero_row_candidates_do_not_depend_on_cache_or_learning(tools):
+    # the same name gives the same candidates whether or not lsAbrv is cached or aliases were learned
     from lexlink.cache import get_cache
     from lexlink.params import map_params_to_upstream
+    from lexlink.resolver import get_resolver
+    cold = {n: tools("law_as_of")(law_name=n, as_of="20250601")["candidates"] for n in ("개인정보법", "노동법", "가족법")}
     get_cache().put("lsAbrv", map_params_to_upstream({"oc": "test", "target": "lsAbrv", "type": "JSON"}),
-                    {"status": "ok", "raw_content": json.dumps({"LsAbrvSearch": {"totalCnt": "1", "law": [
-                        {"법령명한글": "가상 시험 법률", "법령약칭명": "가상시험법", "법령ID": "099999"}]}}, ensure_ascii=False)})
-    out = tools("law_as_of")(law_name="가상시험법률", as_of="20250601")
-    assert out["reason"] == "LAW_NOT_FOUND"
-    assert {"law_name": "가상 시험 법률", "law_id": "099999", "law_type": ""} in out["candidates"]
+                    {"status": "ok", "raw_content": json.dumps({"LsAbrvSearch": {"totalCnt": "2", "law": [
+                        {"법령명한글": "노동위원회법", "법령약칭명": "노동위법", "법령ID": "001111"},
+                        {"법령명한글": "가족관계의 등록 등에 관한 법률", "법령약칭명": "가족법", "법령ID": "010444"}]}},
+                        ensure_ascii=False)})
+    get_resolver().learn_from_results([{"법령명한글": "개인정보법 시험법", "법령약칭명": "개인정보시험법",
+                                        "현행연혁코드": "현행", "공포일자": "20250101"}])
+    try:
+        warm = {n: tools("law_as_of")(law_name=n, as_of="20250601")["candidates"] for n in ("개인정보법", "노동법")}
+    finally:
+        get_resolver()._aliases.pop("개인정보시험법", None)
+        get_resolver()._aliases.pop("개인정보법 시험법", None)
+    assert warm["개인정보법"] == cold["개인정보법"] == [{"law_name": "개인정보 보호법", "law_id": "", "law_type": ""}]
+    assert warm["노동법"] == cold["노동법"]
 
 
 def test_abbreviation_row_rank_orders_current_then_scheduled_then_history():

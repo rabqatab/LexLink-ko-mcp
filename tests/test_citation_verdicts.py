@@ -777,12 +777,12 @@ def test_bound_words_nits():
         ["match", "match", "match", "match", "bound_mismatch"]
 
 
-def test_unresolved_informal_name_with_candidates_is_ambiguous():
+def test_unresolved_name_is_not_found_with_candidates_as_information():
     lnf = {"status": "error", "error_code": "VALIDATION_ERROR", "message": "x", "reason": "LAW_NOT_FOUND",
            "candidates": [{"law_name": "개인정보 보호법", "law_id": "011357", "law_type": "법률"}]}
     c = _run([{"law_name": "개인정보법", "article": 15}], lnf)[0]["citations"][0]
-    assert c["verdict"] == "ambiguous" and c["reasons"] == ["law_name_unresolved"]
+    assert c["verdict"] == "not_found" and c["reasons"] == ["law_not_found"]
     assert c["closest_law_candidates"] == [{"law_name": "개인정보 보호법", "law_id": "011357", "law_type": "법률"}]
     lnf_none = {**lnf, "candidates": []}
     c = _run([{"law_name": "없는법", "article": 1}], lnf_none)[0]["citations"][0]
-    assert c["verdict"] == "not_found" and c["reasons"] == ["law_not_found"]
+    assert c["verdict"] == "not_found" and c["reasons"] == ["law_not_found"] and "closest_law_candidates" not in c
