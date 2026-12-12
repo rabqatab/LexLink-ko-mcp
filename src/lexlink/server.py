@@ -1974,7 +1974,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             sort: Sort order - "lasc"|"ldes"|"dasc"|"ddes"|"nasc"|"ndes" (a sort disables the relevance re-ranking)
             org: Court type code (400201=Supreme Court, 400202=lower courts)
             curt: Court name (대법원, 서울고등법원, etc.)
-            jo: Referenced law name (형법, 민법, etc.)
+            jo: Referenced law name (형법, 민법, etc.), optionally with an article ("민법 제840조"). A 가지조문
+                ("민법 제839조의2") is sent as "민법 제839조의 2" (the plain form returns 0 upstream); the upstream matches
+                it by token, not exactly, so rows may cite another article (see `notes`, `filters_applied.jo`)
             gana: Dictionary search (ga, na, da, ...)
             date: Decision date (YYYYMMDD). The upstream ignores `date`, so it is sent as
                 prnc_yd=D~D and echoed in `filters_applied`; combining it with a different prnc_yd is an error.
@@ -2031,6 +2033,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if routed_nb:
                 nb = guards.normalize_case_number(routed_nb)
                 query = "*"
+        jo_sent, jo_info = prec_extras.normalize_ref_jo(jo)
+        if query != "*":
+            jo_sent = jo  # upstream ignores JO when a query is sent: do not rewrite it (decided after nb routing)
         constitutional_hint = (not nb and search in (None, 1) and prec_extras.is_constitutional_case_number(query))
         search_defaulted = False
         if search is None and query != "*":
@@ -2045,7 +2050,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if sort: snake_params["sort"] = sort
         if org: snake_params["org"] = org
         if curt: snake_params["curt"] = curt
-        if jo: snake_params["jo"] = jo
+        if jo:
+            snake_params["jo"] = jo_sent
+            if query == "*":
+                # measured 2026-12-13: with any `query` (even "*") the upstream ignores JO and reads the query as a
+                # 참조법령 name (JO="민법 제840조" + query="*" -> all 176,256 rows; JO alone -> 367). JO filters only
+                # when no query is sent at all.
+                snake_params.pop("query", None)
         if gana: snake_params["gana"] = gana
         if prnc_yd: snake_params["prnc_yd"] = prnc_yd
         if nb: snake_params["nb"] = nb
@@ -2062,6 +2073,29 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         guards.attach_filters_applied(response, date_applied)
         guards.check_nb_exactness(response, nb)
         if isinstance(response, dict) and response.get("status") == "ok":
+            if jo:
+                applied = query == "*"
+                # applied = sent upstream (not "matched"); the upstream filter is a token match
+                fa = {"requested": jo, "sent": jo_sent if applied else None, "applied": applied,
+                      "branch_article": jo_info["article"] if applied and jo_info and jo_info["branch"] else None,
+                      "match": "upstream token match, not exact (superset possible)" if applied and jo_info else None}
+                guards.attach_filters_applied(response, {"jo": fa})
+                if not applied:
+                    guards.add_warnings(response, f"jo={jo!r}는 적용되지 않았습니다: 업스트림은 query가 있으면 JO를 무시하고 query를 참조법령명으로 "
+                                        "읽습니다(JO와 키워드 query의 AND 검색은 없음). 키워드를 빼고(query 비움 또는 \"*\") jo만 쓰거나, "
+                                        "query='\"제N조\"', search=2 처럼 따옴표 조문 구문으로 본문 검색하세요")
+                else:
+                    if jo_info:
+                        guards.add_notes(response, *prec_extras.ref_jo_notes(jo_info))
+                    if not _ranked_prec_count(response):
+                        if jo_info:
+                            art = f"{jo_info['law']} {jo_info['article']}".strip()
+                            hint = (f"0건: jo는 '법령명 제N조' 형태만 안정적으로 걸러집니다. 항·호를 빼고 jo={art!r}로 다시 시도하거나, "
+                                    f"query='\"{jo_info['article']}\"', search=2 로 본문 검색하세요")
+                        else:
+                            hint = (f"0건: jo={jo!r}에 해당하는 참조법령이 없습니다. 법령명을 공식 명칭(예: '민법', '근로기준법')으로 "
+                                    "쓰고 약칭·띄어쓰기를 확인하세요")
+                        response["hints"] = list(response.get("hints") or []) + [hint]
             if search:
                 response["search_applied"] = {
                     "search": search, "scope": {1: "사건명", 2: "본문 전문검색", 3: "참조판례"}[search],
@@ -2101,6 +2135,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         sections: Optional[str] = None,
         offset: Optional[int] = None,
         max_chars: Optional[int] = None,
+        check_overruled: bool = False,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
@@ -2130,6 +2165,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             Size fields (summary, brief, paged results): `full_chars` (all text), `full_body_chars` (판례내용),
                 `full_opinions` (absent: no separate opinions; object: counts and `chars` after the majority
                 end; null: mentioned but not mappable) - all in characters, not bytes.
+            check_overruled: Default false (response unchanged, no extra upstream calls). When true, runs the
+                `prec_status` scan for this precedent and adds `overruled_check` {verdict (overruled_found /
+                possible_overruling_needs_review / not_found_in_scan / incomplete_search / unknown /
+                unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
+                id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
+                same keys in every outcome. 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
+                is not "never overruled". On a failed check the precedent is still returned with verdict
+                "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -2166,7 +2209,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                           summary_required_fields=["판시사항", "판결요지"],
                           body_fields=["판시사항", "판결요지", "판례내용"])
         out = guards.add_notes(dict(response), guards.LM_NOT_SENT_NOTE if lm else None)
-        return guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        out = guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        if check_overruled and out.get("status") == "ok" and not offset:
+            from .precedent_status import run_overruled_check
+            out["overruled_check"] = run_overruled_check(get_client=_get_client, oc=resolved_oc, prec_id=id)
+        return out
 
     # ==================== prec_status (precedent citator) ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -4307,7 +4354,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     def _resolve_law_versions(law_name: str, resolved_oc: str, response_type: str,
                               need_history: bool = False, law_id: str = "",
-                              include_repealed: bool = False) -> dict:
+                              include_repealed: bool = False,
+                              max_pages: int = HISTORY_MAX_PAGES) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         Step 1: eflaw search by name → rows for the best-matching 법령ID
@@ -4373,7 +4421,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             fetched: list = []
             raw_count = 0
             page = 1
-            while page <= HISTORY_MAX_PAGES:
+            while page <= max_pages:
                 lid_params = {
                     "oc": resolved_oc, "target": "eflaw", "type": response_type,
                     "lid": law_id, "display": 100, "page": page, "nw": "1,2,3",
@@ -4392,9 +4440,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 _, total = _items_from_result(lid_result, response_type)
                 if not raw_rows or raw_count >= total:
                     break
-                if page == HISTORY_MAX_PAGES:
+                if page == max_pages:
                     info["warnings"] = [
-                        f"연혁 조회가 {HISTORY_MAX_PAGES}페이지({raw_count}행)에서 중단되었습니다 "
+                        f"연혁 조회가 {max_pages}페이지({raw_count}행)에서 중단되었습니다 "
                         f"(upstream 총 {total}행): 오래된 개정 이력이 누락되었을 수 있습니다"
                     ]
                 page += 1
@@ -5357,8 +5405,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             result["warning"] = warning
         return result
 
+    def _clean_law_name(name: str) -> str:
+        """Query form: no quotes/brackets around the name, ·→ㆍ (law names use ㆍ)."""
+        return re.sub(r"[「」『』\"'“”‘’]", "", name or "").replace("·", "ㆍ").strip()
+
     def _squash_law_name(name: str) -> str:
-        return re.sub(r"\s+", "", (name or "").replace("·", "ㆍ"))
+        return re.sub(r"\s+", "", _clean_law_name(name))
 
     def _name_check(requested: str, resolved: dict):
         """(error response | None, warnings): the resolved law must be the requested one.
@@ -5372,6 +5424,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return None, []
         abbrs = {_squash_law_name(r.get("법령약칭명", "")) for r in resolved.get("rows", []) if isinstance(r, dict)}
         if want and want in abbrs:
+            return None, [f"resolved_name_differs: 요청 '{requested}'은 약칭이며 '{got}'(법령ID {resolved.get('law_id', '')})로 조회했습니다."]
+        alias = get_resolver().resolve(_clean_law_name(requested))
+        if alias and _squash_law_name(alias) == _squash_law_name(got):
             return None, [f"resolved_name_differs: 요청 '{requested}'은 약칭이며 '{got}'(법령ID {resolved.get('law_id', '')})로 조회했습니다."]
         err = create_error_response(
             error_code=ErrorCode.NOT_FOUND,
@@ -5447,7 +5502,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if cur_rows:
                 resolved_mst = str(cur_rows[0].get("법령일련번호", "") or "")
         else:
-            name = require_text(law_name, "law_name").replace("·", "ㆍ")
+            name = _clean_law_name(require_text(law_name, "law_name"))
             resolved = _resolve_law_versions(name, resolved_oc, "JSON")
             if resolved.get("status") == "error":
                 return resolved
@@ -5494,6 +5549,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         return out
 
     # ==================== TOOL: upcoming_changes ====================
+    UPCOMING_HISTORY_PAGES = 3       # 100 rows/page, newest first: bounds the history lookup
     UPCOMING_DIFF_CAP = 3            # MSTs compared per call (2 upstream calls each)
     UPCOMING_TEXT_EACH = 2500        # chars of old_text / new_text kept per version
     UPCOMING_TEXT_TOTAL = 12000      # chars of old_text + new_text kept over all versions
@@ -5586,13 +5642,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         num = branch = None
         if article is not None and str(article).strip() != "":
             num, branch = normalize_article(article, article_branch)
-        name = require_text(law_name, "law_name").replace("·", "ㆍ") if has_name else ""
-        info = _resolve_law_versions(name, resolved_oc, "JSON", need_history=True, law_id=law_id or "")
+        name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
+        info = _resolve_law_versions(name, resolved_oc, "JSON", need_history=True, law_id=law_id or "",
+                                     max_pages=UPCOMING_HISTORY_PAGES)
         if info.get("status") == "error":
             return info
         warnings = list(info.get("warnings") or [])
         if has_name and law_id:
             warnings.append("conflicting_identifiers: law_name과 law_id를 함께 줬습니다. law_id만 사용했습니다.")
+            mismatch, _ = _name_check(name, info)
+            if mismatch:
+                warnings.append(f"name_does_not_match_law_id: law_id {law_id}의 법령은 '{info['law_name']}'이며 요청한 law_name '{name}'과 다릅니다.")
         elif has_name:
             name_err, name_warn = _name_check(name, info)
             if name_err:
@@ -5637,7 +5697,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                            "note": f"MST {prev_mst}와 {mst}의 공포일자·공포번호가 같아 직전 버전을 정할 수 없어 비교하지 않았습니다."}
                 elif min(by_mst[prev_mst]["dates"]) > min(e["dates"]):
                     rec["article_diff"] = {"skipped": "inconsistent_order",
-                                           "note": f"MST {prev_mst}는 {mst}보다 먼저 공포됐지만 시행일이 더 늦어 새/옛 버전 순서가 일관되지 않아 비교하지 않았습니다."}
+                                           "note": f"MST {prev_mst}는 {mst}보다 먼저 공포됐지만 시행일이 더 늦어 새/옛 버전 순서가 일관되지 않아 비교하지 않았습니다. "
+                                           f"직접 비교하려면 article_amendment_diff(mst_old={prev_mst}, mst_new={mst}, article=…)를 쓰세요."}
                 elif diffs_done >= UPCOMING_DIFF_CAP:
                     rec["article_diff"] = {"note": f"비교는 시행예정 {UPCOMING_DIFF_CAP}건까지만 합니다."}
                 else:
@@ -6273,7 +6334,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D and returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
+        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D. Returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
 
         law.go.kr has no "in force on D" query: its ef_yd arguments are a 시행일 range
         filter (search) or a revision selector that must equal one of an MST's own 시행일

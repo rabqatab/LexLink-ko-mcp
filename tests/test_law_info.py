@@ -57,8 +57,12 @@ class FakeClient:
             elif params.get("query"):
                 q = params["query"].replace(" ", "")
                 rows = [r for r in rows if q in r.get("법령명한글", "").replace(" ", "")]
+            total = len(rows)
+            if params.get("LID"):
+                size, page = int(params.get("display", 100)), int(params.get("page", 1))
+                rows = rows[(page - 1) * size: page * size]
             return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
-                {"LawSearch": {"target": "eflaw", "totalCnt": str(len(rows)), "page": 1, "law": rows}},
+                {"LawSearch": {"target": "eflaw", "totalCnt": str(total), "page": 1, "law": rows}},
                 ensure_ascii=False)}
         mst = str(params.get("MST") or "")
         if params.get("JO"):
@@ -296,3 +300,49 @@ def test_upcoming_requires_law(tools):
 def test_policies_registered():
     from lexlink.tool_policy import TOOL_POLICIES
     assert TOOL_POLICIES["law_info"]["category"] == "law" and TOOL_POLICIES["upcoming_changes"]["category"] == "law_history"
+
+
+def test_history_lookup_is_capped_at_three_pages(tools):
+    rows = [_row("100", "20260101", "20251201", "1", code="현행")] + [
+        _row(str(1000 + i), f"2027{i % 12 + 1:02d}01", "20260601", str(i)) for i in range(450)]
+    FakeClient.rows_override = rows
+    out = tools("upcoming_changes", law_name="시험법")
+    hist = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+    assert len(hist) == 3 and [int(p["page"]) for p in hist] == [1, 2, 3]
+    assert any("3페이지" in w for w in out["warnings"])
+    # law_amendment_summary keeps its own (larger) cap
+    FakeClient.calls = []
+    tools("law_amendment_summary", law_name="시험법")
+    # pages 1-3 are cached from the call above; 4 and 5 prove the cap is not 3 here
+    assert [int(p["page"]) for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")] == [4, 5]
+
+
+def test_quoted_name_resolves(tools):
+    assert tools("upcoming_changes", law_name="「저작권법」")["status"] == "ok"
+    assert tools("law_info", law_name="『저작권법』")["status"] == "ok"
+
+
+def test_resolver_alias_passes_with_warning(tools):
+    FakeClient.rows_override = [
+        _row("100", "20260101", "20251201", "1", name="자본시장과 금융투자업에 관한 법률", code="현행")]
+    out = tools("upcoming_changes", law_name="자통법")
+    assert out["status"] == "ok" and any(w.startswith("resolved_name_differs") for w in out["warnings"])
+
+
+def test_law_id_with_other_name_warns(tools):
+    out = tools("upcoming_changes", law_name="민법", law_id="000798")
+    assert out["law_id"] == "000798"
+    assert any(w.startswith("name_does_not_match_law_id") for w in out["warnings"])
+    ok = tools("upcoming_changes", law_name="저작권법", law_id="000798")
+    assert not any(w.startswith("name_does_not_match_law_id") for w in ok["warnings"])
+
+
+def test_inconsistent_order_note_names_manual_pair(tools):
+    FakeClient.rows_override = [
+        _row("100", "20260101", "20251201", "1", code="현행"),
+        _row("200", "20271201", "20260601", "7"),
+        _row("201", "20270201", "20260901", "9"),
+    ]
+    out = tools("upcoming_changes", law_name="시험법", article=1)
+    note = {u["mst"]: u for u in out["upcoming"]}["201"]["article_diff"]["note"]
+    assert "article_amendment_diff(mst_old=200, mst_new=201" in note

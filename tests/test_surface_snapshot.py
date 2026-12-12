@@ -25,6 +25,12 @@ REF = os.getenv("LEXLINK_SNAPSHOT_REF", "").strip()
 # prompts, resources, templates, serverInfo, instructions).
 ALLOWED_DIFFS = {("initialize", "capabilities", "experimental")}
 
+# Tools added after the reference ref (append the new names here, e.g. #65's citation_verdicts).
+# They must be exactly the tools the working tree has beyond the reference; everything else
+# is compared in full. initialize.instructions lists them, so that one text may differ.
+EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes"]
+ALLOWED_DIFFS = ALLOWED_DIFFS | {("initialize", "instructions")}
+
 
 def _diff(a, b, path=()):
     if path in ALLOWED_DIFFS:
@@ -73,5 +79,9 @@ def test_surface_identical_to_reference(tmp_path):
                    cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
     ref = json.loads((tmp_path / "ref.json").read_text())
     cur = json.loads((tmp_path / "cur.json").read_text())
-    assert len(cur["tools/list"]["tools"]) == len(ref["tools/list"]["tools"])
+    ref_names = {t["name"] for t in ref["tools/list"]["tools"]}
+    cur_names = {t["name"] for t in cur["tools/list"]["tools"]}
+    new_names = cur_names - ref_names
+    assert new_names <= set(EXPECTED_NEW_TOOLS) and not (ref_names - cur_names), (new_names, ref_names - cur_names)
+    cur["tools/list"]["tools"] = [t for t in cur["tools/list"]["tools"] if t["name"] not in new_names]
     assert _diff(ref, cur) == []
