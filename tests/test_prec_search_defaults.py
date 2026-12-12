@@ -328,8 +328,9 @@ def test_constitutional_note_follows_applied_search(tool):
 def test_branch_article_jo_is_normalized(tool, given, sent):
     out = tool("prec_search", query="*", jo=given)
     assert Rec.calls[-1]["JO"] == sent
-    assert out["filters_applied"]["jo"]["sent"] == sent
-    assert out["filters_applied"]["jo"]["branch_article"].startswith("제")
+    fa = out["filters_applied"]["jo"]
+    assert fa["sent"] == sent and fa["applied"] is True and fa["requested"] == given
+    assert fa["branch_article"].startswith("제")
     assert any("가지조문" in n for n in out["notes"])
 
 
@@ -345,7 +346,8 @@ def test_branch_article_jo_drops_trailing_hang(tool):
 def test_plain_jo_is_unchanged(tool, jo):
     out = tool("prec_search", query="*", jo=jo)
     assert Rec.calls[-1]["JO"] == jo
-    assert "jo" not in (out.get("filters_applied") or {})
+    fa = out["filters_applied"]["jo"]
+    assert fa["applied"] is True and fa["sent"] == jo and fa["branch_article"] is None
     assert not any("가지조문" in n for n in out.get("notes", []))
 
 
@@ -370,4 +372,29 @@ def test_jo_filter_sends_no_query(tool):
 def test_jo_with_keyword_query_warns(tool):
     out = tool("prec_search", query="재산분할", jo="민법 제839조의2")
     assert Rec.calls[-1]["query"] == "재산분할"
+    assert Rec.calls[-1]["JO"] == "민법 제839조의2"  # not rewritten
+    fa = out["filters_applied"]["jo"]
+    assert fa["applied"] is False and fa["sent"] is None
+    assert not out.get("notes") and any("search=2" in w for w in out["warnings"])
     assert any("query가 있으면 적용되지 않습니다" in w for w in out["warnings"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("given,sent", [
+    ("민법 제840조 제1항", "민법 제840조"),
+    ("민법 제840조제3항", "민법 제840조"),
+    ("민법 제839조의2, 제840조", "민법 제839조의 2"),
+    ("제2종 특별법 제5조의3", "제2종 특별법 제5조의 3"),
+])
+def test_trailing_hang_and_extra_articles_dropped(tool, given, sent):
+    out = tool("prec_search", jo=given)
+    assert Rec.calls[-1]["JO"] == sent
+    assert any("보내지 않았습니다" in n for n in out["notes"])
+
+
+@pytest.mark.unit
+def test_plain_article_with_ho_kept_and_zero_hint(tool):
+    Rec.rows = []
+    out = tool("prec_search", jo="민법 제840조 제3호")
+    assert Rec.calls[-1]["JO"] == "민법 제840조 제3호"
+    assert any("법령명 제N조" in h for h in out["hints"])

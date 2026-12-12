@@ -317,41 +317,59 @@ def service_date_warnings(response: dict) -> list:
         return []
 
 
-# --- 참조법령(jo) with a 가지조문 (제N조의M), issue #66 ---------------------------------------------
-# Measured live 2026-12-13 (lawSearch.do target=prec): JO="민법 제840조" -> 367 rows, but JO="민법 제839조의2"
-# (also "839조의2", "제839조의2", "민법제839조의2") -> 0 rows although 200+ rows cite it. The upstream
-# tokenises the string: "제839조의 2" (a space after 의) matches (203 rows), "제839조" matches the same rows.
-# The suffix is a loose token match, not an exact article filter (e.g. 상법 제542조의 8 also returned rows that
-# cite 제542조의6 only), and a trailing "제1항"/"제3호" turns the 가지 form back into 0 rows.
-_BRANCH_JO_RE = re.compile(
-    r"^\s*(?P<law>[^\d]*?)\s*(?:제\s*)?(?P<n>\d+)\s*조\s*의\s*(?P<m>\d+)\s*(?P<rest>.*?)\s*$")
+# --- 참조법령(jo) article forms, issue #66 --------------------------------------------------------
+# Measured live 2026-12-13 (lawSearch.do target=prec; JO filters only when NO query is sent): JO="민법 제840조" ->
+# 367 rows, but JO="민법 제839조의2" (also "839조의2", "제839조의2", "민법제839조의2") -> 0 although 200+ rows cite
+# it. The upstream tokenises the string: "제839조의 2" (a space after 의) matches (203 rows), "제839조" matches the
+# same rows. The suffix is a loose token match, not an exact article filter. A trailing 항 ("제840조 제1항",
+# "제3항") returns 0 rows for plain and 가지 articles alike; a trailing 호 ("제3호") still returns rows.
+_NUM = str.maketrans("０１２３４５６７８９", "0123456789")
+_JO_RE = re.compile(
+    r"^\s*(?P<law>.*?)\s*(?:제\s*)?(?P<n>\d+)\s*조(?:\s*의\s*(?P<m>\d+))?\s*(?P<rest>.*?)\s*$")
+_OTHER_ARTICLE_RE = re.compile(r"\d+\s*조")
 
 
-def normalize_branch_ref_jo(jo: Optional[str]) -> tuple:
-    """(upstream_jo, info) for a 참조법령 value that names a 가지조문; (jo, None) otherwise.
+def normalize_ref_jo(jo: Optional[str]) -> tuple:
+    """(upstream_jo, info) for a 참조법령 value; info is None when jo has no article (law name only).
 
-    ``info`` = {requested, sent, article, dropped}; ``dropped`` is a trailing 항/호/목 text that
-    the upstream turns into 0 rows together with a 가지조문.
+    info = {requested, sent, law, article, branch, dropped, extra_articles}. A 가지조문 gets a space after
+    ``의`` (the plain form returns 0 upstream). A trailing 항 text is dropped for any article and for a
+    가지조문 any trailing text is dropped (both return 0 rows with it); a second article ("제839조의2, 제840조")
+    is dropped too and reported separately, the first article is used.
     """
     if not jo or not isinstance(jo, str):
         return jo, None
-    m = _BRANCH_JO_RE.match(jo.translate(str.maketrans("０１２３４５６７８９", "0123456789")))
+    m = _JO_RE.match(jo.translate(_NUM))
     if not m:
         return jo, None
     law = m.group("law").strip()
-    article = f"제{int(m.group('n'))}조의{int(m.group('m'))}"
-    sent = f"{law} 제{int(m.group('n'))}조의 {int(m.group('m'))}".strip()
-    return sent, {"requested": jo, "sent": sent, "article": article, "law": law, "dropped": m.group("rest") or None}
+    n, br = int(m.group("n")), m.group("m")
+    rest = m.group("rest") or ""
+    extra = bool(_OTHER_ARTICLE_RE.search(rest))
+    branch = br is not None
+    base = f"제{n}조" + (f"의 {int(br)}" if branch else "")
+    article = f"제{n}조" + (f"의{int(br)}" if branch else "")
+    drop = bool(rest) and (extra or branch or "항" in rest)
+    sent = f"{law} {base}".strip()
+    if rest and not drop:
+        sent = f"{sent} {rest}"
+    if not branch and not drop:
+        sent = jo  # plain article: byte-identical to what the caller wrote
+    return sent, {"requested": jo, "sent": sent, "article": article, "law": law, "branch": branch,
+                  "dropped": (rest if drop and not extra else None), "extra_articles": rest if extra else None}
 
 
-def branch_ref_notes(info: dict) -> list:
-    msgs = [
-        f"참조법령 jo={info['requested']!r}은 가지조문({info['article']})입니다. 업스트림은 'JO=제N조의M' 형태를 항상 0건으로 "
-        f"처리하므로(2026-12-13 실측) {info['sent']!r}로 바꿔 보냈습니다. 업스트림의 조문 필터는 정확 일치가 아니라 "
-        f"토큰 일치라서 다른 가지조문(예: 제N조의다른번호)이나 같은 법의 다른 조문을 인용한 판결이 섞일 수 있습니다. "
-        f"참조조문에 {info['article']}가 있는지는 prec_service의 참조조문으로 확인하거나, "
-        f"query='\"{info['article']}\"', search=2(본문 전문검색)로 교차 확인하세요",
-    ]
+def ref_jo_notes(info: dict) -> list:
+    msgs = []
+    if info["branch"]:
+        msgs.append(
+            f"참조법령 jo={info['requested']!r}은 가지조문({info['article']})입니다. 업스트림은 'JO=제N조의M' 형태를 항상 0건으로 "
+            f"처리하므로(2026-12-13 실측) {info['sent']!r}로 바꿔 보냈습니다. 업스트림의 조문 필터는 정확 일치가 아니라 "
+            f"토큰 일치라서 다른 조문을 인용한 판결이 섞일 수 있습니다. 참조조문에 {info['article']}가 있는지는 "
+            f"prec_service의 참조조문으로 확인하거나, query='\"{info['article']}\"', search=2(본문 전문검색)로 교차 확인하세요")
+    if info.get("extra_articles"):
+        msgs.append(f"jo에 조문이 둘 이상입니다. 첫 조문({info['article']})만 사용하고 나머지({info['extra_articles']!r})는 보내지 않았습니다 "
+                    "(업스트림은 여러 조문을 한 번에 거르지 못하며 0건이 됩니다). 조문마다 따로 호출하세요")
     if info.get("dropped"):
-        msgs.append(f"jo 끝의 {info['dropped']!r}(항·호·목)는 가지조문과 함께 보내면 업스트림이 0건을 돌려주므로 보내지 않았습니다")
+        msgs.append(f"jo 끝의 {info['dropped']!r}(항·호·목)는 업스트림이 0건을 돌려주므로 보내지 않았습니다 (조문 단위까지만 거릅니다)")
     return msgs

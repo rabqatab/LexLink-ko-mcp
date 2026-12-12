@@ -2017,7 +2017,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             prnc_yd = validate_date_range(prnc_yd, "prnc_yd")
         prnc_yd, date_applied = guards.resolve_date_filter("prec", date, prnc_yd)
         nb = guards.normalize_case_number(nb)
-        jo_sent, branch_jo = prec_extras.normalize_branch_ref_jo(jo)
+        jo_sent, jo_info = prec_extras.normalize_ref_jo(jo)
+        if query != "*":
+            jo_sent = jo  # upstream ignores JO when a query is sent: do not rewrite it
         ct = prec_extras.normalize_case_type(case_type)
         type = type.strip().upper() if isinstance(type, str) and type.strip().upper() in ("JSON", "XML", "HTML") else type
         if ct and type != "JSON":
@@ -2067,19 +2069,23 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         guards.attach_filters_applied(response, date_applied)
         guards.check_nb_exactness(response, nb)
         if isinstance(response, dict) and response.get("status") == "ok":
-            if jo and query != "*":
-                guards.add_warnings(response, f"jo={jo!r}는 query가 있으면 적용되지 않습니다: 업스트림은 query가 있을 때 JO를 무시하고 "
-                                    "query를 참조법령명으로 읽습니다(JO와 키워드 query의 AND 검색은 없음). "
-                                    "참조법령으로 거르려면 query를 비우거나 \"*\"로 두고, 키워드는 결과 판결에서 따로 확인하세요")
-            if branch_jo:
-                guards.attach_filters_applied(response, {"jo": {
-                    "requested": branch_jo["requested"], "sent": branch_jo["sent"], "branch_article": branch_jo["article"],
-                    "match": "upstream token match, not exact (superset possible)"}})
-                guards.add_notes(response, *prec_extras.branch_ref_notes(branch_jo))
-                if not _ranked_prec_count(response):
-                    response["hints"] = list(response.get("hints") or []) + [
-                        f"0건: 업스트림 참조법령 필터는 가지조문({branch_jo['article']})을 정확히 찾지 못합니다. "
-                        f"query='\"{branch_jo['article']}\"', search=2 로 본문 검색하거나 jo를 법령명만({branch_jo['law'] or '법령명'}) 주세요"]
+            if jo:
+                applied = query == "*"
+                fa = {"requested": jo, "sent": jo_sent if applied else None, "applied": applied,
+                      "branch_article": jo_info["article"] if applied and jo_info and jo_info["branch"] else None,
+                      "match": "upstream token match, not exact (superset possible)" if applied and jo_info else None}
+                guards.attach_filters_applied(response, {"jo": fa})
+                if not applied:
+                    guards.add_warnings(response, f"jo={jo!r}는 적용되지 않았습니다: 업스트림은 query가 있으면 JO를 무시하고 query를 참조법령명으로 "
+                                        "읽습니다(JO와 키워드 query의 AND 검색은 없음). 키워드를 빼고(query 비움 또는 \"*\") jo만 쓰거나, "
+                                        "query='\"제N조\"', search=2 처럼 따옴표 조문 구문으로 본문 검색하세요")
+                elif jo_info:
+                    guards.add_notes(response, *prec_extras.ref_jo_notes(jo_info))
+                    if not _ranked_prec_count(response):
+                        art = f"{jo_info['law']} {jo_info['article']}".strip()
+                        response["hints"] = list(response.get("hints") or []) + [
+                            f"0건: jo는 '법령명 제N조' 형태만 안정적으로 걸러집니다. 항·호를 빼고 jo={art!r}로 다시 시도하거나, "
+                            f"query='\"{jo_info['article']}\"', search=2 로 본문 검색하세요"]
             if search:
                 response["search_applied"] = {
                     "search": search, "scope": {1: "사건명", 2: "본문 전문검색", 3: "참조판례"}[search],
