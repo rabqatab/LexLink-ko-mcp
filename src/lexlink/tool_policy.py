@@ -136,7 +136,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "ls_rlt_search": _p("knowledge", "primary", "normal", 1, "측정 4~49KB(3개 질의), 질의에 따라 더 클 수 있음"),
     "lstrm_search": _p("knowledge", "primary", "normal", 1),
     "lstrm_service": _p("knowledge", "primary", "normal", 1),
-    "law_as_of": _p("law_history", "primary", "normal", 5, "조문 지정 4~5회(대형 법령은 이력 페이지로 최대 7회). 공포일 역전 버전이면 조문 지정 시 +1~2회, 조문 없음 오류 시 이웃 확인 +최대 3회. 기간 모드: 조문 지정 시 호출당 개정본 20개(개정본당 1회, 약 20~26회, period_after로 이어받기), 미지정은 100행 단위 추가 호출 없음. 부칙 확인용 전체 법령 조회 약 1MB"),
+    "law_as_of": _p("law_history", "primary", "normal", 5, "조문 지정 4~5회(대형 법령은 이력 페이지로 최대 7회). 공포일 역전 버전이면 조문 지정 시 +1~2회, 조문 없음 오류 시 이웃 확인 +최대 3회. 기간 모드: 조문 지정 시 호출당 개정본 20개(개정본당 1회, 약 20~26회, period_after로 이어받기), 미지정은 100행 단위 추가 호출 없음. 부칙 확인용 전체 법령 조회 약 1MB. include_transitional=true면 최신 버전 부칙 조회로 +1회"),
     "law_amendment_summary": _p("law_history", "primary", "normal", 2, "통상 2회, 대형 법령은 이력 페이지 추가로 2~4회"),
     "article_amendment_diff": _p("law_history", "primary", "normal", 2, "두 버전 조문은 원문, 비교(diff)는 LexLink 계산 필드"),
     "law_info": _p("law", "primary", "normal", 3, "제개정이유·소관부처·연락부서만 반환(조문 제외). 업스트림은 법령 전체 조회로만 제개정이유를 주므로 민법 약 1.2MB를 읽음. 이유는 reason_max_chars(기본 3000)로 쪽 단위. law_name은 법령명 검색 1~2(재검색 포함) + 본문 1 = 최대 3회, id는 mst 확인 1 + 본문 1, mst는 1회"),

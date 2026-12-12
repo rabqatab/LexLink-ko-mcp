@@ -1,0 +1,288 @@
+"""Structured view of one article (issue #64): statement / article / deleted_units / source_url.
+
+Pure functions over a lawService body (law, eflaw, lawjosub, eflawjosub; JSON or XML). The
+upstream shapes are inconsistent (dict-or-list for 항/호/목, an unnumbered single 항, 가지조문,
+"삭제" placeholders); this module normalizes them once so other tools (e.g. verify_citations,
+issue #65) can reuse it. Nothing here raises on odd input: `build_article_struct` returns None
+when no article can be read, and callers keep the existing response untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Optional
+from urllib.parse import quote
+
+from .validation import (
+    _CIRCLED, _as_list, _find_units, _number_label, _xml_to_obj, fold_fullwidth_digits,
+)
+
+LAW_GO_KR = "https://www.law.go.kr"
+
+# "삭제", "삭제 <2024.9.20>", "삭제<2024. 9. 20.>" and the like, after the unit's own number
+_DELETED_RE = re.compile(r"^삭제\s*(?:<\s*(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*>)?\s*$")
+_LEAD_LABEL_RE = re.compile(r"^(?:[" + "".join(_CIRCLED) + r"]|[0-9]+(?:의[0-9]+)?\.|[가-힣]\.|[0-9]+\)|제[0-9]+조(?:의[0-9]+)?(?:\([^)]*\))?)\s*")
+
+
+def _text(v: Any) -> str:
+    """Flatten a text node (str, or list of str/dicts upstream sometimes sends) to one string."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, list):
+        return "\n".join(t for t in (_text(x) for x in v) if t)
+    if isinstance(v, dict):
+        return _text(v.get("content", ""))
+    return str(v).strip()
+
+
+def _deleted_info(text: str):
+    """(deleted, 'YYYY-MM-DD' | None) for a unit text such as '4. 삭제 <2024.9.20>'."""
+    body = text.strip()
+    for _ in range(2):   # strip a leading number once (after '제N조(제목)' a 삭제 may follow)
+        m = _LEAD_LABEL_RE.match(body)
+        if m and m.end() > 0:
+            body = body[m.end():].strip()
+        if _DELETED_RE.match(body):
+            break
+    m = _DELETED_RE.match(body)
+    if not m:
+        return False, None
+    if m.group(1):
+        return True, f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return True, None
+
+
+def _branch_label(n: int, b: int, suffix: str) -> str:
+    return f"제{n}{suffix}" + (f"의{b}" if b else "")
+
+
+def _hang_label(h: dict) -> Optional[str]:
+    num = _number_label(h.get("항번호"), h.get("항가지번호"))
+    return _branch_label(num[0], num[1], "항") if num else None
+
+
+def _ho_label(x: dict) -> Optional[str]:
+    num = _number_label(x.get("호번호"), x.get("호가지번호"))
+    if num:
+        return _branch_label(num[0], num[1], "호")
+    raw = _text(x.get("호번호")).rstrip(".").strip()
+    return raw or None
+
+
+def _mok_label(m: dict) -> Optional[str]:
+    raw = fold_fullwidth_digits(_text(m.get("목번호"))).strip().rstrip(".").strip()
+    if not raw:
+        return None
+    m = re.fullmatch(r"([가-힣])(?:의([0-9]+))?", raw)
+    return raw if not m else m.group(1) + "목" + (f"의{m.group(2)}" if m.group(2) else "")
+
+
+def _unit(label: Optional[str], text: str) -> dict:
+    deleted, on = _deleted_info(text)
+    d = {"label": label, "text": text, "deleted": deleted}
+    if deleted:
+        d["deleted_on"] = on
+    return d
+
+
+def _normalize_article(unit: dict) -> dict:
+    paragraphs = []
+    for h in _as_list(unit.get("항")):
+        if not isinstance(h, dict):
+            continue
+        p = _unit(_hang_label(h), _text(h.get("항내용")))
+        items = []
+        for x in _as_list(h.get("호")):
+            if not isinstance(x, dict):
+                continue
+            it = _unit(_ho_label(x), _text(x.get("호내용")))
+            subs = [_unit(_mok_label(m), _text(m.get("목내용"))) for m in _as_list(x.get("목")) if isinstance(m, dict)]
+            it["subitems"] = subs
+            items.append(it)
+        p["items"] = items
+        paragraphs.append(p)
+    if not paragraphs:   # 호 hanging directly on the article (no 항 wrapper)
+        direct = [x for x in _as_list(unit.get("호")) if isinstance(x, dict)]
+        if direct:
+            wrapper = {"호": direct}
+            return _normalize_article({**{k: v for k, v in unit.items() if k != "호"}, "항": wrapper})
+    return {"paragraphs": paragraphs}
+
+
+def _article_label(unit: dict) -> Optional[str]:
+    try:
+        n = int(str(unit.get("조문번호", "")).strip())
+    except ValueError:
+        return None
+    branch = str(unit.get("조문가지번호") or "").strip()
+    return _branch_label(n, int(branch) if branch.isdigit() else 0, "조")
+
+
+def _article_code(unit: dict) -> Optional[str]:
+    try:
+        n = int(str(unit.get("조문번호", "")).strip())
+    except ValueError:
+        return None
+    b = str(unit.get("조문가지번호") or "").strip()
+    return f"{n:04d}{int(b) if b.isdigit() else 0:02d}"
+
+
+def _fmt_date(raw: Any) -> Optional[str]:
+    s = str(raw or "").strip()
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if re.fullmatch(r"\d{8}", s) else None
+
+
+def _parse(raw_content: Optional[str], response_type: str):
+    rtype = (response_type or "").upper()
+    if not raw_content or not raw_content.strip():
+        return None
+    try:
+        if rtype == "JSON":
+            data = json.loads(raw_content)
+        elif rtype == "XML":
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(raw_content)
+            data = {root.tag: _xml_to_obj(root)}
+        else:
+            return None
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _find_key(node, key: str, depth: int = 0):
+    if depth > 4 or not isinstance(node, dict):
+        return None
+    if isinstance(node.get(key), dict):
+        return node[key]
+    for v in node.values():
+        if isinstance(v, dict):
+            hit = _find_key(v, key, depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _raw_date(v: Any) -> Optional[str]:
+    t = str(v or "").strip()
+    return t if re.fullmatch(r"\d{8}", t) else None
+
+
+def _source_url(law_name: Optional[str], label: Optional[str], mst: Optional[str], ef_yd: Optional[str]) -> Optional[str]:
+    """A named revision (mst) links to its own page, https://www.law.go.kr/lsInfoP.do?lsiSeq=<mst>&efYd=<efYd>
+    (renders that 시행일; no article jump). A current-version call keeps the 한글주소 article link."""
+    if mst and str(mst).isdigit() and ef_yd:
+        return f"{LAW_GO_KR}/lsInfoP.do?lsiSeq={mst}&efYd={ef_yd}"
+    return law_page_url(law_name, label)
+
+
+def law_page_url(law_name: Optional[str], article_label: Optional[str] = None) -> Optional[str]:
+    """Human-readable law.go.kr 한글주소 link, e.g. https://www.law.go.kr/법령/민법/제840조 (each
+    path segment percent-encoded). Checked live 2026-12-13: it opens the law page at that article
+    (also for 가지조문 such as 제4조의2); an unknown law name gives law.go.kr's 한글주소 error page.
+    """
+    if not law_name:
+        return None
+    parts = ["법령", law_name.strip()] + ([article_label] if article_label else [])
+    return LAW_GO_KR + "/" + "/".join(quote(p, safe="") for p in parts)
+
+
+def parse_body(raw_content: Optional[str], response_type: str) -> Optional[dict]:
+    """Parsed JSON/XML payload of a lawService body (XML converted to the JSON shape), or None."""
+    return _parse(raw_content, response_type)
+
+
+def build_article_struct(raw_content: Optional[str], response_type: str,
+                         unit_label: Optional[str] = None, data: Optional[dict] = None,
+                         jo_code: Optional[str] = None, mst: Optional[str] = None,
+                         ef_yd: Optional[str] = None) -> Optional[dict]:
+    """Return {statement, article, deleted_units, source_url} for the article in a lawService
+    body, or None when it cannot be read (HTML, no article, unparsable).
+
+    unit_label: description of the requested 항/호/목 (validation.describe_unit); when given the
+    body is already narrowed to it and the statement says so.
+    data: an already parsed payload (skips parsing raw_content).
+    mst / ef_yd: the requested revision (when the caller named one); source_url then links to that
+    exact version instead of the current law page.
+    jo_code: 6-digit article code; when given, the article read must be that one (a paged or brief
+    body may hold other articles first), else None."""
+    if data is None:
+        data = _parse(raw_content, response_type)
+    if not data:
+        return None
+    units = [u for u in _find_units(data) if isinstance(u, dict)]
+    arts = [u for u in units if str(u.get("조문여부") or "조문").strip() == "조문" and (u.get("조문내용") or u.get("항") or u.get("호"))]
+    if not arts:
+        return None
+    if jo_code and re.fullmatch(r"\d{6}", str(jo_code)):
+        arts = [u for u in arts if _article_code(u) == str(jo_code)]
+        if not arts:
+            return None
+    unit = arts[0]
+    info = _find_key(data, "기본정보") or {}
+    law_name = _text(info.get("법령명_한글")) or None
+    label = _article_label(unit)
+    title = _text(unit.get("조문제목")) or None
+    # version 시행일자 (기본정보); the article's own 조문시행일자 can differ and is kept separately
+    effective = _fmt_date(info.get("시행일자")) or _fmt_date(unit.get("조문시행일자"))
+    text_effective = _fmt_date(unit.get("조문시행일자"))
+    text = _text(unit.get("조문내용"))
+    structure = _normalize_article(unit)
+    paragraphs = structure["paragraphs"]
+    art_deleted, art_deleted_on = _deleted_info(text) if text else (False, None)
+
+    deleted_units: list = []
+    n_para = n_item = n_sub = 0
+    for p in paragraphs:
+        if p["label"]:
+            n_para += 1
+        plabel = p["label"]
+        if p["deleted"]:
+            deleted_units.append(plabel or "항")
+        for it in p["items"]:
+            n_item += 1
+            ilabel = " ".join(x for x in (plabel, it["label"]) if x)
+            if it["deleted"]:
+                deleted_units.append(ilabel)
+            for s in it["subitems"]:
+                n_sub += 1
+                if s["deleted"]:
+                    deleted_units.append(" ".join(x for x in (ilabel, s["label"]) if x))
+    if art_deleted:
+        deleted_units.insert(0, label or "조문")
+
+    article = {"label": label, "title": title, "text": text, "effective_date": effective,
+               "deleted": art_deleted, "paragraphs": paragraphs}
+    if text_effective:
+        article["text_effective_date"] = text_effective
+    if art_deleted and art_deleted_on:
+        article["deleted_on"] = art_deleted_on
+    if unit_label:
+        article["unit"] = unit_label
+
+    head = " ".join(x for x in (law_name, label) if x)
+    if title:
+        head += f"({title})"
+    if unit_label:
+        head += f" {unit_label}"
+    bits = [head]
+    if effective:
+        bits.append(f"{effective} 시행")
+    counts = f"항 {n_para}개, 호 {n_item}개" + (f", 목 {n_sub}개" if n_sub else "")
+    if n_para == 0 and paragraphs:
+        counts = counts.replace("항 0개", "항 0개(번호 없는 본문)", 1)
+    if deleted_units:
+        counts += f", 삭제 {len(deleted_units)}개"
+    bits.append(counts)
+    statement = ", ".join(bits)
+
+    out = {"statement": statement, "article": article, "deleted_units": deleted_units,
+           "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
+    if mst and str(mst).isdigit() and not ef_yd and "lsInfoP.do" in (out["source_url"] or ""):
+        # no explicit ef_yd: law.go.kr may open another 시행일 of the same MST than the one read here
+        out["source_url_note"] = ("law.go.kr이 이 판(MST)의 시행일 중 하나를 골라 열 수 있음 — 기준 시행일은 article.effective_date "
+                                  "(law.go.kr may open another 시행일 of this MST; the date read here is article.effective_date)")
+    return out
