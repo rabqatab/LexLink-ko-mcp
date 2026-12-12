@@ -126,11 +126,16 @@ def test_regression_set_verdicts(tool):
 
     # 근로기준법 제52조 제1호 without 항: 제1호 exists under two 항
     assert r["s7"]["verdict"] == "ambiguous" and "unit_ambiguous" in r["s7"]["reasons"]
+    # the current 근로기준법 revision has several 시행일 but its 부칙 never names 제52조: law-level only
+    assert r["s7"]["checks"]["staged"]["law_level"] is True and r["s7"]["checks"]["staged"]["article"] is False
+    assert r["s7"]["checks"]["staged"]["scan_complete"] is True
+    assert "staged" not in r["s7"]["reasons"] and "staged_law_level_only" in r["s7"]["reasons"]
+    assert r["s7"]["checks"]["staged"]["note"] == "이 법에는 단계 시행 부칙이 있으나 이 조문은 언급되지 않음"
     assert len(r["s7"]["checks"]["unit"]["candidate_paragraphs"]) == 2
 
     # 근로기준법 제53조 on 2018-08-01: 부칙 sets 제53조제3항 to 2021-07-01
     assert r["s8"]["verdict"] == "verified" and "staged" in r["s8"]["reasons"]
-    assert r["s8"]["checks"]["staged"]["article_staged_enforcement_found"] is True
+    assert r["s8"]["checks"]["staged"]["article"] is True and r["s8"]["checks"]["staged"]["law_level"] is True
     assert "20210701" in r["s8"]["checks"]["staged"]["later_dates"]
     assert r["s8"]["as_of"] == "20180801"
 
@@ -201,6 +206,7 @@ def test_timeout_and_rate_limit(tool):
     out = tool(citations=[CITES[1], CITES[6], CITES[11]])
     vs = [(c["verdict"], c.get("unverifiable", {}).get("reason")) for c in out["citations"]]
     assert vs == [("unverifiable", "rate_limited")] * 3
+    assert out["status"] == "ok"          # a 429 never fails the whole call
     assert out["rate_limited"] is True
     assert len(ReplayClient.calls) == 1   # nothing else is sent after the 429
 
@@ -281,3 +287,26 @@ def test_court_and_date_normalization():
     assert cv.norm_court("서울고법") == "서울고등법원" and cv.norm_court("대법") == "대법원"
     assert cv.norm_date("1995. 5. 23.") == cv.norm_date("1995-05-23") == "19950523"
     assert cv.norm_article("제839조의2") == (839, 2) and cv.norm_article("839-2") == (839, 2)
+
+
+def _as_of(mst_dates, found=False, checked=True, matches=None, settled=None, reason=None, unresolved=None):
+    pe = {"possible": len(mst_dates) > 1 or found, "mst_effective_dates": mst_dates,
+          "article_scan": {"checked": checked, "article_staged_enforcement_found": found, "matches": matches or []}}
+    if settled:
+        pe["earlier_amendment_unresolved_dates"] = settled
+    if unresolved:
+        pe["unresolved"] = unresolved
+    return {"partial_effect": pe, "reason": reason}
+
+
+@pytest.mark.parametrize("r,article,law_level,complete", [
+    (_as_of(["20180320", "20180701"]), False, True, True),                 # law-level only
+    (_as_of(["20180320", "20180701"], checked=False), False, True, False),  # 부칙 not read
+    (_as_of(["20180320"], found=True, matches=[{"later_dates": ["20210701"]}]), True, False, True),
+    (_as_of(["a", "b"], matches=[{}] * 5), False, True, False),            # hit cap reached
+    (_as_of(["a", "b"], settled=[{"bupchik": "x"}]), False, True, False),   # uncomputable older date
+    (_as_of(["a"], reason="ARTICLE_STAGED_DATE_UNRESOLVED", unresolved=[{}]), True, False, False),
+])
+def test_staged_checks(r, article, law_level, complete):
+    v = cv.staged_checks(r)
+    assert (v["article"], v["law_level"], v["scan_complete"]) == (article, law_level, complete)

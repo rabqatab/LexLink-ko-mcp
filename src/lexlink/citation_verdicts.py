@@ -24,7 +24,7 @@ from fractions import Fraction
 from typing import Any, Callable, Optional
 
 from .article_struct import build_article_struct, law_page_url, parse_body
-from .as_of import latest_tag_date, normalize_as_of
+from .as_of import article_scan_complete, latest_tag_date, normalize_as_of
 from .errors import ErrorCode
 from .validation import (
     UnitFormatError, describe_unit, fold_fullwidth_digits, normalize_hang, normalize_ho, normalize_mok,
@@ -715,18 +715,15 @@ def _judge_statute(si, d, once, law_as_of, fetch_article_body, constitutional_ch
         return {"verdict": "not_found", "reasons": reasons + ["article_not_found"], "checks": checks,
                 "source_text": None, "source_url": law_page_url(law_name)}
 
-    # staged enforcement: same criteria as law_as_of
-    pe = r.get("partial_effect") or {}
-    scan = pe.get("article_scan") or {}
-    staged = bool(pe.get("possible") or scan.get("article_staged_enforcement_found")
-                  or r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED")
-    checks["staged"] = {"possible": bool(pe.get("possible")),
-                        "article_staged_enforcement_found": bool(scan.get("article_staged_enforcement_found")),
-                        "date_unresolved": r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED",
-                        "mst_effective_dates": pe.get("mst_effective_dates") or [],
-                        "later_dates": sorted({x for m in scan.get("matches") or [] for x in m.get("later_dates") or []})}
-    if staged:
+    # staged enforcement (app feedback): article-level 부칙 finding, or a law-level staged revision whose
+    # article scan is not complete. A complete scan that never names the article is law-level only.
+    staged_view = staged_checks(r)
+    checks["staged"] = staged_view
+    if staged_view["article"] or (staged_view["law_level"] and not staged_view["scan_complete"]):
         _add(reasons, "staged")
+    elif staged_view["law_level"]:
+        _add(reasons, "staged_law_level_only")
+        staged_view["note"] = STAGED_LAW_LEVEL_ONLY_NOTE
 
     jo = format_article_number(num, branch)
     body = once(("body", mst, eff, jo), lambda: fetch_article_body(mst, eff, jo))
@@ -813,6 +810,31 @@ def _judge_statute(si, d, once, law_as_of, fetch_article_body, constitutional_ch
     if constitutional is not None:
         out["constitutional"] = constitutional
     return out
+
+
+STAGED_LAW_LEVEL_ONLY_NOTE = "이 법에는 단계 시행 부칙이 있으나 이 조문은 언급되지 않음"
+
+
+def staged_checks(r: dict) -> dict:
+    """checks.staged from a law_as_of result: article (부칙 ties this article to a later or uncomputable
+    date), law_level (the selected revision has several 시행일: mst_effective_dates, NOT
+    partial_effect.possible, which law_as_of also sets on an article hit), scan_complete
+    (as_of.article_scan_complete over the article scan)."""
+    pe = r.get("partial_effect") or {}
+    scan = pe.get("article_scan") or {}
+    settled = pe.get("earlier_amendment_unresolved_dates") or []
+    date_unresolved = r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED"
+    n_hits = len(scan.get("matches") or []) + len(settled)
+    truncated = "partial_effect.article_scan.matches[2:]" in (r.get("truncated_fields") or [])
+    return {
+        "article": bool(scan.get("article_staged_enforcement_found") or date_unresolved),
+        "law_level": len(pe.get("mst_effective_dates") or []) > 1,
+        "scan_complete": (not truncated) and article_scan_complete(
+            bool(scan.get("checked")), n_hits, bool(pe.get("unresolved") or settled or date_unresolved)),
+        "date_unresolved": date_unresolved,
+        "mst_effective_dates": pe.get("mst_effective_dates") or [],
+        "later_dates": sorted({x for m in scan.get("matches") or [] for x in m.get("later_dates") or []}),
+    }
 
 
 def _summarize_constitutional(cr: dict, art: dict, d: str) -> dict:

@@ -401,6 +401,17 @@ def scan_bupchik(units: list[dict], article: int, branch: int, d: str, limit: in
     return hits
 
 
+SCAN_LIMIT = 5   # scan_bupchik's default hit cap
+
+
+def article_scan_complete(checked: bool, n_hits: int, unresolved: bool, limit: int = SCAN_LIMIT) -> bool:
+    """Did the article-level 부칙 scan read every relevant 부칙 unit? False when the full body could not
+    be read (``checked`` false), when ``scan_bupchik`` stopped at its hit cap (``n_hits >= limit``: later
+    units were not read) or when a hit's date could not be computed (``unresolved``, own or settled).
+    Shared by citation_verdicts (#65) and law_as_of's ``partial_effect.article_scan.scan_complete``."""
+    return bool(checked) and n_hits < limit and not unresolved
+
+
 def expired_unknown(cands: list[dict]) -> bool:
     """True when upstream lists no 현행 / 시행예정 row and the last version is not a repeal.
 

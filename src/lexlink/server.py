@@ -2311,7 +2311,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         For each structured citation returns ``verdict`` (verified / mismatch / not_found / deleted /
         overruled / unconstitutional / ambiguous / unverifiable), machine-readable ``reasons``
-        (staged, deleted, name_partial, predecessor, number_mismatch, number_not_in_unit,
+        (staged, staged_law_level_only, deleted, name_partial, predecessor, number_mismatch, number_not_in_unit,
         title_mismatch, date_mismatch, court_mismatch, type_mismatch, unit_not_found,
         unit_ambiguous, article_not_found, law_not_found, case_not_found, repealed, overruled,
         overruling_possible, unconstitutional, constitutional_needs_review, ...),
@@ -2322,8 +2322,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         (case_number, court, decision_date, judgment_type, precedent_id, case_name) and
         ``overruled`` (prec_status summary). Output keys are English only.
 
-        Statutes: law_as_of(law, as_of, article) picks the version in force on as_of (staged =
-        its partial_effect.possible or partial_effect.article_scan.article_staged_enforcement_found);
+        Statutes: law_as_of(law, as_of, article) picks the version in force on as_of.
+        checks.staged = {article (부칙 ties this article to a later/uncomputable date), law_level (the
+        revision has several 시행일), scan_complete (every relevant 부칙 unit read: no hit cap, no
+        uncomputable date)}; reason staged when article, or law_level and not scan_complete; a
+        law_level revision whose complete scan never names the article gives staged_law_level_only
+        (note, verdict unchanged);
         the cited 항/호/목 is located in that version's body; quoted_numbers are compared with the
         cited unit's text only (2년 = 이년, 20분의 1 = 1/20, 5% = 100분의 5, full-width digits and
         commas folded), never the whole article. A 호 given without 항 that exists under several 항
@@ -2332,7 +2336,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Cost: the same law/article/case is fetched once per call and cached; at most 50
         citations; after an upstream 429 the remaining citations are marked
-        unverifiable(rate_limited) without calling upstream. ``upstream_calls`` in the body.
+        unverifiable(rate_limited) without calling upstream; a 429 or timeout never fails the whole
+        call (status stays ok). The whole batch is one tools/call; ``upstream_calls`` (body and
+        ``_meta["lexlink/upstream_calls"]``) is the total for the batch.
 
         Examples:
             >>> citation_verdicts(citations=[{"law_name": "민법", "article": "839의2", "paragraph": 3,
