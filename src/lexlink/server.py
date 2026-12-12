@@ -4213,7 +4213,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from ._helpers import ToolValidationError, slim_enabled
     from .as_of import (
         normalize_as_of, build_candidates, select_as_of, describe, day_before, is_repeal,
-        is_deleted_article, bupchik_units, scan_bupchik, expired_unknown,
+        is_deleted_article, bupchik_units, scan_bupchik, transitional_provisions, unit_key, scan_is_complete, _int, expired_unknown,
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date,
     )
@@ -5997,6 +5997,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         period_after: Annotated[Optional[Union[str, int]], Field(description=(
             "기간 조회 이어받기(선택, as_of_end와 함께). 직전 응답 period.next_cursor(시행일 YYYYMMDD)를 그대로 넣으면 "
             "그 시행일 이후의 개정본부터 이어서 반환. Continue a truncated period query."))] = None,
+        include_transitional: Annotated[bool, Field(description=(
+            "article과 함께: 기준일 이후 공포된 개정의 부칙 중 이 조문을 언급한 적용례·경과조치를 "
+            "transitional_provisions로 추가(업스트림 호출 +1회, 기본 false). partial_effect에는 영향 없음."))] = False,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
@@ -6017,6 +6020,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             article_branch: Branch number when article is a plain number (3 for 제N조의3)
             as_of_end: Optional end of a period; returns every revision in force between as_of and as_of_end
             period_after: Optional cursor (period.next_cursor of a truncated response) to continue a period query
+            include_transitional: With article: add transitional_provisions (적용례·경과조치 of later amendments' 부칙
+                that name the article; +1 upstream call). Default false; partial_effect is unaffected
             oc: Optional OC override
             type: "JSON" (default) or "XML"
 
@@ -6588,27 +6593,97 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 else:
                     # article-level staged enforcement lives in 부칙 only (no separate eflaw row)
                     staged_checked, staged, settled = False, [], []
+                    own_units, scan_complete = None, False
                     try:
                         full = run_service(
                             get_client=_get_client, target="eflaw", response_type=fmt,
                             snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
                                           "mst": mst, "ef_yd": eff}, sections="full")
                         if full.get("status") == "ok":
+                            own_units = bupchik_units(parse_law_payload(full.get("raw_content", ""), fmt))
                             staged_all = scan_bupchik(
-                                bupchik_units(parse_law_payload(full.get("raw_content", ""), fmt)),
+                                own_units,
                                 wanted[0], wanted[1], d,
                                 own=(chosen["row"].get("공포일자", ""), chosen["row"].get("공포번호", "")))
                             staged = [m_ for m_ in staged_all if not m_.get("settled_unresolved")]
                             settled = [m_ for m_ in staged_all if m_.get("settled_unresolved")]
                             staged_checked = True
+                            scan_complete = scan_is_complete(own_units, staged_all)
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
+                    # opt-in, additive: 적용례·경과조치 of later amendments that name this article
+                    # (never feeds partial_effect / in_force; computed after the scan above)
+                    if include_transitional:
+                        try:
+                            if own_units is None:
+                                raise RuntimeError("chosen version's 부칙 unavailable")
+                            latest_c = cands[-1]
+                            if latest_c["mst"] == mst:
+                                later_units = []
+                            else:
+                                lfull = run_service(
+                                    get_client=_get_client, target="eflaw", response_type=fmt,
+                                    snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
+                                                  "mst": latest_c["mst"], "ef_yd": latest_c["effective_date"]},
+                                    sections="full")
+                                if lfull.get("status") != "ok":
+                                    raise RuntimeError("later 부칙 unavailable")
+                                later_units = bupchik_units(parse_law_payload(lfull.get("raw_content", ""), fmt))
+                            trans = transitional_provisions(
+                                later_units, wanted[0], wanted[1], own_keys={unit_key(u_) for u_ in own_units})
+                            numbering_doubt = any(
+                                w_.get("code") in ("ARTICLE_MISSING_BUT_PRESENT_IN_NEIGHBOURS",
+                                                   "ARTICLE_DIFFERS_FROM_INVERTED_VERSION") for w_ in data_warnings)
+                            if numbering_doubt and trans:
+                                out["transitional_provisions"] = []
+                                out["transitional_total"] = len(trans)
+                                out["transitional_truncated"] = True
+                                caveats.append(
+                                    f"{label}: 이후 개정 부칙에 이 조문을 언급한 규정이 {len(trans)}건 있으나, 조문 번호가 "
+                                    "바뀌었을 가능성(data_warnings)이 있어 목록을 싣지 않았습니다. 해당 부칙 원문을 직접 확인하세요.")
+                            else:
+                                eff_by_key: dict = {}
+                                for c_ in cands:
+                                    k_ = (str(c_["row"].get("공포일자", "") or ""), str(_int(c_["row"].get("공포번호")) or ""))
+                                    eff_by_key.setdefault(k_, set()).add(c_["effective_date"])
+                                for it in trans:
+                                    efs_ = sorted(eff_by_key.get((it["announced_date"], str(_int(it["announcement_no"]) or "")), ()))
+                                    if efs_:
+                                        it["amendment_effective_date"] = efs_[0]   # earliest of several
+                                        it["amendment_effective_dates"] = efs_
+                                        it["pending"] = any(e_ > today for e_ in efs_)
+                                    else:
+                                        it["pending"] = None   # amendment not found in the version list: unknown
+                                cap = 3 if slim else 8
+                                shown = trans[:cap]
+                                out["transitional_provisions"] = shown
+                                out["transitional_total"] = len(trans)
+                                out["transitional_truncated"] = len(trans) > len(shown)
+                                if len(trans) > len(shown):
+                                    omitted.append(f"transitional_provisions[{cap}:] ({len(trans) - len(shown)}건)")
+                                    caveats.append(
+                                        f"{label}: 적용례·경과조치가 {len(trans)}건이며 최신순 {len(shown)}건만 "
+                                        f"실었습니다(transitional_total={len(trans)}).")
+                                if trans:
+                                    caveats.append(
+                                        f"{label}: 기준일({d}) 이후 개정의 부칙에 이 조문을 언급한 적용례·경과조치가 "
+                                        f"{len(trans)}건 있습니다(transitional_provisions, 원문 발췌, 최신순). 이후 부칙은 개정 후 "
+                                        "조문 번호를 쓰므로 전부개정·조문 이동이 있었다면 같은 조문인지 확인하세요. "
+                                        "기준일 당시 적용 여부는 각 부칙 원문으로 확인하세요.")
+                                    sec_ = [(i_["bupchik"], i_["section"]) for i_ in shown]
+                                    if len(set(sec_)) < len(sec_):
+                                        caveats.append("transitional_provisions의 일부 항목은 같은 부칙 조(여러 항)에서 나왔습니다. "
+                                                       "같은 section의 항목은 함께 읽으세요.")
+                        except Exception:  # best effort, additive only
+                            out["transitional_provisions"] = None
+                            caveats.append("이후 개정의 부칙을 조회하지 못해 적용례·경과조치(transitional_provisions)를 확인하지 못했습니다.")
                     pe = out["partial_effect"]
                     if slim and len(staged) > 2:
                         omitted.append("partial_effect.article_scan.matches[2:]")
                     pe["article_scan"] = {
                         "checked": staged_checked,
                         "article_staged_enforcement_found": bool(staged),
+                        "scan_complete": scan_complete,
                         "matches": staged[:2] if slim else staged,
                     }
                     if not staged_checked:

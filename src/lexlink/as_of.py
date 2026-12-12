@@ -401,6 +401,94 @@ def scan_bupchik(units: list[dict], article: int, branch: int, d: str, limit: in
     return hits
 
 
+_SECTION_TITLE_RE = re.compile(r"^\s*(제\d+조(?:의\d+)?)\s*\(([^)]*)\)")
+
+
+def _transitional_kind(title: str, text: str) -> str:
+    """'적용례' / '경과조치' for a 부칙 passage, '' when it is neither (시행일 clauses, 개정 instructions)."""
+    if "적용례" in title:
+        return "적용례"
+    if "경과조치" in title:
+        return "경과조치"
+    if "종전의 규정" in text or "종전 규정" in text or "경과조치" in text:
+        return "경과조치"
+    if "적용한다" in text or "적용하지 아니한다" in text or "적용되지 아니한다" in text:
+        return "적용례"
+    return ""
+
+
+SCAN_LIMIT = 5
+
+
+def scan_is_complete(units: list[dict], hits: list[dict], limit: int = SCAN_LIMIT) -> bool:
+    """Did ``scan_bupchik`` read every 부칙 unit of the chosen version without gaps?
+
+    False when there is no 부칙 at all (cannot tell a parse failure from none), a unit's 부칙내용
+    yields no text, the hit cap (``limit``) was reached (more hits may exist), or any hit carries a
+    date that cannot be computed (``unresolved`` / ``settled_unresolved``).
+    """
+    if not units or len(hits) >= limit:
+        return False
+    if any(not _flatten_lines(u.get("부칙내용")) for u in units):
+        return False
+    return not any(h.get("unresolved") or h.get("settled_unresolved") for h in hits)
+
+
+def unit_key(unit: dict) -> tuple:
+    """(공포일자, 공포번호) identifying the 부칙 unit of one amendment."""
+    return (str(unit.get("부칙공포일자", "") or ""), str(_int(unit.get("부칙공포번호")) or unit.get("부칙공포번호", "") or ""))
+
+
+def transitional_provisions(units: list[dict], article: int, branch: int, own_keys: Optional[set] = None,
+                            max_chars: int = 700) -> list[dict]:
+    """적용례·경과조치 passages of the 부칙 of later amendments that name ``제N조[의B]``, newest first.
+
+    ``units`` are the 부칙 of the law's latest version; units whose ``unit_key`` is in ``own_keys``
+    (already part of the chosen version's own 부칙) are skipped, so an amendment promulgated on or
+    before D but effective after D is kept. Reuses the article matching of ``scan_bupchik``
+    (가지조문, "제A조부터 제C조까지", 각 호 lists; not another law's article, not the 부칙's own 제N조 number).
+    Pure 시행일 clauses and "다음과 같이 개정한다" passages are left out (``partial_effect.article_scan``'s job).
+    A passage is one 항-sized chunk under the nearest 제N조(제목) heading. No cap: the caller bounds the list.
+    """
+    items: list[dict] = []
+    for unit in units:
+        announced = str(unit.get("부칙공포일자", "") or "")
+        if own_keys is not None and unit_key(unit) in own_keys:
+            continue
+        lines = _flatten_lines(unit.get("부칙내용"))
+        header = lines[0].strip() if lines and lines[0].lstrip().startswith("부칙") else ""
+        chunks: list[list[str]] = []
+        for ln in lines:
+            if not chunks or _NEW_CHUNK_RE.match(ln):
+                chunks.append([ln])
+            else:
+                chunks[-1].append(ln)
+        section = ""
+        for chunk in chunks:
+            m = _SECTION_TITLE_RE.match(chunk[0])
+            if m:
+                section = f"{m.group(1)}({m.group(2)})"
+            text = "\n".join(s.strip() for s in chunk)
+            if "다음과 같이 개정한다" in text:
+                continue
+            kind = _transitional_kind(section, text)
+            if not kind:
+                continue
+            named = any(_names_article(sent, article, branch, at_chunk_start=(li == 0))
+                        for li, line in enumerate(chunk)
+                        for sent_ in _SENT_SPLIT_RE.split(line.strip())
+                        for sent in _CLAUSE_SPLIT_RE.split(sent_))
+            if not named:
+                continue
+            items.append({"bupchik": header or str(unit.get("부칙공포번호", "") or ""),
+                          "announced_date": announced,
+                          "announcement_no": str(unit.get("부칙공포번호", "") or ""),
+                          "section": section, "kind": kind,
+                          "text": text[:max_chars], "text_truncated": len(text) > max_chars})
+    items.sort(key=lambda x: x["announced_date"], reverse=True)  # stable: document order within an amendment
+    return items
+
+
 def expired_unknown(cands: list[dict]) -> bool:
     """True when upstream lists no 현행 / 시행예정 row and the last version is not a repeal.
 
