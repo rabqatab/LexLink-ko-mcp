@@ -410,7 +410,7 @@ def test_m2_m3_quoted_numbers():
     days = _body("민법", _unit(2, "y", "제2조(y) 15일 동안"))
     out, _ = _run([{"law_name": "민법", "article": 1, "quoted_numbers": ["3개월"]},
                    {"law_name": "민법", "article": 2, "quoted_numbers": ["15개월"]},
-                   {"law_name": "민법", "article": 1, "quoted_numbers": ["2년 6개월"]},
+                   {"law_name": "민법", "article": 1, "quoted_numbers": ["석 달"]},
                    {"law_name": "민법", "article": 1, "quoted_numbers": ["삼년", "15일"]}], _ok("민법"),
                   lambda jo: days if jo == "000200" else body)
     v = [(c["verdict"], c["reasons"]) for c in out["citations"]]
@@ -589,7 +589,8 @@ def test_n1c_canonical_units():
 def test_penalty_phrasing_and_old_law_prefixes():
     for q in ("3년 이하의 징역", "징역 3년", "3년 이하", "3년의"):
         assert cv.normalize_quoted_number(q)["value"] == "3", q
-    assert cv.normalize_quoted_number("5년 이상의 징역") == {"value": "5", "unit": "year", "text": "5년 이상의 징역"}
+    assert cv.normalize_quoted_number("5년 이상의 징역") == {"value": "5", "unit": "year", "text": "5년 이상의 징역",
+                                                       "bound": "ge"}
     assert cv.normalize_quoted_number("100분의 50 이상")["value"] == "1/2"
     assert cv.normalize_quoted_number("12시간")["unit"] == "hour"
     known = {"민법"}
@@ -645,4 +646,76 @@ def test_client_total_deadline_caps_a_trickling_body():
         out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")   # deadline already past
         assert out["error_code"] == "TIMEOUT"
     finally:
+        uc.reset_deadline(token)
+
+
+
+# ---- re-review 2 (d3980f6): bounds, compound periods, calendar months, hard deadline ---------------
+
+def test_bound_qualifier_is_compared():
+    t250 = "①사람을 살해한 자는 사형, 무기 또는 5년 이상의 징역에 처한다."
+    t329 = "타인의 재물을 절취한 자는 6년 이하의 징역 또는 1천만원 이하의 벌금에 처한다."
+    assert _nums(["5년 이하의 징역", "5년 이상의 징역", "5년", "징역 5년"], t250) == \
+        ["bound_mismatch", "match", "match", "match"]
+    assert _nums(["6년 이상의 징역", "6년 이하", "1천만원 이하의 벌금"], t329) == ["bound_mismatch", "match", "match"]
+    assert _nums(["3년 이상"], "3년의 기간") == ["bound_not_in_unit"]
+    assert _nums(["3개월"], "3월내에") == ["match"] and _nums(["3개월 이내"], "3월내에") == ["match"]
+    body = _body("형법", _unit(250, "살인", "제250조(살인) ①" + t250[1:]))
+    out, _ = _run([{"law_name": "형법", "article": 250, "quoted_numbers": ["5년 이하의 징역"]},
+                   {"law_name": "형법", "article": 250, "quoted_numbers": ["5년 이상의 징역"]}], _ok("형법"), body)
+    assert [(c["verdict"], c["reasons"]) for c in out["citations"]] == [("mismatch", ["bound_mismatch"]), ("verified", [])]
+    body = _body("민법", _unit(1, "x", "제1조(x) 3년의 기간"))
+    c = _run([{"law_name": "민법", "article": 1, "quoted_numbers": ["3년 이상"]}], _ok("민법"), body)[0]["citations"][0]
+    assert c["verdict"] == "ambiguous" and c["reasons"] == ["bound_not_in_unit"]
+
+
+def test_compound_period_and_calendar_months():
+    assert _nums(["18개월", "1년 6개월", "1년", "6개월"], "1년 6개월 이내에") == ["match", "match", "mismatch", "mismatch"]
+    assert cv.normalize_quoted_number("1년 6개월")["value"] == "18"
+    for t in ("매년 3월에 신고한다", "다음 해 3월까지", "올해 6월이 지나면", "3월 31일까지"):
+        assert _nums(["3개월", "6개월"], t) == ["not_in_unit", "not_in_unit"], t
+    assert cv.extract_citations_from_text("개정 전 민법 제840조, 개정 전의 민법 제841조", {"민법"}) == []
+
+
+def test_budget_exhaustion_is_named():
+    ticks = iter([0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100])
+    out, _ = _run([{"law_name": "민법", "article": 840, "item": 1}], _ok("민법"), MINBEOP_840,
+                  cc={"status": "error", "error_code": "TIMEOUT", "deadline": "context"},
+                  clock=lambda: next(ticks), budget_s=45)
+    c = out["citations"][0]
+    assert c["verdict"] == "unverifiable" and c["unverifiable"]["reason"] == "timeout"
+    assert "budget_exhausted" in c["reasons"] and out["budget_exhausted"] is True
+    # a slow upstream within the budget is a plain timeout
+    out, _ = _run([{"law_name": "민법", "article": 840, "item": 1}], _ok("민법"), MINBEOP_840,
+                  cc={"status": "error", "error_code": "TIMEOUT"}, clock=lambda: 0, budget_s=45)
+    assert "budget_exhausted" not in out["citations"][0]["reasons"] and "budget_exhausted" not in out
+
+
+def test_client_deadline_is_hard_after_a_stall():
+    import time as _t
+    import httpx
+    from lexlink.client import LawAPIClient
+    from lexlink import upstream_count as uc
+
+    class TrickleThenStall(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(3):
+                _t.sleep(0.05)
+                yield b"x"
+            _t.sleep(3)          # a stall longer than any per-read allowance left
+            yield b"y"
+
+    c = LawAPIClient(base_url="http://law.test", timeout=60)
+    c.client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=TrickleThenStall(), request=r)))
+    token = uc.set_deadline(_t.monotonic() + 0.5)
+    counter = uc.start_counter()
+    try:
+        t0 = _t.monotonic()
+        out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")
+        assert out["error_code"] == "TIMEOUT" and _t.monotonic() - t0 < 1.5
+        assert out.get("deadline") == "context" and "context deadline" in out["message"]
+        out = c.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "JSON")   # deadline already past: not sent
+        assert out["error_code"] == "TIMEOUT"
+    finally:
+        assert uc.end_counter(counter) == 1   # the unsent request is not counted
         uc.reset_deadline(token)

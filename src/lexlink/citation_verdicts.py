@@ -74,9 +74,16 @@ _FRACTION_RE = re.compile(rf"({_NUM})\s*분\s*의\s*({_NUM})")
 _SLASH_RE = re.compile(r"(?<![0-9.])([0-9]+)\s*/\s*([0-9]+)(?![0-9])")
 _QTY_RE = re.compile(rf"(?<![0-9.,])({_NUM})\s*(?:({_UNIT_RX}))")
 # old statutes write months as "N월" ("3월내", "6월이 경과"); dates were stripped before this runs
-_OLD_MONTH_RE = re.compile(r"(?<![0-9.,])([0-9]+)\s*월(?=\s*(?:이내|내|이상|이하|간|미만|초과|의|을|이|동안|마다|후|전|경과|까지|를|가|로|에|[,)]))")
+_OLD_MONTH_RE = re.compile(r"(?<![0-9.,])([0-9]+)\s*월(?!\s*[0-9]{1,2}\s*일)"
+                           r"(?=\s*(?:이내|내|이상|이하|간|미만|초과|의|을|이|동안|마다|후|전|경과|까지|를|가|로|에|[,)]))")
+_CALENDAR_BEFORE_RE = re.compile(r"(?:매년|매월|매해|해마다|올해|금년|다음\s*해|이듬해|전년)\s*$")
+# "N년 M개월" is one quantity (18개월), never 1년 and 6개월 separately
+_COMPOUND_RE = re.compile(rf"(?<![0-9.,])({_DIGITS}|{_KO_NUM})\s*년\s*({_DIGITS}|{_KO_NUM})\s*개월")
+_BOUND_WORDS = {"이상": "ge", "초과": "gt", "이하": "le", "이내": "le", "내": "le", "미만": "lt"}
+_BOUND_AFTER_RE = re.compile(r"^\s*(이상|이하|이내|미만|초과)|^(내)(?:(?![가-힣])|(?=에))")
 _QUOTE_HEAD_RE = re.compile(r"^(?:징역|벌금|금고|구류|자격정지|과태료)\s*")
-_QUOTE_TAIL_RE = re.compile(r"(?:\s*(?:이하|이상|미만|초과|이내))?(?:\s*의)?(?:\s*(?:징역|벌금|금고|구류|자격정지|과태료))?\s*$")
+_QUOTE_BOUND_RE = re.compile(r"\s*(이상|이하|이내|미만|초과)(?=\s*(?:의)?\s*(?:징역|벌금|금고|구류|자격정지|과태료)?\s*$)")
+_QUOTE_TAIL_RE = re.compile(r"(?:\s*의)?(?:\s*(?:징역|벌금|금고|구류|자격정지|과태료))?\s*$")
 # canonical comparison: 1년 = 12개월, 1주 = 7일
 _CANON = {"year": ("month", 12), "week": ("day", 7)}
 
@@ -136,32 +143,50 @@ def _fmt_value(v: Fraction) -> str:
     return str(v.numerator) if v.denominator == 1 else f"{v.numerator}/{v.denominator}"
 
 
-def _qty(value: Fraction, unit: Optional[str], surface: str) -> dict:
-    return {"value": _fmt_value(value), "unit": unit, "text": surface.strip()}
+def _qty(value: Fraction, unit: Optional[str], surface: str, bound: Optional[str] = None) -> dict:
+    q = {"value": _fmt_value(value), "unit": unit, "text": surface.strip()}
+    if bound:
+        q["bound"] = bound   # ge (이상) / gt (초과) / le (이하·이내·내) / lt (미만)
+    return q
+
+
+def _bound_after(s: str, end: int) -> Optional[str]:
+    m = _BOUND_AFTER_RE.match(s[end:end + 6])
+    word = (m.group(1) or m.group(2)) if m else None
+    return _BOUND_WORDS.get(word) if word else None
 
 
 def normalize_quoted_number(text: Any) -> Optional[dict]:
-    """One quoted number ('3년', '이년', '20분의 1', '1/20', '5%', '１,０００만원') -> {value, unit, text}.
-    Ratios (분의, /, %) get unit 'ratio' with the value as a fraction. None if it cannot be read."""
+    """One quoted number ('3년', '이년', '20분의 1', '1/20', '5%', '１,０００만원', '1년 6개월') -> {value, unit,
+    text[, bound]}. Ratios (분의, /, %) get unit 'ratio'. A qualifier is kept as ``bound`` ('5년 이상의 징역'
+    -> ge, '3년 이하' -> le); penalty words are dropped ('징역 3년'). None if it cannot be read."""
     raw = fold_fullwidth_digits(text)
-    s = raw.strip()
-    # "3년 이하의 징역", "징역 3년", "5년 이상의 징역", "100분의 50 이상" -> the number itself
-    s = _QUOTE_TAIL_RE.sub("", _QUOTE_HEAD_RE.sub("", s)).strip() or s
+    s = _QUOTE_HEAD_RE.sub("", raw.strip())
+    bound = None
+    mb = _QUOTE_BOUND_RE.search(s)
+    if mb:
+        bound = _BOUND_WORDS[mb.group(1)]
+        s = s[:mb.start()]
+    s = _QUOTE_TAIL_RE.sub("", s).strip()
     if not s:
         return None
-    m = re.fullmatch(r"([0-9]+)\s*월(?:\s*(?:이내|내|간))?", s)
+    m = re.fullmatch(rf"({_DIGITS}|{_KO_NUM})\s*년\s*({_DIGITS}|{_KO_NUM})\s*개월", s)
     if m:
-        return _qty(Fraction(int(m.group(1))), "month", raw)
+        y, mo = parse_korean_number(m.group(1)), parse_korean_number(m.group(2))
+        return _qty(y * 12 + mo, "month", raw, bound) if y is not None and mo is not None else None
+    m = re.fullmatch(r"([0-9]+)\s*월(\s*(?:이내|내))?(?:\s*간)?", s)
+    if m:
+        return _qty(Fraction(int(m.group(1))), "month", raw, bound or ("le" if m.group(2) else None))
     m = re.fullmatch(rf"({_NUM})\s*분\s*의\s*({_NUM})", s)
     if m:
         den, num = parse_korean_number(m.group(1)), parse_korean_number(m.group(2))
-        return _qty(num / den, "ratio", raw) if den and num is not None else None
+        return _qty(num / den, "ratio", raw, bound) if den and num is not None else None
     m = re.fullmatch(r"([0-9]+)\s*/\s*([0-9]+)", s)
     if m and int(m.group(2)):
-        return _qty(Fraction(int(m.group(1)), int(m.group(2))), "ratio", raw)
+        return _qty(Fraction(int(m.group(1)), int(m.group(2))), "ratio", raw, bound)
     # a unit is preferred when the text can end in one ("이십일" = 20일, not 21)
-    m = (re.fullmatch(rf"({_NUM})\s*({_UNIT_RX})\s*(?:간|이상|이하|이내|미만|초과)?", s)
-         or re.fullmatch(rf"({_NUM})\s*(?:간|이상|이하|이내|미만|초과)?", s))
+    m = (re.fullmatch(rf"({_NUM})\s*({_UNIT_RX})(?:\s*간)?", s)
+         or re.fullmatch(rf"({_NUM})(?:\s*간)?", s))
     if not m:
         return None
     v = parse_korean_number(m.group(1))
@@ -169,8 +194,8 @@ def normalize_quoted_number(text: Any) -> Optional[dict]:
         return None
     unit = _UNIT_MAP.get(m.group(2)) if m.lastindex and m.lastindex >= 2 and m.group(2) else None
     if unit == "percent":
-        return _qty(v / 100, "ratio", raw)
-    return _qty(v, unit, raw)
+        return _qty(v / 100, "ratio", raw, bound)
+    return _qty(v, unit, raw, bound)
 
 
 def strip_number_noise(text: str) -> str:
@@ -185,15 +210,22 @@ def extract_quantities(text: str) -> list[dict]:
     s = strip_number_noise(text)
     found: list[dict] = []
     taken: list[tuple[int, int]] = []
+    for m in _COMPOUND_RE.finditer(s):
+        y, mo = parse_korean_number(m.group(1)), parse_korean_number(m.group(2))
+        if y is not None and mo is not None:
+            found.append(_qty(y * 12 + mo, "month", m.group(0), _bound_after(s, m.end())))
+            taken.append(m.span())
     for m in _FRACTION_RE.finditer(s):
+        if any(a <= m.start() < b for a, b in taken):
+            continue
         den, num = parse_korean_number(m.group(1)), parse_korean_number(m.group(2))
         if den and num is not None:
-            found.append(_qty(num / den, "ratio", m.group(0)))
+            found.append(_qty(num / den, "ratio", m.group(0), _bound_after(s, m.end())))
             taken.append(m.span())
     for m in _SLASH_RE.finditer(s):
         if any(a <= m.start() < b for a, b in taken) or not int(m.group(2)):
             continue
-        found.append(_qty(Fraction(int(m.group(1)), int(m.group(2))), "ratio", m.group(0)))
+        found.append(_qty(Fraction(int(m.group(1)), int(m.group(2))), "ratio", m.group(0), _bound_after(s, m.end())))
         taken.append(m.span())
     for m in _QTY_RE.finditer(s):
         if any(a <= m.start() < b for a, b in taken):
@@ -212,15 +244,18 @@ def extract_quantities(text: str) -> list[dict]:
         v = parse_korean_number(num_txt)
         if v is None:
             continue
+        bound = _bound_after(s, m.end())
         if unit == "percent":
-            found.append(_qty(v / 100, "ratio", m.group(0)))
+            found.append(_qty(v / 100, "ratio", m.group(0), bound))
         else:
-            found.append(_qty(v, unit, m.group(0)))
+            found.append(_qty(v, unit, m.group(0), bound))
         taken.append(m.span())
     for m in _OLD_MONTH_RE.finditer(s):
         if any(a <= m.start() < b for a, b in taken):
             continue
-        found.append(_qty(Fraction(int(m.group(1))), "month", m.group(0)))
+        if _CALENDAR_BEFORE_RE.search(s[max(0, m.start() - 8):m.start()]):
+            continue   # 매년 3월 ..., 다음 해 1월 ...: a calendar month, not a period
+        found.append(_qty(Fraction(int(m.group(1))), "month", m.group(0), _bound_after(s, m.end())))
     return found
 
 
@@ -233,8 +268,9 @@ def _canon(q: dict) -> tuple:
 
 def compare_numbers(quoted: list, unit_text: str) -> list[dict]:
     """Per quoted number: status match / mismatch (the unit has a number of the same kind but not this
-    value; kinds compared on a common scale, 2년 = 24개월, 1주 = 7일) / not_in_unit (no number of
-    that kind in the cited unit) / unparsed."""
+    value; kinds compared on a common scale, 2년 = 24개월, 1주 = 7일) / bound_mismatch (same number,
+    other qualifier: 이상 vs 이하) / bound_not_in_unit (same number, the unit has no qualifier) /
+    not_in_unit (no number of that kind in the cited unit) / unparsed."""
     have = extract_quantities(unit_text)
     out = []
     for q in quoted or []:
@@ -245,8 +281,15 @@ def compare_numbers(quoted: list, unit_text: str) -> list[dict]:
         else:
             qv, qu = _canon(n)
             same_kind = [h for h in have if n["unit"] is None or _canon(h)[1] == qu]
-            if any(_canon(h)[0] == qv for h in same_kind):
+            same_value = [h for h in same_kind if _canon(h)[0] == qv]
+            qb = n.get("bound")
+            if same_value and (qb is None or any(h.get("bound") == qb for h in same_value)):
                 rec["status"] = "match"
+            elif same_value and any(h.get("bound") for h in same_value):
+                rec["status"] = "bound_mismatch"     # 5년 이하 quoted, the unit says 5년 이상
+                rec["unit_numbers"] = [h["text"] + (" " + h["bound"] if h.get("bound") else "") for h in same_value][:10]
+            elif same_value:
+                rec["status"] = "bound_not_in_unit"  # the unit has the number but no qualifier
             elif same_kind:
                 rec["status"] = "mismatch"
                 rec["unit_numbers"] = [h["text"] for h in same_kind][:10]
@@ -376,7 +419,7 @@ _COURT_DATE_BEFORE_RE = re.compile(
     r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*(?:자\s*)?(?:선고\s*)?$")
 
 
-_OLD_LAW_BEFORE_RE = re.compile(r"(?:(?:^|[\s「])(?:구|舊)(?:\s*[(（]舊[)）])?|[(（]\s*(?:구|舊)\s*[)）])\s*$")
+_OLD_LAW_BEFORE_RE = re.compile(r"(?:(?:^|[\s「])(?:구|舊)(?:\s*[(（]舊[)）])?|[(（]\s*(?:구|舊)\s*[)）]|개정\s*전(?:의)?)\s*$")
 
 
 def extract_citations_from_text(text: str, known_law_names: Optional[set] = None) -> list[dict]:
@@ -405,7 +448,7 @@ def extract_citations_from_text(text: str, known_law_names: Optional[set] = None
                 continue          # not a known name: may be the tail of a longer name (가축보호법 / 개인정보 보호법)
         if not name or _BACKREF_RE.match(name):
             continue
-        if _OLD_LAW_BEFORE_RE.search(text[max(0, start - 6):start]):
+        if _OLD_LAW_BEFORE_RE.search(text[max(0, start - 8):start]):
             continue              # 구 민법 ...: an old version, not judged here
         c: dict = {"kind": "statute", "law_name": name,
                    "article": m.group(3) + (f"의{m.group(4)}" if m.group(4) else ""), "span": [start, m.end()]}
@@ -732,16 +775,28 @@ def run_citation_verdicts(
     # Phase 1: core verdicts, precedents first (an index lookup is cheap), then statutes, so one slow
     # statute cannot starve the rest. Phase 2: the deferred 헌재 / overruling checks, in input order.
     order = sorted(range(len(items)), key=lambda i: 0 if isinstance(items[i], dict) and items[i].get("case_number") else 1)
+    def mark_budget(res: dict) -> dict:
+        """A timeout once the budget is spent is budget exhaustion, not a slow upstream: say so."""
+        timed_out = ((res.get("unverifiable") or {}).get("reason") == "timeout"
+                     or (res.get("constitutional") or {}).get("unverifiable_reason") == "timeout"
+                     or (res.get("overruled") or {}).get("unverifiable_reason") == "timeout")
+        if timed_out and clock() - start >= budget_s - 0.5:
+            state["budget"] = True
+            if "budget_exhausted" not in res.get("reasons", []):
+                res["reasons"] = list(res.get("reasons") or []) + ["budget_exhausted"]
+        return res
+
     slots: dict = {}
     for idx in order:
-        slots[idx] = _one(idx, items[idx])
+        base, res = _one(idx, items[idx])
+        slots[idx] = (base, mark_budget(res) if "_deferred" not in res else res)
     results = []
     for idx in range(len(items)):
         base, res = slots[idx]
         pending = res.pop("_deferred", None)
         if pending is not None:
             stamp = {k: res[k] for k in ("as_of", "checked_on") if k in res}
-            res = {**guarded(pending), **stamp}
+            res = mark_budget({**guarded(pending), **stamp})
         results.append({**base, **res})
     by_verdict: dict = {}
     for r in results:
@@ -952,6 +1007,12 @@ def _judge_statute(si, d, ctx) -> dict:
             if any(n["status"] == "mismatch" for n in nums):
                 flags.add("mismatch")
                 _add(reasons, "number_mismatch")
+            if any(n["status"] == "bound_mismatch" for n in nums):
+                flags.add("mismatch")
+                _add(reasons, "bound_mismatch")
+            if any(n["status"] == "bound_not_in_unit" for n in nums):
+                flags.add("ambiguous")
+                _add(reasons, "bound_not_in_unit")
             if any(n["status"] == "not_in_unit" for n in nums):
                 flags.add("ambiguous")      # absent from the unit: not proven wrong (parser limits), not verified
                 _add(reasons, "number_not_in_unit")

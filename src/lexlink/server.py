@@ -2381,6 +2381,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             flags. Same law/article/case fetched once per call; after a 429 nothing more is sent.
             45-second budget per call: every upstream request is capped at the remaining budget
             (body included); precedents and core lookups run before the 헌재/overruling checks.
+            Use batches of about 25; retry only unverifiable timeout / rate_limited /
+            upstream_error / budget_exhausted citations.
 
         Examples:
             >>> citation_verdicts(citations=[{"law_name": "민법", "article": "839의2", "paragraph": 3, "quoted_numbers": ["3년"]}])
