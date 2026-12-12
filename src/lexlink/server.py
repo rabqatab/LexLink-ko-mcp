@@ -3190,8 +3190,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             article=article,
             article_branch=article_branch
         )
-        if warnings:
-            result["warnings"] = warnings
+        if warnings or result.get("warnings"):
+            result["warnings"] = warnings + list(result.get("warnings") or [])
 
         return result
 
@@ -5414,6 +5414,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             resolver_warnings.append(
                                 f"인용 관계 추출에 실패했습니다 ({errs})"
                             )
+                        for w in cit_result.get("warnings") or []:
+                            resolver_warnings.append(f"인용 관계: {w}")
                         if slim_enabled() and len(cit_result.get("citations", [])) > 10:
                             slim_cut = True
                         for c in cit_result.get("citations", [])[:compact_limit(10)]:

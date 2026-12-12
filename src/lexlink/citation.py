@@ -14,12 +14,14 @@ import asyncio
 import logging
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field, asdict
+from html import unescape
 from typing import List, Optional, Dict, Any, Tuple
-from urllib.parse import quote
 
 import httpx
 
+from .errors import ErrorCode
 from .upstream_count import count_upstream_call
 from bs4 import BeautifulSoup
 
@@ -79,6 +81,15 @@ class Citation:
         return result
 
 
+class CitationFetchError(Exception):
+    """law.go.kr could not give the article HTML; ``code`` is an ErrorCode value."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 @dataclass
 class CitationResult:
     """Result of citation extraction for an article."""
@@ -101,6 +112,12 @@ class CitationResult:
     # Errors (if any)
     errors: List[str] = field(default_factory=list)
 
+    # Additive (#83): only present when set
+    error_code: Optional[str] = None          # ErrorCode value of a failure
+    lsi_seq: Optional[str] = None             # law.go.kr page id used (= MST)
+    ef_yd: Optional[str] = None               # 시행일 of the law.go.kr page that was read
+    warnings: List[str] = field(default_factory=list)
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON response."""
         return {
@@ -115,6 +132,10 @@ class CitationResult:
             "extraction_method": self.extraction_method,
             "processing_time_ms": self.processing_time_ms,
             "errors": self.errors if self.errors else [],
+            **({"error_code": self.error_code} if self.error_code else {}),
+            **({"lsi_seq": self.lsi_seq} if self.lsi_seq else {}),
+            **({"ef_yd": self.ef_yd} if self.ef_yd else {}),
+            **({"warnings": list(self.warnings)} if self.warnings else {}),
         }
 
 
@@ -130,9 +151,19 @@ class CitationExtractor:
     - sfon4: Item (제N호)
     """
 
-    # Endpoints
-    ARTICLE_HTML_URL = "https://www.law.go.kr/LSW/lsSideInfoP.do"
-    LAW_PAGE_URL = "https://www.law.go.kr/법령/{law_name}"
+    # Endpoints (law.go.kr redesign, checked 2026-12-13, issue #83):
+    # - the old per-article side panel LSW/lsSideInfoP.do now answers 404;
+    # - the 한글주소 page /법령/<name> no longer holds a literal "lsiSeq=<digits>" (the value
+    #   sits in <input id="lsiSeq" value="...">), which is what broke the old lsiSeq lookup.
+    # The site now loads the whole pre-linked body from lsInfoR.do and scrolls to the anchor
+    # J<조>:<가지>. lsiSeq is the MST (법령일련번호): lsInfoP.do?lsiSeq=<mst> renders that MST,
+    # and its setInfoR() defaults name the 시행일(efYd) the site shows for it. lsInfoR.do needs
+    # that exact efYd (any other date gives a 438-byte "기본정보 조회 실패" page), and only the
+    # version the site shows carries the citation links (근로기준법 MST 286771: efYd 20261210
+    # 377 links, its staged 20270610 none), so the DRF 기본정보 시행일자 is not used here.
+    LAW_GO_KR = "https://www.law.go.kr"
+    LAW_PAGE_URL = "https://www.law.go.kr/LSW/lsInfoP.do"
+    LAW_BODY_URL = "https://www.law.go.kr/LSW/lsInfoR.do"
 
     # Regex patterns
     ARTICLE_PATTERN = re.compile(r'제(\d+)조(?:의(\d+))?')
@@ -143,7 +174,22 @@ class CitationExtractor:
     ITEM_PATTERN = re.compile(r'제(\d+)호')
     LAW_NAME_PATTERN = re.compile(r'「([^」]+)」')
     FNCPOP_PATTERN = re.compile(r"fncLsLawPop\s*\(\s*['\"](\d+)['\"].*?['\"](\w+)['\"]")
-    LSI_SEQ_PATTERN = re.compile(r'lsiSeq=(\d+)')
+    # setInfoR() on lsInfoP.do: lsPopViewAll2(lsiSeq ? lsiSeq : '284415', ancYd ? ancYd : '', ...)
+    PAGE_DEFAULTS_PATTERN = re.compile(
+        r"lsPopViewAll2\(\s*lsiSeq\s*\?\s*lsiSeq\s*:\s*'(?P<lsiSeq>\d*)'\s*,"
+        r"\s*ancYd\s*\?\s*ancYd\s*:\s*'(?P<ancYd>\d*)'\s*,"
+        r"\s*ancNo\s*\?\s*ancNo\s*:\s*'(?P<ancNo>\d*)'\s*,"
+        r"\s*efYd\s*\?\s*efYd\s*:\s*'(?P<efYd>\d*)'\s*,"
+        r"\s*nwJoYnInfo\s*\?\s*nwJoYnInfo\s*:\s*'(?P<nwJoYnInfo>\w*)'\s*,"
+        r"\s*efGubun\s*\?\s*efGubun\s*:\s*'(?P<efGubun>\w*)'\s*,"
+        r"\s*chrClsCd\s*\?\s*chrClsCd\s*:\s*'(?P<chrClsCd>\d*)'\s*,"
+        r"\s*ancYnChk\s*\?\s*ancYnChk\s*:\s*'(?P<ancYnChk>\d*)'"
+    )
+    PAGE_LAW_NAME_PATTERN = re.compile(r'<input[^>]*\bid="lsNm"[^>]*\bvalue="([^"]*)"')
+    BODY_FAILED_MARKER = "기본정보 조회 실패"
+    PAGE_CACHE_TTL = 6 * 3600   # the efYd the site shows for an MST moves when a staged date arrives
+    BODY_CACHE_SIZE = 3         # whole-law bodies (민법 about 1.2 MB each)
+    MAX_ANTIBOT_HOPS = 3
     # Gap between two article links that keeps them in one list, e.g. ", ",
     # " 및 ", "부터 ", "까지, ", "까지 및 "
     LIST_CONNECTOR_PATTERN = re.compile(
@@ -155,103 +201,126 @@ class CitationExtractor:
         Initialize citation extractor.
 
         Args:
-            timeout: HTTP request timeout in seconds
+            timeout: HTTP request timeout in seconds (the whole-law body gets at least 30 s)
             request_delay: Delay between requests to avoid rate limiting
         """
         self.timeout = timeout
         self.request_delay = request_delay
-        self._lsi_seq_cache: Dict[tuple, str] = {}  # (MST, law_name) -> lsiSeq mapping
+        self._view_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}  # MST -> (time, page defaults)
+        self._body_cache: "OrderedDict[tuple, Tuple[float, str]]" = OrderedDict()  # (lsiSeq, efYd) -> body
 
-    async def get_lsi_seq(self, law_name: str, mst: str) -> Optional[str]:
-        """
-        Get lsiSeq from law main page (required for HTML article fetching).
+    # ------------------------------------------------------------------ fetching
 
-        The law.go.kr website uses different IDs:
-        - MST: Used by XML API
-        - lsiSeq: Used by HTML pages
+    async def _fetch(self, client: httpx.AsyncClient, method: str, url: str,
+                     what: str, **kwargs) -> httpx.Response:
+        """One law.go.kr request, following its JS anti-bot hop (as LawAPIClient does).
 
-        Args:
-            law_name: Law name for URL
-            mst: MST code to cache the mapping
-
-        Returns:
-            lsiSeq if found, None otherwise
-        """
-        cache_key = (mst, law_name)
-        if cache_key in self._lsi_seq_cache:
-            return self._lsi_seq_cache[cache_key]
-
-        # URL-encode Korean law name
-        encoded_name = quote(law_name, safe='')
-        url = f"https://www.law.go.kr/법령/{encoded_name}"
+        Raises CitationFetchError (TIMEOUT / UPSTREAM_ERROR) with the reason."""
+        from .client import LawAPIClient  # parser only; no import cycle at module load
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            count_upstream_call()
+            response = await client.request(method, url, **kwargs)
+            for hop in range(self.MAX_ANTIBOT_HOPS):
+                if response.status_code != 200 or "location.assign" not in response.text:
+                    break
+                path = LawAPIClient._parse_antibot_url(response.text)
+                if not path:
+                    raise CitationFetchError(
+                        ErrorCode.UPSTREAM_ERROR,
+                        f"law.go.kr {what}: 자동요청 차단(JS 리다이렉트) 페이지를 해석하지 못했습니다")
+                logger.info(f"citation: following anti-bot redirect (hop {hop + 1})")
                 count_upstream_call()
-                response = await client.get(url, follow_redirects=True)
+                response = await client.get(self.LAW_GO_KR + path)
+                if response.status_code == 404:
+                    count_upstream_call()
+                    response = await client.request(method, url, **kwargs)
+                    break
+            else:
+                if response.status_code == 200 and "location.assign" in response.text:
+                    raise CitationFetchError(
+                        ErrorCode.UPSTREAM_ERROR,
+                        f"law.go.kr {what}: 자동요청 차단 페이지가 {self.MAX_ANTIBOT_HOPS}번 넘게 이어졌습니다")
+        except httpx.TimeoutException:
+            raise CitationFetchError(ErrorCode.TIMEOUT, f"law.go.kr {what}: 응답 시간 초과")
+        except httpx.HTTPError as e:
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR, f"law.go.kr {what}: 연결 실패 ({e.__class__.__name__})")
+        if response.status_code != 200:
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR, f"law.go.kr {what}: HTTP {response.status_code}")
+        return response
 
-                if response.status_code != 200:
-                    logger.warning(f"Failed to fetch law page: {response.status_code}")
-                    return None
+    async def get_law_view(self, mst: str) -> Dict[str, str]:
+        """The parameters law.go.kr's own page uses to load MST ``mst`` (lsiSeq = MST, efYd,
+        ancYnChk, ...) plus ``law_name`` (the page's 법령명). One request, cached for a while."""
+        hit = self._view_cache.get(mst)
+        if hit and time.time() - hit[0] < self.PAGE_CACHE_TTL:
+            return hit[1]
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            response = await self._fetch(client, "GET", self.LAW_PAGE_URL, "법령 화면(lsInfoP.do)",
+                                         params={"lsiSeq": mst})
+        html = response.text
+        m = self.PAGE_DEFAULTS_PATTERN.search(html)
+        if not m:
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"law.go.kr 법령 화면(lsInfoP.do?lsiSeq={mst})에 법령 정보가 없습니다. "
+                "mst가 law.go.kr에 없는 법령일련번호이거나 화면 구조가 바뀌었을 수 있습니다")
+        view = {k: (v or "") for k, v in m.groupdict().items()}
+        if view["lsiSeq"] != mst:
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"law.go.kr 법령 화면이 mst={mst} 대신 lsiSeq={view['lsiSeq'] or '(없음)'}을 보여 줍니다")
+        if not re.fullmatch(r"\d{8}", view["efYd"]):
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"law.go.kr 법령 화면(lsiSeq={mst})에서 시행일자(efYd)를 찾지 못했습니다")
+        # what the browser sends when it is blank (setInfoR fallbacks)
+        view["nwJoYnInfo"] = view["nwJoYnInfo"] or "Y"
+        view["chrClsCd"] = view["chrClsCd"] or "010202"
+        view["ancYnChk"] = view["ancYnChk"] or "0"
+        name = self.PAGE_LAW_NAME_PATTERN.search(html)
+        view["law_name"] = unescape(name.group(1)).strip() if name else ""
+        self._view_cache[mst] = (time.time(), view)
+        return view
 
-                html = response.text
+    async def get_law_body(self, view: Dict[str, str]) -> str:
+        """Whole pre-linked law body (lsInfoR.do), as the site loads it. Small LRU cache."""
+        key = (view["lsiSeq"], view["efYd"])
+        hit = self._body_cache.get(key)
+        if hit and time.time() - hit[0] < self.PAGE_CACHE_TTL:
+            self._body_cache.move_to_end(key)
+            return hit[1]
+        data = {k: view[k] for k in ("lsiSeq", "ancYd", "ancNo", "efYd", "nwJoYnInfo",
+                                     "efGubun", "chrClsCd", "ancYnChk")}
+        await asyncio.sleep(self.request_delay)
+        async with httpx.AsyncClient(timeout=max(self.timeout, 30), follow_redirects=True) as client:
+            response = await self._fetch(client, "POST", self.LAW_BODY_URL, "법령 본문(lsInfoR.do)",
+                                         data=data)
+        body = response.text
+        if not re.search(r'id="J\d+:\d+"', body):
+            reason = ("'기본정보 조회 실패'를 돌려줬습니다" if self.BODY_FAILED_MARKER in body
+                      else "조문이 없는 페이지를 돌려줬습니다")
+            raise CitationFetchError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"law.go.kr 법령 본문(lsInfoR.do, lsiSeq={view['lsiSeq']}, efYd={view['efYd']})이 {reason}")
+        self._body_cache[key] = (time.time(), body)
+        self._body_cache.move_to_end(key)
+        while len(self._body_cache) > self.BODY_CACHE_SIZE:
+            self._body_cache.popitem(last=False)
+        return body
 
-                # Look for lsiSeq in iframe src or script tags
-                match = self.LSI_SEQ_PATTERN.search(html)
-                if match:
-                    lsi_seq = match.group(1)
-                    self._lsi_seq_cache[cache_key] = lsi_seq
-                    logger.debug(f"Found lsiSeq={lsi_seq} for MST={mst}")
-                    return lsi_seq
-
-                logger.warning(f"Could not find lsiSeq for {law_name}")
-                return None
-
-        except Exception as e:
-            logger.error(f"Error fetching law page: {e}")
+    @staticmethod
+    def article_html(body: str, article_no: int, article_branch: int = 0) -> Optional[str]:
+        """The HTML of one article in a whole-law body: from its anchor J<조>:<가지> to the
+        next anchor. None when the body has no such article."""
+        anchor = f'id="J{article_no}:{article_branch}"'
+        start = body.find(anchor)
+        if start < 0:
             return None
-
-    async def fetch_article_html(
-        self,
-        lsi_seq: str,
-        article_no: int,
-        article_branch: int = 0
-    ) -> Optional[str]:
-        """
-        Fetch article HTML from law.go.kr side panel endpoint.
-
-        Args:
-            lsi_seq: Law sequence ID
-            article_no: Article number (조번호)
-            article_branch: Article branch number (조가지번호, e.g., 제35조의5 → branch=5)
-
-        Returns:
-            HTML content if successful, None otherwise
-        """
-        params = {
-            "lsiSeq": lsi_seq,
-            "joNo": str(article_no).zfill(4),      # 4-digit: 0003 for 제3조
-            "joBrNo": str(article_branch).zfill(2), # 2-digit: 02 for 조의2
-            "docCls": "jo",
-            "urlMode": "lsScJoRltInfoR"
-        }
-
-        try:
-            await asyncio.sleep(self.request_delay)
-
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                count_upstream_call()
-                response = await client.get(self.ARTICLE_HTML_URL, params=params)
-
-                if response.status_code == 200:
-                    return response.text
-                else:
-                    logger.debug(f"Article fetch returned {response.status_code}")
-                    return None
-
-        except Exception as e:
-            logger.error(f"Error fetching article HTML: {e}")
-            return None
+        end = body.find('<a name="', start + len(anchor))
+        return body[start + len(anchor):end if end >= 0 else len(body)]
 
     def parse_citations(
         self,
@@ -662,7 +731,8 @@ class CitationExtractor:
 
         Args:
             mst: Law MST code (법령일련번호)
-            law_name: Law name for display and lsiSeq lookup
+            law_name: Law name for display and internal/"이 법" classification (the page is
+                found by mst; a different 법령명 on that page only adds a warning)
             article: Article number (조번호)
             article_branch: Article branch number (조가지번호, default 0)
 
@@ -671,15 +741,14 @@ class CitationExtractor:
         """
         start_time = time.time()
         errors = []
+        warnings: List[str] = []
 
         # Build article display string
         article_display = f"제{article}조"
         if article_branch > 0:
             article_display += f"의{article_branch}"
 
-        # Step 1: Get lsiSeq
-        lsi_seq = await self.get_lsi_seq(law_name, mst)
-        if not lsi_seq:
+        def failed(code: str, message: str, view: Optional[Dict[str, str]] = None) -> CitationResult:
             return CitationResult(
                 success=False,
                 law_id=mst,
@@ -687,21 +756,39 @@ class CitationExtractor:
                 article=article_display,
                 citation_count=0,
                 citations=[],
-                errors=[f"Could not get lsiSeq for {law_name}. Law may not exist or name may be incorrect."]
+                processing_time_ms=round((time.time() - start_time) * 1000, 2),
+                errors=[f"[{code}] {message}"],
+                error_code=code,
+                lsi_seq=(view or {}).get("lsiSeq"),
+                ef_yd=(view or {}).get("efYd"),
             )
 
-        # Step 2: Fetch article HTML
-        html = await self.fetch_article_html(lsi_seq, article, article_branch)
-        if not html:
-            return CitationResult(
-                success=False,
-                law_id=mst,
-                law_name=law_name,
-                article=article_display,
-                citation_count=0,
-                citations=[],
-                errors=[f"Could not fetch HTML for {article_display}. Article may not exist."]
-            )
+        # Step 1: the law.go.kr page of this MST (lsiSeq = MST) and the whole pre-linked body
+        view: Optional[Dict[str, str]] = None
+        try:
+            view = await self.get_law_view(mst)
+            body = await self.get_law_body(view)
+        except CitationFetchError as e:
+            return failed(e.code, e.message, view)
+
+        # Step 2: cut out the article
+        html = self.article_html(body, article, article_branch)
+        if html is None:
+            return failed(
+                ErrorCode.ARTICLE_NOT_FOUND,
+                f"{article_display}이(가) law.go.kr 본문(lsiSeq={view['lsiSeq']}, "
+                f"시행일 {view['efYd']})에 없습니다. 조문 번호나 mst(시행일 버전)를 확인하세요",
+                view)
+
+        page_name = view.get("law_name") or ""
+        if page_name and _name_key(page_name) != _name_key(law_name):
+            # not an error: law_name may be a 약칭 (the tool verifies it with an OC)
+            warnings.append(
+                f"law.go.kr에서 mst={mst}의 법령명은 '{page_name}'입니다(law_name='{law_name}')")
+        if "fncLsLawPop" not in body:
+            warnings.append(
+                f"law.go.kr 본문(lsiSeq={view['lsiSeq']}, 시행일 {view['efYd']})에 인용 링크가 하나도 없습니다. "
+                "이 버전에는 법제처가 링크를 달아 두지 않은 것으로 보이며, 0건은 인용이 없다는 뜻이 아닙니다")
 
         # Step 3: Parse citations
         raw_citations = self.parse_citations(html, law_name)
@@ -729,8 +816,18 @@ class CitationExtractor:
             external_count=external_count,
             extraction_method="html",
             processing_time_ms=round(processing_time, 2),
-            errors=errors
+            errors=errors,
+            lsi_seq=view["lsiSeq"],
+            ef_yd=view["efYd"],
+            warnings=warnings,
         )
+
+
+def _name_key(v: str) -> str:
+    """Compare key for law names: drop 「」, parenthetical suffixes and whitespace."""
+    v = re.sub(r"[「」『』]", "", v or "")
+    v = re.sub(r"[(（][^)）]*[)）]", "", v)
+    return re.sub(r"\s+", "", v)
 
 
 # Module-level extractor instance (reused across requests)

@@ -532,3 +532,25 @@ def test_redact_oc_short_value_without_label_or_inside_words_is_kept():
         assert redact_oc(keep, fake) == keep
     assert redact_oc("OC law 는", "law") == "OC *** 는"           # a labelled value is redacted even if a word
     assert redact_oc("the law of law and OC: x", "law") == "the law of law and OC: x"
+
+
+@pytest.mark.unit
+def test_legal_resolver_passes_upstream_reason_and_extractor_warnings(monkeypatch, resolver_tools):
+    """#83: a failed citation step shows the upstream reason; a successful one keeps the
+    extractor's warnings (e.g. a law.go.kr version without citation links)."""
+    import lexlink.citation as citation_mod
+
+    async def failed(**kwargs):
+        return {"success": False, "citations": [], "error_code": "UPSTREAM_ERROR",
+                "errors": ["[UPSTREAM_ERROR] law.go.kr 법령 본문(lsInfoR.do): HTTP 503"]}
+
+    monkeypatch.setattr(citation_mod, "extract_article_citations", failed)
+    out = resolver_tools("legal_resolver", situation="저작물 이용")
+    assert out["warnings"] == ["인용 관계 추출에 실패했습니다 ([UPSTREAM_ERROR] law.go.kr 법령 본문(lsInfoR.do): HTTP 503)"]
+
+    async def no_links(**kwargs):
+        return {"success": True, "citations": [], "warnings": ["링크 없음"]}
+
+    monkeypatch.setattr(citation_mod, "extract_article_citations", no_links)
+    out = resolver_tools("legal_resolver", situation="저작물 이용")
+    assert out["warnings"] == ["인용 관계: 링크 없음"]

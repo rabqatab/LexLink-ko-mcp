@@ -115,33 +115,7 @@ def test_citation_without_oc_skips_verification_with_warning(cite, monkeypatch):
     assert out["warnings"] == ["OC 없음: mst/법령명 일치와 조문 존재를 확인하지 못했습니다"]
 
 
-@pytest.mark.unit
-def test_lsi_seq_cache_is_keyed_by_mst_and_name(monkeypatch):
-    seen = []
-
-    class Resp:
-        status_code = 200
-        def __init__(self, text):
-            self.text = text
-
-    class FakeHttp:
-        def __init__(self, *a, **k):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *a):
-            return False
-        async def get(self, url, **k):
-            seen.append(url)
-            return Resp("lsiSeq=111" if "%EB%AF%BC%EB%B2%95" in url and "%EB%82%9C" not in url else "lsiSeq=222")
-
-    monkeypatch.setattr(citation_mod.httpx, "AsyncClient", FakeHttp)
-    ex = CitationExtractor()
-    a = asyncio.run(ex.get_lsi_seq("민법", "1"))
-    b = asyncio.run(ex.get_lsi_seq("난민법", "1"))
-    again = asyncio.run(ex.get_lsi_seq("민법", "1"))
-    assert (a, b, again) == ("111", "222", "111")
-    assert len(seen) == 2
+# The lsiSeq lookup by law name is gone (#83): the page is found by mst; see test_citation_fetch.py.
 
 
 # ------------------------------------------------------------------- paging
