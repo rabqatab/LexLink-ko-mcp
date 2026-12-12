@@ -2341,8 +2341,29 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         resolved_oc = resolve_oc(override_oc=oc)
         from .constitutional import run_constitutional_check
-        return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=law_name,
-                                        article=article, article_branch=article_branch, max_scan=max_scan)
+        name = (law_name or "").strip()
+        if not name or article in (None, ""):   # the same VALIDATION_ERROR as before, no upstream call
+            return run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=law_name,
+                                            article=article, article_branch=article_branch, max_scan=max_scan)
+        # strict name resolution shared with law_as_of (#78): exact 법령명, 법령약칭명 or registered alias,
+        # nw=3 retry when the first page is full; otherwise LAW_NOT_FOUND (+ candidates). An unreadable
+        # search body is an upstream error, never "no decision".
+        from .upstream_count import run_counted
+        info, name_calls = run_counted(lambda: _resolve_law_versions(name, resolved_oc, "JSON"))
+        if info.get("status") == "error":
+            info = dict(info)
+            info["message"] = (f"{info.get('message', '')} (law_constitutional_check 중단: "
+                               "업스트림 오류는 '위헌 결정 없음'으로 처리하지 않습니다.)")
+            return info
+        how = info.get("name_resolved_from") or "official"
+        out = run_constitutional_check(get_client=_get_client, oc=resolved_oc, law_name=info["law_name"],
+                                       article=article, article_branch=article_branch, max_scan=max_scan,
+                                       official=True, input_name=name,
+                                       # response values stay exact | abbreviation (a registered alias is an abbreviation)
+                                       resolved_by="exact" if how in ("official", "id") else "abbreviation")
+        if isinstance(out.get("upstream_calls"), int):
+            out["upstream_calls"] += name_calls   # the name search now runs here
+        return out
 
     # ==================== citation_verdicts (#65, app-internal) ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
