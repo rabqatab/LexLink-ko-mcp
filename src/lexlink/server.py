@@ -2131,6 +2131,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         sections: Optional[str] = None,
         offset: Optional[int] = None,
         max_chars: Optional[int] = None,
+        check_overruled: bool = False,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
@@ -2160,6 +2161,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             Size fields (summary, brief, paged results): `full_chars` (all text), `full_body_chars` (판례내용),
                 `full_opinions` (absent: no separate opinions; object: counts and `chars` after the majority
                 end; null: mentioned but not mappable) - all in characters, not bytes.
+            check_overruled: Default false (response unchanged, no extra upstream calls). When true, runs the
+                `prec_status` scan for this precedent and adds `overruled_check` {verdict (overruled_found /
+                possible_overruling_needs_review / not_found_in_scan / incomplete_search / unknown /
+                unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
+                id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
+                same keys in every outcome. 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
+                is not "never overruled". On a failed check the precedent is still returned with verdict
+                "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -2196,7 +2205,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                           summary_required_fields=["판시사항", "판결요지"],
                           body_fields=["판시사항", "판결요지", "판례내용"])
         out = guards.add_notes(dict(response), guards.LM_NOT_SENT_NOTE if lm else None)
-        return guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        out = guards.add_warnings(out, *prec_extras.service_date_warnings(out))
+        if check_overruled and out.get("status") == "ok" and not offset:
+            from .precedent_status import run_overruled_check
+            out["overruled_check"] = run_overruled_check(get_client=_get_client, oc=resolved_oc, prec_id=id)
+        return out
 
     # ==================== prec_status (precedent citator) ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -5989,7 +6002,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ctx: Context = None,
     ) -> dict:
         """
-        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D and returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
+        Law/article text in force on date D (기준일·사건일 시점 조회): picks the revision with the latest 시행일 <= D. Returns its MST, 시행일, 공포일, article text, whether it differs from the current text, and 시행예정 versions. Use this for any "as of date" question; do NOT put D into ef_yd of eflaw_service/eflaw_josub/eflaw_search.
 
         law.go.kr has no "in force on D" query: its ef_yd arguments are a 시행일 range
         filter (search) or a revision selector that must equal one of an MST's own 시행일
