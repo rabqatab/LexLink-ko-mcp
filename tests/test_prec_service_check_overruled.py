@@ -127,3 +127,55 @@ def test_survives_slim_response(svc, monkeypatch):
     monkeypatch.setenv("SLIM_RESPONSE", "1")
     out = svc(id="111970", check_overruled=True)
     assert out["overruled_check"]["verdict"] == "overruled_found"
+
+
+def test_worker_sees_context_counter_and_request_oc(svc):
+    from lexlink import oc_context, upstream_count
+    tok = oc_context.begin_request_oc(None)
+    oc_context._request_oc.set("req-oc")
+    counter = upstream_count.start_counter()
+    seen = []
+
+    class Spy(Fake):
+        def get(self, endpoint, params, response_type="JSON"):
+            seen.append(oc_context.get_request_oc())
+            upstream_count.count_upstream_call()
+            return super().get(endpoint, params, response_type)
+
+    import lexlink.server as sm
+    sm.LawAPIClient = Spy
+    try:
+        server = sm.create_server()
+        get_cache().invalidate()
+        out = server._tool_manager.get_tool("prec_service").fn(id="111970", check_overruled=True)
+    finally:
+        sm.LawAPIClient = Fake
+    n = upstream_count.end_counter(counter)
+    oc_context.end_request_oc(tok)
+    assert out["overruled_check"]["verdict"] == "overruled_found"
+    assert seen and set(seen) == {"req-oc"}
+    assert n == len(seen) >= 3
+
+
+def test_deadline_stops_worker_and_semaphore_limits(monkeypatch):
+    from lexlink import precedent_status as ps
+    import threading
+    started = threading.Event()
+    calls = []
+
+    def slow(**kw):
+        calls.append(kw["deadline"])
+        started.set()
+        import time
+        while time.monotonic() < kw["deadline"] + 0.05:
+            time.sleep(0.01)
+        return {"status": "ok"}
+    monkeypatch.setattr(ps, "run_prec_status", slow)
+    monkeypatch.setattr(ps, "_CHECK_SLOTS", threading.BoundedSemaphore(1))
+    t = ps.run_overruled_check(get_client=None, oc="x", prec_id="1", time_budget_sec=0.1)
+    assert t["verdict"] == "incomplete_search" and calls
+    # slot still held by the lingering worker -> a second check is refused at once
+    import time
+    t0 = time.monotonic()
+    t2 = ps.run_overruled_check(get_client=None, oc="x", prec_id="1", time_budget_sec=5)
+    assert t2["verdict"] == "incomplete_search" and time.monotonic() - t0 < 1 and len(calls) == 1

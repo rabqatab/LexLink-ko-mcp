@@ -28,6 +28,10 @@ scope; it never means "not overruled".
 from __future__ import annotations
 
 import json
+import threading
+import time
+import threading
+import time
 import re
 from typing import Any, Callable, Optional
 
@@ -673,6 +677,10 @@ CAVEATS = [
 ]
 
 
+class DeadlineExceeded(Exception):
+    """The caller's time budget ran out; no further upstream call is made."""
+
+
 class UpstreamFailure(Exception):
     """Carries the error response of a failed upstream call out of the scan."""
 
@@ -682,7 +690,7 @@ class UpstreamFailure(Exception):
 
 
 def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
-                    max_scan: int = DEFAULT_MAX_SCAN) -> dict:
+                    max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
     """Resolve the target, run :func:`check_status` and shape the tool response."""
     from ._helpers import ToolValidationError, run_service
     from .cache import get_cache
@@ -701,7 +709,12 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
             holder.append(get_client())
         return holder[0]
 
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DeadlineExceeded()
+
     def search(params: dict) -> dict:
+        check_deadline()
         snake = {"oc": oc, "target": "prec", "type": "JSON", **params}
         up = map_params_to_upstream(snake)
         resp = cache.get("prec", up)
@@ -721,6 +734,7 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         return {"total": root.get("totalCnt") or 0, "rows": _rows(root)}
 
     def service(prec_id_: str) -> Optional[dict]:
+        check_deadline()
         snake = {"oc": oc, "target": "prec", "id": str(prec_id_), "type": "JSON"}
         res = run_service(get_client=client, target="prec", snake_params=snake, response_type="JSON", sections="full")
         calls["n"] += 1
@@ -824,6 +838,8 @@ _VERDICTS = {
 }
 _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
 CHECK_TIME_BUDGET_SEC = 30.0
+MAX_CONCURRENT_CHECKS = 4
+_CHECK_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CHECKS)
 
 
 def overruled_check_note(max_scan: int) -> str:
@@ -846,16 +862,30 @@ def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DE
                         time_budget_sec: float = CHECK_TIME_BUDGET_SEC) -> dict:
     """``overruled_check`` object for ``prec_service(check_overruled=True)``. Never raises: any failure
     becomes ``verdict: "unverifiable"`` (same keys) so the precedent body is still returned. The scan runs in a
-    worker thread; past ``time_budget_sec`` the result is ``incomplete_search`` (partial) and the thread is
-    left to finish in the background (its fetches only warm the cache)."""
+    worker thread (contextvars copied); past ``time_budget_sec`` the result is ``incomplete_search`` (partial) and
+    the worker stops before its next upstream call. At most MAX_CONCURRENT_CHECKS run at once; more get
+    ``incomplete_search`` immediately."""
     import concurrent.futures as cf
+    import contextvars
     max_scan = max(1, min(int(max_scan), MAX_SCAN_LIMIT))
+    if not _CHECK_SLOTS.acquire(blocking=False):
+        return _check_shell("incomplete_search", max_scan,
+                            statement="동시에 실행 중인 변경 확인이 너무 많아 이번에는 확인하지 않았습니다 — 확인 필요.")
+    deadline = time.monotonic() + time_budget_sec
+    ctx = contextvars.copy_context()   # per-request OC and the upstream-call counter must reach the worker
     ex = cf.ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
-                    max_scan=max_scan)
+
+    def work():
+        try:
+            return ctx.run(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
+                           max_scan=max_scan, deadline=deadline)
+        finally:
+            _CHECK_SLOTS.release()
+
+    fut = ex.submit(work)
     try:
         res = fut.result(timeout=time_budget_sec)
-    except cf.TimeoutError:
+    except (cf.TimeoutError, DeadlineExceeded):
         return _check_shell("incomplete_search", max_scan,
                             statement=f"확인이 제한 시간({time_budget_sec:g}초) 안에 끝나지 않아 변경 여부를 판단할 수 없습니다 — 확인 필요.")
     except Exception as e:  # noqa: BLE001 - the precedent itself must still be returned
