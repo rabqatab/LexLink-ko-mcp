@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from typing import Any, Callable, Optional
 
 OVERRULED_FOUND = "overruled_found"
@@ -673,6 +675,10 @@ CAVEATS = [
 ]
 
 
+class DeadlineExceeded(Exception):
+    """The caller's time budget ran out; no further upstream call is made."""
+
+
 class UpstreamFailure(Exception):
     """Carries the error response of a failed upstream call out of the scan."""
 
@@ -682,7 +688,7 @@ class UpstreamFailure(Exception):
 
 
 def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
-                    max_scan: int = DEFAULT_MAX_SCAN) -> dict:
+                    max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
     """Resolve the target, run :func:`check_status` and shape the tool response."""
     from ._helpers import ToolValidationError, run_service
     from .cache import get_cache
@@ -701,7 +707,12 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
             holder.append(get_client())
         return holder[0]
 
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DeadlineExceeded()
+
     def search(params: dict) -> dict:
+        check_deadline()
         snake = {"oc": oc, "target": "prec", "type": "JSON", **params}
         up = map_params_to_upstream(snake)
         resp = cache.get("prec", up)
@@ -721,6 +732,7 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         return {"total": root.get("totalCnt") or 0, "rows": _rows(root)}
 
     def service(prec_id_: str) -> Optional[dict]:
+        check_deadline()
         snake = {"oc": oc, "target": "prec", "id": str(prec_id_), "type": "JSON"}
         res = run_service(get_client=client, target="prec", snake_params=snake, response_type="JSON", sections="full")
         calls["n"] += 1
@@ -813,3 +825,102 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         "caveats": caveats,
         "evidence_note": "quote는 업스트림 본문을 그대로 옮긴 것입니다(<br/> 제거, 공백만 정리).",
     }
+
+
+_VERDICTS = {
+    "overruled_found": "overruled_found",
+    "possible_overruling_needs_review": "possible_overruling_needs_review",
+    "no_overruling_found_in_searched_set": "not_found_in_scan",
+    "incomplete_search": "incomplete_search",
+    "case_not_found": "unknown",
+}
+_CONF_RANK = {"high": 3, "medium": 2, "low": 1}
+CHECK_TIME_BUDGET_SEC = 30.0
+MAX_CONCURRENT_CHECKS = 4
+_CHECK_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CHECKS)
+
+
+def overruled_check_note(max_scan: int) -> str:
+    return (f"스캔 한계 안의 결과입니다(이후 전원합의체 후보 최대 {max_scan}건 본문 확인, 인용 목록 최대 300건). "
+            "'not_found_in_scan'은 변경된 적 없다는 뜻이 아닙니다. 하급심 파기·헌재 결정·법령 개정은 다루지 않습니다. "
+            "upstream_calls는 논리적 호출 수(캐시 적중 포함)입니다.")
+
+
+def _check_shell(verdict: str, max_scan: int, *, partial: bool = True, statement=None, error=None, **extra) -> dict:
+    """Every overruled_check has these keys, whatever the outcome."""
+    out = {"verdict": verdict, "evidence_confidence": None, "partial": partial, "overruling_cases": [], "leads": [],
+           "statement": statement, "upstream_calls": None, "searched_scope": None, "error": None,
+           "max_scan": max_scan, "note": overruled_check_note(max_scan)}
+    out["error"] = error
+    out.update(extra)
+    return out
+
+
+def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN,
+                        time_budget_sec: float = CHECK_TIME_BUDGET_SEC) -> dict:
+    """``overruled_check`` object for ``prec_service(check_overruled=True)``. Never raises: any failure
+    becomes ``verdict: "unverifiable"`` (same keys) so the precedent body is still returned. The scan runs in a
+    worker thread (contextvars copied); past ``time_budget_sec`` the result is ``incomplete_search`` (partial) and
+    the worker stops before its next upstream call. At most MAX_CONCURRENT_CHECKS run at once; more get
+    ``incomplete_search`` immediately."""
+    import concurrent.futures as cf
+    import contextvars
+    max_scan = max(1, min(int(max_scan), MAX_SCAN_LIMIT))
+    if not _CHECK_SLOTS.acquire(blocking=False):
+        return _check_shell("incomplete_search", max_scan,
+                            statement="동시에 실행 중인 변경 확인이 너무 많아 이번에는 확인하지 않았습니다 — 확인 필요.")
+    deadline = time.monotonic() + time_budget_sec
+    submitted = False
+    ex = None
+    try:
+        ctx = contextvars.copy_context()   # per-request OC and the upstream-call counter must reach the worker
+        ex = cf.ThreadPoolExecutor(max_workers=1)
+
+        def work():
+            try:
+                return ctx.run(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
+                               max_scan=max_scan, deadline=deadline)
+            finally:
+                _CHECK_SLOTS.release()
+
+        fut = ex.submit(work)
+        submitted = True
+    except BaseException as e:  # noqa: BLE001 - the slot must come back; the precedent is still returned
+        if not submitted:
+            _CHECK_SLOTS.release()
+        if ex is not None:
+            ex.shutdown(wait=False)
+        if not isinstance(e, Exception):
+            raise
+        return _check_shell("unverifiable", max_scan, error=f"{type(e).__name__}: {str(e)[:200]}")
+    try:
+        res = fut.result(timeout=time_budget_sec)
+    except (cf.TimeoutError, DeadlineExceeded):
+        return _check_shell("incomplete_search", max_scan,
+                            statement=f"확인이 제한 시간({time_budget_sec:g}초) 안에 끝나지 않아 변경 여부를 판단할 수 없습니다 — 확인 필요.")
+    except Exception as e:  # noqa: BLE001 - the precedent itself must still be returned
+        return _check_shell("unverifiable", max_scan, error=f"{type(e).__name__}: {str(e)[:200]}")
+    finally:
+        ex.shutdown(wait=False)
+    if res.get("status") != "ok":
+        return _check_shell("unverifiable", max_scan,
+                            error=str(res.get("message") or res.get("error_code") or "prec_status failed")[:300])
+    scope = res.get("searched_scope") or {}
+    st = res.get("overruling_status")
+    evidence = res.get("evidence") or []
+    best = max((_CONF_RANK.get(e.get("confidence"), 0) for e in evidence), default=0)
+    partial = (st in ("incomplete_search", "case_not_found") or bool(scope.get("search_list_truncated"))
+               or bool(scope.get("not_scanned_en_banc")) or bool(scope.get("unreadable")) or bool(scope.get("unscannable")))
+    out = _check_shell(_VERDICTS.get(st, "unknown"), max_scan, partial=partial, statement=res.get("statement"))
+    out.update({
+        "evidence_confidence": {3: "high", 2: "medium", 1: "low"}.get(best),
+        "overruling_cases": [{"case_number": (e.get("source") or {}).get("case_number"),
+                              "id": (e.get("source") or {}).get("id"),
+                              "decision_date": (e.get("source") or {}).get("decision_date"),
+                              "quote": e.get("quote"), "evidence": e.get("evidence"),
+                              "confidence": e.get("confidence")} for e in evidence],
+        "leads": list(res.get("leads") or []),
+        "upstream_calls": res.get("upstream_calls"),
+        "searched_scope": scope,
+    })
+    return out
