@@ -28,7 +28,7 @@ from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
-    UnitFormatError, describe_unit, missing_article_unit, describe_jo, require_text, reject_blank,
+    UnitFormatError, describe_unit, select_article_unit, describe_jo, require_text, reject_blank,
     response_has_article, extract_law_name, format_article_number, jo_alternative_codes,
 )
 from .parser import parse_xml_response, extract_law_list, update_law_list
@@ -306,14 +306,41 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             )
         return hang_c, ho_c, mok_c
 
-    def _check_unit_present(response: dict, jo_code, hang_c, ho_c, mok_c, response_type: str) -> dict:
-        """law.go.kr ignores a hang/ho/mok that does not exist and returns the whole article with
-        status ok. Turn that into ARTICLE_NOT_FOUND (+ `unit`) naming the missing unit."""
+    def _check_unit_present(response: dict, jo_code, hang_c, ho_c, mok_c, response_type: str, refetch=None) -> dict:
+        """law.go.kr sometimes ignores hang/ho/mok (nonexistent unit, or e.g. a 목 under 항 2-4) and
+        returns the whole article with status ok. If the unit exists in that body it is selected
+        here (unit_filtered_locally); if it does not, ARTICLE_NOT_FOUND (+ `unit`) names it."""
         if not (hang_c or ho_c or mok_c) or response.get("status") != "ok":
             return response
         raw = response.get("raw_content", "")
-        level = missing_article_unit(raw, response_type, hang_c, ho_c, mok_c)
-        if level is None:
+        state, new_raw, level = select_article_unit(raw, response_type, hang_c, ho_c, mok_c)
+        if state == "missing" and refetch is not None:
+            # upstream sometimes answers a 항/호/목 filter with a header-only unit (seen on eflawjosub);
+            # re-read the whole article once and look for the unit there
+            try:
+                whole = refetch()
+                if whole.get("status") == "ok":
+                    state, new_raw, level = select_article_unit(whole.get("raw_content", ""), response_type, hang_c, ho_c, mok_c)
+                    if state == "ok":   # the whole article is the unit (single 항, no filter needed)
+                        response = dict(response, raw_content=whole.get("raw_content", ""))
+                        raw = response["raw_content"]
+                    elif state in ("filtered", "unfiltered"):
+                        response = dict(response, raw_content=whole.get("raw_content", ""))
+                        raw = response["raw_content"]
+            except Exception:
+                pass
+        if state in ("filtered", "unfiltered"):
+            response = dict(response)
+            if new_raw is not None:
+                response["raw_content"] = new_raw
+                response["unit_filtered_locally"] = True
+                note = "upstream ignored hang/ho/mok and returned the whole article; LexLink selected the requested unit locally (상위 API가 항·호·목 조건을 무시해 LexLink가 요청 단위만 골랐습니다)"
+            else:
+                response["unit_filtered_locally"] = False
+                note = "upstream ignored hang/ho/mok and returned the whole article (XML is not narrowed locally); the requested unit is in it (상위 API가 항·호·목 조건을 무시해 조문 전체가 왔습니다. 요청한 단위는 그 안에 있습니다)"
+            response["notes"] = list(response.get("notes") or []) + [note]
+            return response
+        if state == "ok":
             return response
         law_name = extract_law_name(raw, response_type)
         unit = describe_unit(hang_c, ho_c, mok_c)
@@ -1097,7 +1124,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _check_unit_present(result, jo, hang, ho, mok, type)
+        return _check_unit_present(result, jo, hang, ho, mok, type, refetch=lambda: run_service(
+            get_client=_get_client, target=snake_params["target"],
+            snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
+            response_type=type))
 
     # ==================== TOOL 6: law_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1168,7 +1198,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _check_unit_present(result, jo, hang, ho, mok, type)
+        return _check_unit_present(result, jo, hang, ho, mok, type, refetch=lambda: run_service(
+            get_client=_get_client, target=snake_params["target"],
+            snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
+            response_type=type))
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

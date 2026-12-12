@@ -11,7 +11,7 @@ import lexlink.server as server_mod
 from lexlink.cache import get_cache
 from lexlink.params import map_params_to_upstream
 from lexlink.validation import (
-    UnitFormatError, describe_unit, missing_article_unit, normalize_hang, normalize_ho, normalize_mok,
+    UnitFormatError, describe_unit, select_article_unit, normalize_hang, normalize_ho, normalize_mok,
 )
 
 CALLS: list = []
@@ -34,7 +34,14 @@ ART_2 = {"조문번호": "2", "조문내용": "제2조(합성)", "항": [
         {"호번호": "1. ", "호내용": "  1. 가", "목": [{"목번호": "가. ", "목내용": "    가. 하나"}, {"목번호": "나. ", "목내용": "    나. 둘"}]},
         _ho(2, "이", None), {"호번호": "2의2. ", "호내용": "  2의2. 이의이"}]},
     {"항번호": "② ", "항내용": "  ② 둘째"}]}
-ARTICLES = {"084000": ART_840, "000700": ART_7, "000200": ART_2}
+ART_750 = {"조문번호": "750", "조문내용": "제750조(합성) 단일 항 본문"}  # no 항 at all
+ART_9 = {"조문번호": "9", "조문내용": "제9조(합성)", "항": {"항내용": "  단일 항 본문  ", "호": [_ho(1, "하나"), _ho(2, "둘")]}}
+ART_34 = {"조문번호": "34", "조문내용": "제34조(합성)", "항": [
+    {"항번호": "① ", "항내용": "  ① 첫째"},
+    {"항번호": "② ", "항내용": "  ② 둘째", "호": [
+        {"호번호": "1. ", "호내용": "  1. 일호", "목": [{"목번호": "가. ", "목내용": "    가. 일가"}, {"목번호": "나. ", "목내용": "    나. 일나"}]},
+        {"호번호": "2. ", "호내용": "  2. 이호"}]}]}
+ARTICLES = {"084000": ART_840, "000700": ART_7, "000200": ART_2, "075000": ART_750, "000900": ART_9, "003400": ART_34, "004000": ART_34}
 
 
 def _num(code):
@@ -73,7 +80,7 @@ def filter_article(unit_or_list, p):
                 hit = [x for x in hol if _label(x, "호번호") == _num(p["HO"])]
                 if hit:
                     h["호"] = hit[0] if len(hit) == 1 else hit
-                    if p.get("MOK") and len(hit) == 1 and "목" in hit[0]:
+                    if p.get("MOK") and len(hit) == 1 and "목" in hit[0] and _label(h, "항번호") == (1, 0):  # live quirk: MOK ignored under 항 2-4
                         ml = hit[0]["목"] if isinstance(hit[0]["목"], list) else [hit[0]["목"]]
                         mh = [m for m in ml if m["목번호"].startswith(p["MOK"])]
                         if mh:
@@ -89,6 +96,10 @@ class Client:
     def get(self, endpoint, params, response_type="JSON"):
         CALLS.append(dict(params))
         art = ARTICLES.get(params.get("JO"))
+        if params.get("JO") == "004000" and params.get("HANG"):   # eflawjosub quirk: header-only unit
+            art = {"조문번호": "40", "조문키": "0040001"}
+        elif params.get("JO") == "004000":
+            art = ART_34
         body = {"법령": {"기본정보": {"법령명_한글": "합성법"}}}
         if art is not None:
             body["법령"]["조문"] = {"조문단위": filter_article(art, params)}
@@ -180,15 +191,32 @@ def _raw(art):
 
 
 @pytest.mark.unit
-def test_missing_article_unit_levels():
+def test_select_article_unit_states():
     whole = _raw(ART_2)
-    assert missing_article_unit(whole, "JSON", None, None, None) is None
-    assert missing_article_unit(whole, "JSON", "000100", None, None) == "hang"   # whole article came back
+    assert select_article_unit(whole, "JSON", None, None, None) == ("ok", None, None)
+    st, raw, lvl = select_article_unit(whole, "JSON", "000100", None, None)  # upstream ignored HANG
+    assert st == "filtered" and "① 각 호" in raw and "② 둘째" not in raw
     narrowed = _raw(filter_article(ART_2, {"HANG": "000100", "HO": "000100", "MOK": "나"}))
-    assert missing_article_unit(narrowed, "JSON", "000100", "000100", "나") is None
-    assert missing_article_unit(narrowed, "JSON", "000100", "000100", "가") == "mok"
-    assert missing_article_unit(narrowed, "JSON", "000100", "000200", None) == "ho"
-    assert missing_article_unit("<html>", "HTML", "000100", None, None) is None  # cannot judge
+    assert select_article_unit(narrowed, "JSON", "000100", "000100", "나") == ("ok", None, None)
+    assert select_article_unit(narrowed, "JSON", "000100", "000100", "가")[2] == "mok"
+    assert select_article_unit(narrowed, "JSON", "000100", "000200", None)[2] == "ho"
+    assert select_article_unit("<html>", "HTML", "000100", None, None) == ("ok", None, None)
+    assert select_article_unit(whole, "JSON", "000300", None, None)[2] == "hang"
+    # ambiguous 호 without 항 is not guessed
+    amb = _raw({"조문번호": "1", "항": [{"항번호": "① ", "호": _ho(1, "a")}, {"항번호": "② ", "호": _ho(1, "b")}]})
+    assert select_article_unit(amb, "JSON", None, "000100", None)[2] == "ho"
+
+
+@pytest.mark.unit
+def test_number_label_branch_on_circled():
+    from lexlink.validation import _number_label
+    assert _number_label("②의2") == (2, 2) and _number_label("② ") == (2, 0) and _number_label("2의2. ") == (2, 2)
+
+
+@pytest.mark.unit
+def test_nit_forms():
+    assert normalize_hang("①항") == "000100" and normalize_hang("제①항") == "000100"
+    assert normalize_mok("나목.") == "나"
 
 
 # ---------- tools ----------
@@ -236,8 +264,10 @@ def test_hang_ho_mok_chain_and_branch_item(tool):
     assert ok["status"] == "ok" and CALLS[-1]["HO"] == "000202" and "이의이" in ok["raw_content"]
     bad = tool("law_josub", id="001", jo="2", hang=1, ho="2의3", type="JSON")
     assert bad["error_code"] == "ARTICLE_NOT_FOUND" and bad["unit"]["label"] == "제1항 제2호의3"
-    # ho without hang on an article with numbered 항: upstream ignores it -> error with the hang hint
-    bad = tool("law_josub", id="001", jo="2", ho="1", type="JSON")
+    # ho without hang: upstream ignores it; the 호 is unique in the article so it is selected locally
+    ok = tool("law_josub", id="001", jo="2", ho="1", type="JSON")
+    assert ok["status"] == "ok" and ok["unit_filtered_locally"] is True and "① 각 호" in ok["raw_content"]
+    bad = tool("law_josub", id="001", jo="2", ho="9", type="JSON")
     assert bad["error_code"] == "ARTICLE_NOT_FOUND" and any("hang" in h for h in bad["hints"])
 
 
@@ -260,3 +290,50 @@ def test_invalid_unit_args_are_validation_errors(tool, kw):
 def test_unit_without_jo_is_validation_error(tool):
     out = tool("law_josub", id="001", ho="1", type="JSON")
     assert out["error_code"] == "VALIDATION_ERROR" and CALLS == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["law_josub", "eflaw_josub"])
+def test_mok_ignored_upstream_is_selected_locally(tool, name):
+    out = tool(name, id="001565", jo=34, hang=2, ho=1, mok="가", type="JSON")
+    assert out["status"] == "ok" and out["unit_filtered_locally"] is True and out["notes"]
+    assert CALLS[-1]["MOK"] == "가" and CALLS[-1]["HANG"] == "000200"
+    raw = json.loads(out["raw_content"])["법령"]["조문"]["조문단위"]
+    text = json.dumps(raw, ensure_ascii=False)
+    assert "일가" in text and "일나" not in text and "이호" not in text and "첫째" not in text
+    assert json.loads(out["raw_content"])["법령"]["기본정보"]["법령명_한글"] == "합성법"
+    miss = tool(name, id="001565", jo=34, hang=2, ho=1, mok="다", type="JSON")
+    assert miss["error_code"] == "ARTICLE_NOT_FOUND" and miss["unit"]["missing_level"] == "mok"
+    # upstream-filtered success is untouched
+    ok1 = tool(name, id="001", jo="2", hang=1, ho=1, mok="나", type="JSON")
+    assert "unit_filtered_locally" not in ok1
+
+
+@pytest.mark.unit
+def test_single_unnumbered_hang_is_hang_1(tool):
+    ok = tool("law_josub", id="001", jo="9", hang=1, type="JSON")
+    assert ok["status"] == "ok" and "단일 항 본문" in ok["raw_content"]
+    ok = tool("law_josub", id="001", jo="9", hang="①", ho="2", type="JSON")
+    assert ok["status"] == "ok" and "둘" in ok["raw_content"] and "하나" not in ok["raw_content"]
+    ok = tool("law_josub", id="001", jo="840", hang=1, ho=6, type="JSON")
+    assert ok["status"] == "ok" and "사유6" in ok["raw_content"] and "사유5" not in ok["raw_content"]
+    assert tool("law_josub", id="001", jo="9", hang=2, type="JSON")["error_code"] == "ARTICLE_NOT_FOUND"
+
+
+@pytest.mark.unit
+def test_header_only_answer_is_refetched_and_selected_locally(tool):
+    out = tool("eflaw_josub", id="001", jo=40, hang=2, ho=1, mok="가", type="JSON")
+    assert out["status"] == "ok" and out["unit_filtered_locally"] is True
+    assert "일가" in out["raw_content"] and "일나" not in out["raw_content"]
+    assert len(CALLS) == 2 and "HANG" not in CALLS[-1] and "MOK" not in CALLS[-1]
+    gone = tool("eflaw_josub", id="001", jo=40, hang=7, type="JSON")
+    assert gone["error_code"] == "ARTICLE_NOT_FOUND" and gone["unit"]["missing_level"] == "hang"
+
+
+@pytest.mark.unit
+def test_article_without_hang_is_its_own_hang_1(tool):
+    ok = tool("law_josub", id="001", jo="750", hang=1, type="JSON")
+    assert ok["status"] == "ok" and "단일 항 본문" in ok["raw_content"]
+    ok = tool("law_josub", id="001", jo="750", hang="①", type="JSON")
+    assert ok["status"] == "ok"
+    assert tool("law_josub", id="001", jo="750", hang=2, type="JSON")["error_code"] == "ARTICLE_NOT_FOUND"
