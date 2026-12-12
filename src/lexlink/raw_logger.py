@@ -8,9 +8,14 @@ blocks on disk I/O and streams are never buffered.
 
 Default entry fields: timestamp, token_id, method, tool_name, declared argument
 key names (no values; unknown ones only as a count), status, error_code, http_status, response_bytes,
-duration_ms, client_ip, user_agent, client_name/client_version (from the session's initialize
-clientInfo, remembered per mcp-session-id in a bounded LRU and dropped on DELETE) and, for
-tools/call, upstream_calls (law.go.kr requests that call made; cache hit = 0; see upstream_count.py).
+duration_ms, client_ip, user_agent, client_name/client_version, protocol_version (the
+MCP-Protocol-Version header, when it is a well-formed date) and, for tools/call, upstream_calls
+(law.go.kr requests that call made; cache hit = 0; see upstream_count.py).
+client_name/client_version come from the request itself when it carries them (``initialize``
+clientInfo; 2026-07-28 requests carry ``params._meta["io.modelcontextprotocol/clientInfo"]`` on
+every request), otherwise from the session's initialize, remembered per mcp-session-id in a
+bounded LRU and dropped on DELETE. Per-request state (upstream count) is handed over per HTTP
+request, so 2026-07-28 sessionless requests are logged like session requests.
 Client-controlled strings are control-char-stripped and truncated. With LEXLINK_LOG_ARGUMENTS=true,
 argument values (minus oc/token/authorization keys, OC redacted) are logged without result bodies.
 With LEXLINK_LOG_BODIES=true, argument values and the result body are logged.
@@ -60,7 +65,11 @@ KNOWN_METHODS = frozenset({
     "completion/complete", "logging/setLevel", "notifications/initialized",
     "notifications/cancelled", "notifications/progress",
     "notifications/roots/list_changed",
+    # 2026-07-28
+    "server/discover", "subscriptions/listen",
 })
+CLIENT_INFO_META_KEY = "io.modelcontextprotocol/clientInfo"
+_PROTOCOL_VERSION_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _DROP_WARN_INTERVAL = 60.0
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 CLIENT_FIELD_MAX = 100
@@ -250,9 +259,13 @@ def _clean_text(value: Any, max_len: int) -> Optional[str]:
 
 
 def _client_info(req: Optional[dict]) -> tuple[Optional[str], Optional[str]]:
-    """(name, version) from an initialize request's params.clientInfo."""
+    """(name, version) from an initialize request's params.clientInfo, or from the 2026-07-28
+    per-request ``params._meta["io.modelcontextprotocol/clientInfo"]``."""
     params = req.get("params") if isinstance(req, dict) else None
     info = params.get("clientInfo") if isinstance(params, dict) else None
+    if not isinstance(info, dict) and isinstance(params, dict):
+        meta = params.get("_meta")
+        info = meta.get(CLIENT_INFO_META_KEY) if isinstance(meta, dict) else None
     if not isinstance(info, dict):
         return None, None
     return (_clean_text(info.get("name"), CLIENT_FIELD_MAX),
@@ -434,6 +447,7 @@ def build_entry(
     upstream_calls: Optional[int] = None,
     oc_source: Optional[str] = None,
     gateway_request_id: Optional[str] = None,
+    protocol_version: Optional[str] = None,
 ) -> Optional[dict]:
     """Build one log entry, or None if this request should not be logged.
 
@@ -525,6 +539,8 @@ def build_entry(
         "user_agent": _clean_text(user_agent, USER_AGENT_MAX),
         "client_name": client_name,
         "client_version": client_version,
+        "protocol_version": (protocol_version if isinstance(protocol_version, str)
+                             and _PROTOCOL_VERSION_RE.match(protocol_version) else None),
         "upstream_calls": upstream_calls if method == "tools/call" else None,
         "oc_source": oc_source if method == "tools/call" else None,
         **(summarize_result(payload) if method == "tools/call" else {}),
@@ -598,15 +614,18 @@ class LoggingMiddleware:
         req_session = _clean_text(req_headers.get(b"mcp-session-id", b"").decode("latin-1"), 100)
         user_agent = req_headers.get(b"user-agent", b"").decode("utf-8", "replace")
         gateway_request_id = req_headers.get(b"x-request-id", b"").decode("latin-1")
+        protocol_version = req_headers.get(b"mcp-protocol-version", b"").decode("latin-1")
+        # Per-HTTP-request hand-over of the tools/call upstream count (see upstream_count.py):
+        # the MCP middleware finds this holder through the request scope, in both protocol eras.
+        upstream_holder = upstream_count.new_holder()
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state[upstream_count.STATE_KEY] = upstream_holder
 
         async def wrapped_receive():
             message = await receive()
             if message["type"] == "http.request" and http_method == "POST":
                 self._capture(req_buf, message.get("body", b""), info)
-                if not message.get("more_body"):  # request complete: forget a stale count for this id
-                    started = _parse_request(bytes(req_buf))
-                    if started is not None and started.get("method") == "tools/call":
-                        upstream_count.discard(req_session, started.get("id"))
             return message
 
         async def wrapped_send(message):
@@ -628,8 +647,9 @@ class LoggingMiddleware:
         # task inherits the context of the request that created it.
         oc_headers = {oc_context.OC_HEADER: [v.decode("latin-1") for k, v in scope.get("headers", [])
                                              if k.lower() == oc_context.OC_HEADER.encode()]}
-        request_oc, _invalid = oc_context.parse_oc_header(oc_headers)
-        request_oc_source = "header" if request_oc else "server"
+        request_oc, oc_invalid = oc_context.parse_oc_header(oc_headers)
+        # "invalid": the header was present but rejected (the call fails with VALIDATION_ERROR)
+        request_oc_source = "header" if request_oc else ("invalid" if oc_invalid else "server")
         try:
             await self.app(scope, wrapped_receive, wrapped_send)
         finally:
@@ -648,9 +668,12 @@ class LoggingMiddleware:
                         if info["session"] and info["status"] < 400:
                             self.sessions.put(info["session"], token_id, client_name, client_version)
                     else:
-                        client_name, client_version = self.sessions.get(session, token_id)
+                        # 2026-07-28: clientInfo rides on every request (_meta); else the session's
+                        client_name, client_version = _client_info(parsed)
+                        if client_name is None and client_version is None:
+                            client_name, client_version = self.sessions.get(session, token_id)
                     if parsed is not None and parsed.get("method") == "tools/call":
-                        upstream_calls = upstream_count.take(session, parsed.get("id"))
+                        upstream_calls = upstream_count.take(upstream_holder, parsed.get("id"))
                 entry = build_entry(
                     req_body=req_bytes,
                     resp_body=bytes(resp_buf),
@@ -671,6 +694,7 @@ class LoggingMiddleware:
                     upstream_calls=upstream_calls,
                     oc_source=request_oc_source,
                     gateway_request_id=gateway_request_id,
+                    protocol_version=protocol_version,
                 )
                 if entry is not None:
                     self.writer.write(entry)

@@ -9,6 +9,7 @@ Features:
 """
 
 import hashlib
+import json
 import logging
 import threading
 import time
@@ -92,6 +93,20 @@ def _make_cache_key(target: str, params: dict) -> str:
     return hashlib.md5(key_str.encode("utf-8")).hexdigest()
 
 
+def _contains_request_oc(response: dict) -> bool:
+    """True when the current request's own OC (per-request header OC) occurs literally in
+    ``response``. The server env OC is masked literally before caching (``redact_oc(shared=True)``)."""
+    from .oc_context import get_request_oc
+    oc = get_request_oc()
+    if not oc:
+        return False
+    try:
+        text = json.dumps(response, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return True  # cannot check: do not share
+    return oc in text
+
+
 class ResponseCache:
     """LRU cache with per-tool TTL for API responses."""
 
@@ -100,7 +115,7 @@ class ResponseCache:
         self._max_entries = max_entries
         self._hits = 0
         self._misses = 0
-        # tool functions run in worker threads (see _helpers.install_threaded_tool_calls)
+        # tool functions run in worker threads (mcp runs sync tools via anyio.to_thread)
         self._lock = threading.RLock()
 
     def get(self, target: str, params: dict) -> Optional[dict]:
@@ -140,6 +155,14 @@ class ResponseCache:
     def _put(self, target: str, params: dict, response: dict) -> None:
         if response.get("status") != "ok":
             return  # Don't cache errors
+        if _contains_request_oc(response):
+            # The caller's own OC (X-LexLink-OC) appears literally in the body (e.g. echoed in
+            # free text; OC= params and OC fields are already blanked). The cache is shared by
+            # all callers, so the body is served to this caller only (masked in its own copy)
+            # and not stored. Masking it here instead could corrupt the body for everyone
+            # (an OC such as "totalCnt").
+            logger.debug(f"Cache SKIP (request OC in body): {target}")
+            return
 
         key = _make_cache_key(target, params)
 

@@ -1530,21 +1530,33 @@ def test_client_fields_and_user_agent_mask_oc(monkeypatch):
     assert "fake-oc-env-1234" not in json.dumps(e)
 
 
-def test_upstream_count_registry_duplicates_and_stale():
+def test_upstream_count_holder_per_http_request():
+    """The count is handed over in a holder that lives in one HTTP request's ASGI scope
+    (no session id needed, so 2026-07-28 sessionless requests are counted too)."""
+    from types import SimpleNamespace
     from lexlink import upstream_count as uc
-    uc.record("s", 1, 4)
-    assert uc.take("s", 1) == 4 and uc.take("s", 1) is None
-    uc.record("s", 2, 4)
-    uc.record("s", 2, 9)  # duplicate in-flight id: ambiguous, both dropped
-    assert uc.take("s", 2) is None
-    uc.record("s", 3, 7)  # stale (cancelled call), never taken
-    uc.discard("s", 3)  # a new call with the same id starts
-    assert uc.take("s", 3) is None
+    holder = uc.new_holder()
+    req = SimpleNamespace(scope={"state": {uc.STATE_KEY: holder}})
+    uc.record(req, 1, 4)
+    assert uc.take(holder, 1) == 4 and uc.take(holder, 1) is None
+    uc.record(req, 2, 4)
+    uc.record(req, 2, 9)  # same id twice in one HTTP request: ambiguous, not reported
+    assert uc.take(holder, 2) is None
+    # stdio / no logging middleware / no holder: nothing is stored, nothing raises
+    uc.record(None, 3, 1)
+    uc.record(SimpleNamespace(scope={"state": {}}), 3, 1)
+    uc.record(req, None, 1)
+    uc.record(req, ["unhashable"], 1)
+    assert uc.take(holder, 3) is None and uc.take(None, 3) is None
 
 
-def test_middleware_discards_stale_count_when_call_starts(tmp_path):
+def test_middleware_count_comes_only_from_its_own_http_request(tmp_path):
+    """A count recorded in another request's holder (e.g. an earlier cancelled call with the
+    same JSON-RPC id) is never attributed to this request."""
+    from types import SimpleNamespace
     from lexlink import upstream_count as uc
-    uc.record("sess-1", 7, 99)  # left over from an earlier cancelled call with id 7
+    other = uc.new_holder()
+    uc.record(SimpleNamespace(scope={"state": {uc.STATE_KEY: other}}), 7, 99)
     writer = LogWriter(tmp_path / "w")
     mw = LoggingMiddleware(json_app(tool_result({"status": "success"})), writer=writer,
                            tool_schemas=SCHEMAS)
@@ -1553,13 +1565,14 @@ def test_middleware_discards_stale_count_when_call_starts(tmp_path):
     writer.flush()
     line = (tmp_path / "w" / f"{datetime.now().date()}.jsonl").read_text().splitlines()[0]
     assert "upstream_calls" not in json.loads(line)
+    assert isinstance(scope["state"][uc.STATE_KEY], dict)  # this request had its own holder
 
 
 def test_upstream_calls_meta_in_process_and_errors(monkeypatch):
-    """Lowlevel handler path (also what stdio uses): count in _meta, errors included,
+    """In-process path (no HTTP; what stdio uses): count in _meta, errors included,
     content/structuredContent and tools/list untouched."""
     import httpx
-    from mcp import types
+    from mcp.client import Client
     from lexlink.client import LawAPIClient
     from lexlink.server import create_server
 
@@ -1576,27 +1589,25 @@ def test_upstream_calls_meta_in_process_and_errors(monkeypatch):
         self.client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
 
     monkeypatch.setattr(LawAPIClient, "__init__", init)
-    low = create_server()._mcp_server
+    server = create_server()
 
     async def run():
         out = []
-        for name, args in (("law_search", {"query": "meta-probe-q1"}),
-                           ("law_search", {"query": "meta-probe-q1"}),
-                           ("no_such_tool", {})):
-            req = types.CallToolRequest(method="tools/call",
-                                        params=types.CallToolRequestParams(name=name, arguments=args))
-            res = (await low.request_handlers[types.CallToolRequest](req)).root
-            out.append((res, len(hits)))
-        listed = (await low.request_handlers[types.ListToolsRequest](
-            types.ListToolsRequest(method="tools/list"))).root
+        async with Client(server, mode="legacy") as client:
+            for name, args in (("law_search", {"query": "meta-probe-q1"}),
+                               ("law_search", {"query": "meta-probe-q1"}),
+                               ("no_such_tool", {})):
+                res = await client.call_tool(name, args)
+                out.append((res, len(hits)))
+            listed = await client.list_tools()
         return out, listed
 
     out, listed = asyncio.run(run())
     (r1, h1), (r2, h2), (r3, _) = out
     assert h1 >= 1 and r1.meta["lexlink/upstream_calls"] == h1
     assert h2 == h1 and r2.meta["lexlink/upstream_calls"] == 0  # cache hit
-    assert r3.isError and r3.meta["lexlink/upstream_calls"] == 0
-    assert r1.content and not r1.isError
+    assert r3.is_error and r3.meta["lexlink/upstream_calls"] == 0
+    assert r1.content and not r1.is_error
     assert all("lexlink/upstream_calls" not in (t.meta or {}) for t in listed.tools)
     assert all("lexlink/policy" in (t.meta or {}) for t in listed.tools)
 
@@ -1637,8 +1648,10 @@ def test_gateway_request_id_only_when_valid(tmp_path):
 
 
 def test_unknown_session_404_body_has_marker():
-    from lexlink.http_security import SessionBindingMiddleware, _SDK_NOT_FOUND
-    inner = json_app(_SDK_NOT_FOUND, status=404)
+    from mcp.server.streamable_http_manager import _error_response
+    from lexlink.http_security import SessionBindingMiddleware
+    sdk_body = bytes(_error_response("Session not found", 404).body)  # what the SDK really sends
+    inner = json_app(sdk_body, status=404)
     mw = SessionBindingMiddleware(inner)
     sent = asyncio.run(call(mw, make_scope(headers=[("mcp-session-id", "a" * 32)]), b"{}"))
     start = [m for m in sent if m["type"] == "http.response.start"][0]

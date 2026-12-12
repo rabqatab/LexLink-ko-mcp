@@ -164,8 +164,12 @@ class LawNameResolver:
         Returns:
             Number of new aliases learned
         """
+        from .oc_context import contains_secret_oc
         learned = 0
         for law in results:
+            if not isinstance(law, dict) or contains_secret_oc(
+                    law.get("법령명한글"), law.get("법령약칭명"), law.get("법령ID")):
+                continue  # never learn an OC into the process-global alias map
             full_name = law.get("법령명한글", "").strip()
             abbrev = law.get("법령약칭명")
             law_id = law.get("법령ID", "")

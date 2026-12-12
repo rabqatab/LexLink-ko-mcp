@@ -73,9 +73,11 @@ def test_fastmcp_meta_survives_guarded_tool_and_leaves_tool_otherwise_unchanged(
         dumped = t.model_dump(by_alias=True, exclude_none=True)
         assert dumped["_meta"][META_KEY]["version"] == 1
         # annotations and input schema are untouched by the policy
-        assert t.annotations.readOnlyHint is True and t.annotations.idempotentHint is True
-        assert t.annotations.destructiveHint is False
-        assert t.inputSchema["type"] == "object"
+        assert t.annotations.read_only_hint is True and t.annotations.idempotent_hint is True
+        assert t.annotations.destructive_hint is False
+        assert t.input_schema["type"] == "object"
+        # wire form keeps the camelCase names
+        assert dumped["annotations"]["readOnlyHint"] is True and dumped["inputSchema"]["type"] == "object"
 
 
 def test_tool_without_policy_fails_registration():
@@ -212,19 +214,23 @@ def http_server(tmp_path):
             proc.kill()
 
 
-async def _list_http(url, token):
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
+async def _list_http(url, token, mode):
+    import httpx2
+    from mcp.client import Client
+    from mcp.client.streamable_http import streamable_http_client
 
-    async with streamablehttp_client(url, headers={"Authorization": f"Bearer {token}"}) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            return (await session.list_tools()).tools
+    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    async with http:
+        async with Client(streamable_http_client(url, http_client=http), mode=mode) as client:
+            return client.protocol_version, (await client.list_tools()).tools
 
 
-def test_list_tools_over_streamable_http_returns_policy_meta(http_server):
+@pytest.mark.parametrize("mode,version", [("legacy", "2025-11-25"), ("auto", "2026-07-28")])
+def test_list_tools_over_streamable_http_returns_policy_meta(http_server, mode, version):
+    """Both protocol eras on the one /mcp endpoint: initialize + session, and 2026-07-28."""
     url, token = http_server
-    tools = asyncio.run(asyncio.wait_for(_list_http(url, token), timeout=60))
+    negotiated, tools = asyncio.run(asyncio.wait_for(_list_http(url, token, mode), timeout=60))
+    assert negotiated == version
     assert len(tools) >= 66
     _check_listed(tools)
 
