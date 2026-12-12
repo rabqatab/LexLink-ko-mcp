@@ -376,7 +376,7 @@ def test_jo_with_keyword_query_warns(tool):
     fa = out["filters_applied"]["jo"]
     assert fa["applied"] is False and fa["sent"] is None
     assert not out.get("notes") and any("search=2" in w for w in out["warnings"])
-    assert any("query가 있으면 적용되지 않습니다" in w for w in out["warnings"])
+    assert any("적용되지 않았습니다" in w for w in out["warnings"])
 
 
 @pytest.mark.unit
@@ -384,7 +384,7 @@ def test_jo_with_keyword_query_warns(tool):
     ("민법 제840조 제1항", "민법 제840조"),
     ("민법 제840조제3항", "민법 제840조"),
     ("민법 제839조의2, 제840조", "민법 제839조의 2"),
-    ("제2종 특별법 제5조의3", "제2종 특별법 제5조의 3"),
+    ("제2종 특별법 제5조의3 제2항", "제2종 특별법 제5조의 3"),
 ])
 def test_trailing_hang_and_extra_articles_dropped(tool, given, sent):
     out = tool("prec_search", jo=given)
