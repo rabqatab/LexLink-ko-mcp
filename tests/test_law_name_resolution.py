@@ -184,3 +184,54 @@ def test_cache_miss_for_stale_id_falls_back_to_search(tools):
     assert out["status"] == "error" and out["reason"] == "LAW_NOT_FOUND"
     assert len(searches()) >= 1
     BASE_ROWS.extend(CIVIL)
+
+
+# ------------------------------------------------------------------ review follow-ups
+
+class _BodyFake(NamedFake):
+    body = None  # raw_content for the name search of "깨진법"
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawSearch.do" and not params.get("LID") and params.get("query") == "깨진법":
+            BaseFake.calls.append((endpoint, dict(params)))
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": _BodyFake.body}
+        return super().get(endpoint, params, response_type)
+
+
+@pytest.mark.parametrize("raw", ["{}", '{"LawSearch": {"totalCnt": "3", "law": [{"법령명한글"', "[]"])
+@pytest.mark.parametrize("tool,kw", [("law_as_of", {"as_of": "20230101"}), ("law_amendment_summary", {})])
+def test_malformed_search_body_is_upstream_failure(monkeypatch, tools, raw, tool, kw):
+    monkeypatch.setattr(server_mod, "LawAPIClient", _BodyFake)
+    _BodyFake.body = raw
+    out = tools(tool)(law_name="깨진법", **kw)
+    assert out["status"] == "error" and out.get("reason") != "LAW_NOT_FOUND"
+    assert out["error_code"] in ("UPSTREAM_ERROR", "UPSTREAM_HTML_ERROR", "EMPTY_RESPONSE")
+
+
+def test_valid_empty_body_is_law_not_found(monkeypatch, tools):
+    monkeypatch.setattr(server_mod, "LawAPIClient", _BodyFake)
+    _BodyFake.body = json.dumps({"LawSearch": {"totalCnt": "0", "page": "1"}})
+    out = tools("law_as_of")(law_name="깨진법", as_of="20230101")
+    assert out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
+
+
+def test_page2_only_when_first_page_full(tools):
+    # repealed law, first page not full and no exact row: no page-2 request
+    tools("law_as_of")(law_name="공영", as_of="20230101")
+    assert all(not (p.get("page") == 2) for p in searches())
+
+
+def test_alias_is_exact_with_single_caveat(tools):
+    out = tools("law_as_of")(law_name="자본시장법", as_of="20250601")
+    assert out["name_match"] == "exact"
+    assert sum("약칭" in c for c in out["caveats"]) == 1
+    assert not any("정확히 일치하지 않아" in c for c in out["caveats"])
+
+
+def test_hints_offer_id_only_for_id_tools_and_high_similarity(tools):
+    out = tools("law_as_of")(law_name="공영주택", as_of="20230101")
+    assert any("법령ID 003333" in h and "호출하세요" in h for h in out["hints"]) or \
+        not any("호출하세요" in h for h in out["hints"])
+    out = tools("law_amendment_summary")(law_name="공영주택")
+    assert not any("법령ID" in h and "호출하세요" in h and "공식 명칭" not in h for h in out["hints"])
+    assert out["candidates"]

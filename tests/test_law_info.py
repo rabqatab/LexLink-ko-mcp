@@ -227,9 +227,9 @@ def test_upcoming_inconsistent_effective_order_is_skipped(tools):
 
 def test_name_must_match_a_law(tools):
     out = tools("upcoming_changes", law_name="저작")
-    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
     out = tools("law_info", law_name="저작")
-    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
     assert tools("upcoming_changes", law_name="저작 권법")["status"] == "ok"
 
 
@@ -381,7 +381,7 @@ def test_not_found_hints_carry_id_and_abbreviation_advice(tools):
                                      lid="000333", code="현행")]
     FakeClient.ignore_query = True
     out = tools("upcoming_changes", law_name="정보통신망법")
-    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and out["reason"] == "LAW_NOT_FOUND"
     text = " ".join(out["hints"])
     assert "000333" in text and "약칭일 수 있으나" in text
 
