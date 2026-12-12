@@ -656,3 +656,19 @@ def test_junyong_gap_skips_the_maybe_warning(monkeypatch, ex):
     out = _decree(monkeypatch, ex, {11: art}, 11, extra=(9,))
     assert [c["type"] for c in out["citations"]] == ["external", "internal", "external", "internal"]
     assert "warnings" not in out
+
+
+@pytest.mark.unit
+def test_no_date_note_on_a_failed_extraction(monkeypatch):
+    async def failed(mst, law_name, article, article_branch=0):
+        return {"success": False, "citations": [], "ef_yd": "20201210", "errors": ["[ARTICLE_NOT_FOUND] x"]}
+
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    VerifyClient.ef_yd, VerifyClient.name = "20990610", "근로기준법"
+    monkeypatch.setattr(server_mod, "LawAPIClient", VerifyClient)
+    monkeypatch.setattr(citation_mod, "extract_article_citations", failed)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    fn = server_mod.create_server()._tool_manager.get_tool("article_citation").fn
+    out = asyncio.run(fn(mst="286771", law_name="근로기준법", article=23))
+    assert "version_note" not in out and "warnings" not in out
