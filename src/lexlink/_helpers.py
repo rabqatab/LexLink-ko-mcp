@@ -412,6 +412,7 @@ class LexLinkRequestMiddleware:
         oc_token = oc_context.begin_request_oc(getattr(request, "headers", None))
         counter = start_counter() if is_call else None
         count = 0
+        answered = False
         try:
             try:
                 result = await call_next(ctx)
@@ -420,12 +421,16 @@ class LexLinkRequestMiddleware:
                 if masked is exc:
                     raise
                 raise masked from None  # the original message carries the OC
+            answered = True
             if is_call and isinstance(result, dict) and oc_context.get_request_oc():
                 _mask_call_result(result)
         finally:
             if counter is not None:
                 count = end_counter(counter)
-                upstream_count.record(request, ctx.request_id, count)
+                # A JSON-RPC error (e.g. malformed params rejected before the tool ran) is only
+                # counted when law.go.kr was actually called, as with mcp 1.26 (no count logged).
+                if answered or count:
+                    upstream_count.record(request, ctx.request_id, count)
             oc_context.end_request_oc(oc_token)
         if is_call and isinstance(result, dict):
             meta = result.get("_meta")

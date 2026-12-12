@@ -1648,8 +1648,10 @@ def test_gateway_request_id_only_when_valid(tmp_path):
 
 
 def test_unknown_session_404_body_has_marker():
-    from lexlink.http_security import SessionBindingMiddleware, _SDK_NOT_FOUND
-    inner = json_app(_SDK_NOT_FOUND, status=404)
+    from mcp.server.streamable_http_manager import _error_response
+    from lexlink.http_security import SessionBindingMiddleware
+    sdk_body = bytes(_error_response("Session not found", 404).body)  # what the SDK really sends
+    inner = json_app(sdk_body, status=404)
     mw = SessionBindingMiddleware(inner)
     sent = asyncio.run(call(mw, make_scope(headers=[("mcp-session-id", "a" * 32)]), b"{}"))
     start = [m for m in sent if m["type"] == "http.response.start"][0]

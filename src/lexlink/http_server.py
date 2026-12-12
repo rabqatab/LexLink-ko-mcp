@@ -131,11 +131,15 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
     bypass session binding entirely (see http_security.is_modern_request).
     """
     tokens = load_auth_tokens()  # fail closed before anything else
-    # mcp logs session ids (INFO/WARNING); keep them out of the logs
+    # mcp logs session ids (INFO/WARNING) and, in 2.x, caller-supplied resource URIs and
+    # tool error text at INFO ("Resource %r failed", "Tool %r failed"); keep them out of the
+    # logs. Unexpected tool/resource crashes are still logged (ERROR, OC-masked).
     for name, level in (
         ("mcp.server.streamable_http_manager", logging.WARNING),
         ("mcp.server.streamable_http", logging.WARNING),
         ("mcp.server.sse", logging.ERROR),
+        ("mcp.server.mcpserver.server", logging.WARNING),
+        ("mcp.server.mcpserver.resolve", logging.WARNING),
     ):
         logging.getLogger(name).setLevel(level)
     set_ignore_oc_override(True)  # HTTP callers must not choose the OC

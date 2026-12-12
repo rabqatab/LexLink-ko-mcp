@@ -647,8 +647,9 @@ class LoggingMiddleware:
         # task inherits the context of the request that created it.
         oc_headers = {oc_context.OC_HEADER: [v.decode("latin-1") for k, v in scope.get("headers", [])
                                              if k.lower() == oc_context.OC_HEADER.encode()]}
-        request_oc, _invalid = oc_context.parse_oc_header(oc_headers)
-        request_oc_source = "header" if request_oc else "server"
+        request_oc, oc_invalid = oc_context.parse_oc_header(oc_headers)
+        # "invalid": the header was present but rejected (the call fails with VALIDATION_ERROR)
+        request_oc_source = "header" if request_oc else ("invalid" if oc_invalid else "server")
         try:
             await self.app(scope, wrapped_receive, wrapped_send)
         finally:

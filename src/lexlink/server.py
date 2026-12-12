@@ -276,6 +276,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
 
     server.tool = _guarded_tool
 
+    # mcp 2.x installs an OpenTelemetry middleware outermost by default. LexLink exports no
+    # traces, and spans would record exception text before any LexLink masking, so it is removed.
+    server.middleware[:] = [m for m in server.middleware
+                            if type(m).__name__ != "OpenTelemetryMiddleware"]
+
     def _get_client() -> LawAPIClient:
         """Create HTTP client from environment variables or defaults."""
         return LawAPIClient(
@@ -611,7 +616,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
                 lookup_error = result.get("message") or result.get("error_code")
         except Exception as e:  # OC missing, network error, ... â†’ fall through to not_found
             lookup_error = str(e)
-            logger.info(f"Resource lookup for '{name}' fell back to not_found: {e}")
+            # the law name is caller-supplied (query text): not logged
+            logger.info(f"Resource lookup fell back to not_found: {type(e).__name__}")
 
         payload = {
             "error": "not_found",

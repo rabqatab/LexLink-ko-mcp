@@ -327,14 +327,11 @@ class RateLimitMiddleware:
 # Session binding
 # ---------------------------------------------------------------------------
 
-# What mcp's StreamableHTTPSessionManager sends for an unknown session id
-# (404, application/json; mcp 2.x: ``"id":null``). Recognised by content
-# (``_is_sdk_not_found``), not by bytes, so an SDK change in id/key order or
-# spacing still gets the actionable body below.
-_SDK_NOT_FOUND = (
-    b'{"jsonrpc":"2.0","id":null,'
-    b'"error":{"code":-32600,"message":"Session not found"}}'
-)
+# mcp's StreamableHTTPSessionManager answers an unknown session id with 404 and a
+# JSON-RPC error body (2.3: ``{"jsonrpc":"2.0","id":null,"error":{"code":-32600,
+# "message":"Session not found"}}``). It is recognised by content (``_is_sdk_not_found``),
+# not by bytes, so an SDK change in id, key order or spacing still gets the actionable
+# body below.
 _SDK_NOT_FOUND_MESSAGE = "Session not found"
 
 
@@ -593,7 +590,12 @@ class SessionBindingMiddleware:
         if self.modern_bypass and is_modern_request(scope):
             # 2026-07-28: no session to create, bind, reserve, expire or look up
             # (no 503 at the cap, no session 404). Auth, logging and rate limits
-            # still apply in the outer middlewares.
+            # still apply in the outer middlewares. mcp ignores Mcp-Session-Id on
+            # this path; it is removed anyway, so that no SDK version can ever
+            # route an unchecked id to another token's session.
+            headers = scope.get("headers", [])
+            if any(k == b"mcp-session-id" for k, _ in headers):
+                scope = {**scope, "headers": [(k, v) for k, v in headers if k != b"mcp-session-id"]}
             await self.app(scope, receive, send)
             return
         token_id = scope.get("state", {}).get("token_id", NO_AUTH_TOKEN_ID)

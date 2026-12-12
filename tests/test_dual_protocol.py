@@ -215,8 +215,10 @@ def test_legacy_unknown_and_foreign_session_404_body(env, method):
 
 
 def test_sdk_not_found_matched_by_content_not_bytes():
-    from lexlink.http_security import _is_sdk_not_found, _SDK_NOT_FOUND
-    assert _is_sdk_not_found(_SDK_NOT_FOUND)
+    from mcp.server.streamable_http_manager import _error_response
+    from lexlink.http_security import _is_sdk_not_found
+    sdk = _error_response("Session not found", 404)
+    assert sdk.status_code == 404 and _is_sdk_not_found(bytes(sdk.body))  # the real SDK body
     # mcp 1.26 form, other id / spacing / key order: still the SDK's "Session not found"
     assert _is_sdk_not_found(b'{"jsonrpc":"2.0","id":"server-error","error":{"code":-32600,"message":"Session not found"}}')
     assert _is_sdk_not_found(b'{"error": {"message": "Session not found", "code": -32600}, "id": null, "jsonrpc": "2.0"}')
@@ -366,6 +368,106 @@ def test_is_modern_request_mirrors_the_sdk_router():
     assert is_modern_request(scope(MODERN, LEGACY)) and not is_modern_request(scope(LEGACY, MODERN))
 
 
+@pytest.mark.parametrize("pv_values,path", [
+    (["garbage"], "modern"),
+    ([""], "modern"),
+    ([MODERN, LEGACY], "modern"),  # the SDK and LexLink both read the first header
+    ([LEGACY, MODERN], "legacy"),
+    ([LEGACY], "legacy"),
+    ([], "legacy"),
+])
+def test_edge_protocol_headers_take_the_same_path_in_lexlink_and_the_sdk(env, monkeypatch, pv_values, path):
+    """Drive the real session manager and record which path it took and what it received."""
+    import mcp.server.streamable_http_manager as mgr_mod
+    taken = []
+    real_modern = mgr_mod.handle_modern_request
+    real_stateful = mgr_mod.StreamableHTTPSessionManager._handle_stateful_request
+
+    async def spy_modern(app, security, json_response, lifespan, scope, receive, send):
+        taken.append(("modern", [k for k, _ in scope["headers"]]))
+        await real_modern(app, security, json_response, lifespan, scope, receive, send)
+
+    async def spy_stateful(self, scope, receive, send):
+        taken.append(("legacy", [k for k, _ in scope["headers"]]))
+        await real_stateful(self, scope, receive, send)
+
+    monkeypatch.setattr(mgr_mod, "handle_modern_request", spy_modern)
+    monkeypatch.setattr(mgr_mod.StreamableHTTPSessionManager, "_handle_stateful_request", spy_stateful)
+    from lexlink.http_security import is_modern_request
+    app = http_server.create_app()
+    with TestClient(app) as c:
+        h = legacy_session(c)  # a real session of TOKEN
+        taken.clear()
+        raw = [("authorization", f"Bearer {TOKEN2}"), ("accept", ACCEPT["Accept"]),
+               ("content-type", "application/json"), ("mcp-session-id", h["mcp-session-id"]),
+               *[("mcp-protocol-version", v) for v in pv_values]]
+        scope_headers = [(k.encode(), v.encode()) for k, v in raw]
+        assert is_modern_request({"headers": scope_headers}) is (path == "modern")
+        r = c.post("/mcp", headers=raw, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list",
+                                              "params": {"_meta": MODERN_META}})
+        if path == "modern":
+            assert taken and taken[0][0] == "modern"
+            # the other token's session id never reaches the SDK on the sessionless path
+            assert b"mcp-session-id" not in taken[0][1]
+            assert r.status_code in (200, 400) and "mcp-session-id" not in r.headers
+        else:
+            # TOKEN2 presenting TOKEN's session: stopped by the binding before the SDK
+            assert taken == [] and r.status_code == 404
+    assert len(app.session_binding._bindings) == 1
+
+
+def test_session_id_is_stripped_only_on_the_modern_bypass():
+    from lexlink.http_security import SessionBindingMiddleware
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append([k for k, _ in scope["headers"]])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        pass
+
+    mw = SessionBindingMiddleware(app, 10, idle_ttl=0, modern_bypass=True)
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "query_string": b"", "state": {},
+             "headers": [(b"mcp-session-id", b"a" * 32), (b"mcp-protocol-version", MODERN.encode()),
+                         (b"mcp-session-id", b"b" * 32)]}
+    asyncio.run(mw(scope, receive, send))
+    assert seen[-1] == [b"mcp-protocol-version"]
+    assert len(scope["headers"]) == 3  # the caller's scope is not mutated
+
+
+def test_failing_resource_read_does_not_log_the_law_name(env, caplog):
+    with TestClient(http_server.create_app()) as c:
+        h = legacy_session(c)
+        with caplog.at_level(logging.INFO):
+            r = legacy(c, h, "resources/read", {"uri": "lexlink://law/비밀사건법률명/../x"}, rid=7)
+            assert r.status_code == 200 and "error" in _messages(r)[-1]
+            r = modern(c, "resources/read", {"uri": "lexlink://nope/비밀사건법률명"}, rid=8,
+                       name="lexlink://nope/비밀사건법률명")
+            # 2026-07-28 answers an unknown resource with HTTP 400 + JSON-RPC -32602
+            assert r.status_code == 400 and _messages(r)[-1]["error"]["code"] == -32602
+    assert "비밀사건법률명" not in caplog.text
+
+
+def test_no_opentelemetry_middleware():
+    names = [type(m).__name__ for m in server_mod.create_server().middleware]
+    assert "OpenTelemetryMiddleware" not in names and names[-1] == "LexLinkRequestMiddleware"
+
+
+def test_jsonrpc_error_before_the_tool_logs_no_upstream_count(env):
+    _, _, tmp = env
+    with TestClient(http_server.create_app()) as c:
+        h = legacy_session(c)
+        r = c.post("/mcp", headers=h, json={"jsonrpc": "2.0", "id": 9, "method": "tools/call"})
+        assert _messages(r)[-1]["error"]["code"] == -32602
+    row = next(e for e in _logs(tmp) if e["method"] == "tools/call")
+    assert row["status"] == "error" and "upstream_calls" not in row
+
+
 # ---------------------------------------------------- (c) X-LexLink-OC, both eras
 
 def _call_in_era(c, era, tool, args, rid, oc=None, h=None):
@@ -449,7 +551,7 @@ def test_sdk_log_records_are_masked(monkeypatch, caplog):
     sdk_logger = logging.getLogger("mcp.server.mcpserver.server")
     token = oc_context.begin_request_oc({oc_context.OC_HEADER: HDR_OC})
     try:
-        with caplog.at_level(logging.INFO, logger="mcp"):
+        with caplog.at_level(logging.INFO, logger="mcp.server.mcpserver.server"):
             sdk_logger.info("Tool %r failed: %r", "law_search", f"boom OC={HDR_OC} {ENV_OC}")
             try:
                 raise ValueError(f"upstream said {HDR_OC}")
