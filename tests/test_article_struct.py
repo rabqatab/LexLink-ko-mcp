@@ -178,7 +178,10 @@ def test_effective_date_is_version_date_and_article_date_separate():
     assert s["source_url"].endswith("/%EC%A0%9C2%EC%A1%B0")   # no mst given: the current-law article link
     v = build_article_struct(raw, "JSON", mst="288701", ef_yd="20270812")
     assert v["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
-    assert build_article_struct(raw, "JSON", mst="288701")["source_url"].endswith("efYd=20270812")   # falls back to the version 시행일자
+    assert "source_url_note" not in v
+    m = build_article_struct(raw, "JSON", mst="288701")
+    assert m["source_url"].endswith("efYd=20270812") and "article.effective_date" in m["source_url_note"]
+    assert "source_url_note" not in build_article_struct(raw, "JSON")   # falls back to the version 시행일자
 
 
 @pytest.mark.unit
@@ -210,4 +213,5 @@ def test_tool_links_requested_revision(tool):
     r = tool("law_josub", id="001706", mst="288701", jo=840)   # id wins upstream: current law
     assert "lsInfoP" not in r["source_url"]
     r = tool("law_service", mst="288701", jo=840)
-    assert r["source_url"].startswith("https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=")
+    assert r["source_url"].startswith("https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=") and "source_url_note" in r
+    assert "source_url_note" not in tool("eflaw_josub", mst="288701", ef_yd="20270812", jo=840)

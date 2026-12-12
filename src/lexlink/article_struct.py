@@ -279,5 +279,10 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     bits.append(counts)
     statement = ", ".join(bits)
 
-    return {"statement": statement, "article": article, "deleted_units": deleted_units,
-            "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
+    out = {"statement": statement, "article": article, "deleted_units": deleted_units,
+           "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
+    if mst and str(mst).isdigit() and not ef_yd and "lsInfoP.do" in (out["source_url"] or ""):
+        # no explicit ef_yd: law.go.kr may open another 시행일 of the same MST than the one read here
+        out["source_url_note"] = ("law.go.kr이 이 판(MST)의 시행일 중 하나를 골라 열 수 있음 — 기준 시행일은 article.effective_date "
+                                  "(law.go.kr may open another 시행일 of this MST; the date read here is article.effective_date)")
+    return out
