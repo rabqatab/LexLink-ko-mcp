@@ -41,7 +41,7 @@ def test_min840_unnumbered_hang_and_six_ho():
     assert [i["label"] for i in items] == [f"제{n}호" for n in range(1, 7)]
     assert items[5]["text"].startswith("6. 기타 혼인을 계속하기 어려운")
     assert s["deleted_units"] == []
-    assert s["source_url"] == "https://www.law.go.kr/%EB%B2%95%EB%A0%B9/%EB%AF%BC%EB%B2%95/%EC%A0%9C840%EC%A1%B0"
+    assert s["source_url"] == "https://www.law.go.kr/%EB%B2%95%EB%A0%B9/%EB%AF%BC%EB%B2%95/(21454,20260317)/%EC%A0%9C840%EC%A1%B0"
 
 
 @pytest.mark.unit
@@ -166,3 +166,41 @@ def test_narrowed_unit_reflected(tool, t):
     items = r["article"]["paragraphs"][0]["items"]
     assert [i["label"] for i in items] == ["제6호"]
     assert r["article"]["unit"] == "제6호" and "제6호" in r["statement"] and "호 1개" in r["statement"]
+
+
+@pytest.mark.unit
+def test_effective_date_is_version_date_and_article_date_separate():
+    raw = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법", "시행일자": "20270812", "공포번호": "123", "공포일자": "20260811"},
+                              "조문": {"조문단위": {"조문번호": "2", "조문시행일자": "20261112", "조문내용": "제2조(정의) 본문"}}}}, ensure_ascii=False)
+    s = build_article_struct(raw, "JSON")
+    assert s["article"]["effective_date"] == "2027-08-12" and s["article"]["text_effective_date"] == "2026-11-12"
+    assert "2027-08-12 시행" in s["statement"]
+    assert "(123,20260811)" in s["source_url"] and s["source_url"].endswith("%EC%A0%9C2%EC%A1%B0")
+
+
+@pytest.mark.unit
+def test_law_page_url_version_and_no_version():
+    assert law_page_url("민법", "제840조", "(1,20200101)").split("/")[-2] == "(1,20200101)"
+    assert "(" not in law_page_url("민법", "제840조")
+
+
+@pytest.mark.unit
+def test_mok_branch_label():
+    raw = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"}, "조문": {"조문단위": {"조문번호": "1", "조문내용": "제1조", "항": {"호": {"호번호": "1.", "호내용": "1. a", "목": [{"목번호": "가의2.", "목내용": "가의2. x"}, {"목번호": "나.", "목내용": "나. y"}]}}}}}}, ensure_ascii=False)
+    subs = build_article_struct(raw, "JSON")["article"]["paragraphs"][0]["items"][0]["subitems"]
+    assert [m["label"] for m in subs] == ["가목의2", "나목"]
+
+
+@pytest.mark.unit
+def test_truncated_view_gets_note_instead_of_silent_absence(monkeypatch):
+    class C(_Client):
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "x", "upstream_type": "JSON", "truncated": True,
+                    "raw_content": json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"}, "조문": {"조문단위": {"조문번호": "9", "조문내용": "제9조"}}}})}
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    get_cache().invalidate()
+    srv = server_mod.create_server()
+    r = srv._tool_manager.get_tool("law_service").fn(id="001706", jo=840)
+    assert "article" not in r and any("not built" in n for n in r["notes"])
+    get_cache().invalidate()

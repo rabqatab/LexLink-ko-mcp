@@ -556,6 +556,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             logger.debug("article struct skipped", exc_info=True)
             return result
         if not struct:
+            if data is not None and (result.get("truncated") or result.get("next_offset") is not None):
+                note = ("statement/article not built: this size-limited view (sections/offset/max_chars) does not hold the "
+                        "whole requested article; call without sections to get it (크기 제한 응답에는 요청 조문 전체가 없어 구조화 필드를 만들지 못했습니다)")
+                return {**result, "notes": list(result.get("notes") or []) + [note]}
             return result
         return {**result, **struct}
 

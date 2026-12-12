@@ -76,7 +76,8 @@ def _mok_label(m: dict) -> Optional[str]:
     raw = fold_fullwidth_digits(_text(m.get("목번호"))).strip().rstrip(".").strip()
     if not raw:
         return None
-    return raw + "목" if re.fullmatch(r"[가-힣](?:의[0-9]+)?", raw) else raw
+    m = re.fullmatch(r"([가-힣])(?:의([0-9]+))?", raw)
+    return raw if not m else m.group(1) + "목" + (f"의{m.group(2)}" if m.group(2) else "")
 
 
 def _unit(label: Optional[str], text: str) -> dict:
@@ -165,14 +166,23 @@ def _find_key(node, key: str, depth: int = 0):
     return None
 
 
-def law_page_url(law_name: Optional[str], article_label: Optional[str] = None) -> Optional[str]:
+def _version_key(info: dict) -> Optional[str]:
+    """'(공포번호,공포일자)' of the version the body came from, or None."""
+    no, day = str(info.get("공포번호") or "").strip(), str(info.get("공포일자") or "").strip()
+    return f"({no},{day})" if no.isdigit() and re.fullmatch(r"\d{8}", day) else None
+
+
+def law_page_url(law_name: Optional[str], article_label: Optional[str] = None,
+                 version: Optional[str] = None) -> Optional[str]:
     """Human-readable law.go.kr 한글주소 link, e.g. https://www.law.go.kr/법령/민법/제840조 (each
     path segment percent-encoded). Checked live 2026-12-13: it opens the law page at that article
-    (also for 가지조문 such as 제4조의2); an unknown law name gives law.go.kr's 한글주소 error page."""
+    (also for 가지조문 such as 제4조의2); an unknown law name gives law.go.kr's 한글주소 error page.
+    `version` '(공포번호,공포일자)' pins the revision (law.go.kr answers /법령/민법/(21454,20260317)/제840조
+    for a real pair and the error page for a wrong one), so a past or future version links to itself."""
     if not law_name:
         return None
-    parts = ["법령", law_name.strip()] + ([article_label] if article_label else [])
-    return LAW_GO_KR + "/" + "/".join(quote(p, safe="") for p in parts)
+    parts = ["법령", law_name.strip()] + ([version] if version else []) + ([article_label] if article_label else [])
+    return LAW_GO_KR + "/" + "/".join(quote(p, safe="()," if p == version else "") for p in parts)
 
 
 def parse_body(raw_content: Optional[str], response_type: str) -> Optional[dict]:
@@ -208,7 +218,9 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     law_name = _text(info.get("법령명_한글")) or None
     label = _article_label(unit)
     title = _text(unit.get("조문제목")) or None
-    effective = _fmt_date(unit.get("조문시행일자")) or _fmt_date(info.get("시행일자"))
+    # version 시행일자 (기본정보); the article's own 조문시행일자 can differ and is kept separately
+    effective = _fmt_date(info.get("시행일자")) or _fmt_date(unit.get("조문시행일자"))
+    text_effective = _fmt_date(unit.get("조문시행일자"))
     text = _text(unit.get("조문내용"))
     structure = _normalize_article(unit)
     paragraphs = structure["paragraphs"]
@@ -236,6 +248,8 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
 
     article = {"label": label, "title": title, "text": text, "effective_date": effective,
                "deleted": art_deleted, "paragraphs": paragraphs}
+    if text_effective:
+        article["text_effective_date"] = text_effective
     if art_deleted and art_deleted_on:
         article["deleted_on"] = art_deleted_on
     if unit_label:
@@ -258,4 +272,4 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     statement = ", ".join(bits)
 
     return {"statement": statement, "article": article, "deleted_units": deleted_units,
-            "source_url": law_page_url(law_name, label)}
+            "source_url": law_page_url(law_name, label, _version_key(info))}
