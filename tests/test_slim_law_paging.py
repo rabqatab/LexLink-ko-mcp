@@ -1,0 +1,200 @@
+"""#84: law paging (law_service/eflaw_service offset/max_chars, TOC brief) under SLIM_RESPONSE.
+
+Following next_offset from 0 to the end must deliver every 조문단위 (and every TOC entry) exactly
+once, even though the SLIM size guard would cut an over-size page. Without SLIM the responses stay
+byte-identical to the code before #84 (hashes recorded from origin/main 8be6a6e). Offline,
+synthetic laws only.
+"""
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+import lexlink.server as server_mod
+from lexlink import sizing
+from lexlink.cache import get_cache
+from lexlink.statements import NEXT_OFFSET_WARNING
+
+pytestmark = pytest.mark.unit
+
+GOLDEN = Path(__file__).parent / "fixtures" / "law_paging_nonslim_main.json"
+
+
+def big_law(n_units=120, per=900, extra=True, chapters=True) -> str:
+    units = []
+    for i in range(1, n_units + 1):
+        if chapters and i % 15 == 1:
+            units.append({"조문번호": str(i), "조문여부": "전문", "조문내용": f"제{i // 15 + 1}장 합성장{i}"})
+        units.append({"조문번호": str(i), "조문가지번호": "2" if i == 3 else "", "조문여부": "조문",
+                      "조문제목": f"제목{i}", "조문내용": f"제{i}조(제목{i}) " + "가나다라" * (per // 4) + f" 끝{i}",
+                      "항": [{"항번호": "①", "항내용": f"①{i} " + "마바" * 40}]})
+    law = {"기본정보": {"법령명_한글": "합성대법", "법령ID": "000001"}, "조문": {"조문단위": units}}
+    if extra:
+        law["부칙"] = {"부칙단위": [{"부칙내용": "부칙 " * 40}]}
+    return json.dumps({"법령": law}, ensure_ascii=False)
+
+
+def toc_law(n=1300) -> str:
+    units = []
+    for i in range(1, n + 1):
+        if i % 100 == 1:
+            units.append({"조문번호": str(i), "조문여부": "전문", "조문내용": f"제{i // 100 + 1}편 합성편"})
+        units.append({"조문번호": str(i), "조문가지번호": "", "조문여부": "조문",
+                      "조문제목": f"아주 긴 합성 조문 제목의 내용{i}", "조문내용": f"제{i}조 " + "가" * 40})
+    return json.dumps({"법령": {"기본정보": {"법령명_한글": "합성민법"}, "조문": {"조문단위": units}}}, ensure_ascii=False)
+
+
+class StubClient:
+    payload: dict = {}
+
+    def __init__(self, *a, **k):
+        pass
+
+    def get(self, endpoint, params, response_type="JSON"):
+        raw = StubClient.payload[params.get("target")]
+        if (params.get("JO") or params.get("jo")) and "jo" in StubClient.payload:
+            raw = StubClient.payload["jo"]
+        return {"status": "ok", "request_id": "r", "upstream_type": response_type, "raw_content": raw}
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    get_cache().invalidate()
+    monkeypatch.delenv("SLIM_RESPONSE", raising=False)
+    StubClient.payload = {}
+    yield
+    get_cache().invalidate()
+
+
+@pytest.fixture
+def call(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", StubClient)
+    monkeypatch.setenv("OC", "test")
+    server = server_mod.create_server()
+
+    def _call(name, **kw):  # the MCP-facing function: SLIM guard and statement included
+        out = server._tool_manager.get_tool(name).fn(**kw)
+        return asyncio.run(out) if asyncio.iscoroutine(out) else out
+    return _call
+
+
+def _units_of(res) -> list:
+    return sizing._units(sizing.law_units_holder(json.loads(res["raw_content"])))
+
+
+def _walk(call, tool, key, **kw) -> list:
+    pages, off = [], None
+    for _ in range(500):
+        res = call(tool, **kw, **({"offset": off} if off is not None else {}))
+        assert res.get("status") == "ok", res
+        pages.append(res)
+        off = res.get(key)
+        if off is None:
+            return pages
+    raise AssertionError("paging did not end")
+
+
+# ---------------------------------------------------------------- SLIM: every article exactly once
+
+@pytest.mark.parametrize("tool", ["law_service", "eflaw_service"])
+@pytest.mark.parametrize("max_chars", [1000, 3000, 5000, 8000, 12000, 20000, 24000])
+def test_slim_walk_delivers_every_article_exactly_once(call, monkeypatch, tool, max_chars):
+    raw = big_law()
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = raw
+    full = json.loads(raw)["법령"]["조문"]["조문단위"]
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    extra = {"ef_yd": "20200101"} if tool == "eflaw_service" else {}
+    pages = _walk(call, tool, "next_offset", mst="1", sections="full", max_chars=max_chars, **extra)
+    got = [u for p in pages for u in _units_of(p)]
+    assert got == full                                    # each unit once, in order, uncut
+    for p in pages:
+        assert "건너뜀" not in p.get("statement", "") and NEXT_OFFSET_WARNING not in p.get("statement", "")
+        units = _units_of(p)
+        assert not any("조문단위" in f and "건만 표시" in f and "개 중" not in f for f in p.get("truncated_fields", []))
+        if "next_offset" in p:                             # next_offset = start + units this page holds
+            start = got.index(units[0])
+            assert p["next_offset"] == start + len(units)
+    if max_chars >= 8000:
+        assert len(pages) > -(-len(full) * 1000 // max_chars)   # SLIM made pages smaller than max_chars alone
+
+
+def test_slim_first_page_with_extra_keys_and_repro_shape(call, monkeypatch):
+    """The #84 shape: max_chars=8000 used to give next_offset past the units the guard kept."""
+    raw = big_law(n_units=40)
+    StubClient.payload["law"] = raw
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    first = call("law_service", mst="1", sections="full", max_chars=8000)
+    units = _units_of(first)
+    assert first["next_offset"] == len(units) and "부칙" in json.loads(first["raw_content"])["법령"]
+    assert first["truncated_fields"][0].startswith(f"조문단위: {len(json.loads(raw)['법령']['조문']['조문단위'])}개 중 1~{len(units)}번째")
+    assert not any("건만 표시" in f for f in first["truncated_fields"])   # the guard did not drop units
+
+
+def test_slim_single_oversize_article_is_the_only_case_left_to_skip(call, monkeypatch):
+    """One article bigger than the SLIM limit cannot be split by paging: the guard cuts it, the page
+    still advances by one, and the statement keeps the next_offset warning."""
+    raw = json.loads(big_law(n_units=5, extra=False, chapters=False))
+    raw["법령"]["조문"]["조문단위"][1]["조문내용"] = "제2조 " + "가" * 30000
+    StubClient.payload["law"] = json.dumps(raw, ensure_ascii=False)
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    page = call("law_service", mst="1", sections="full", max_chars=1000, offset=1)
+    assert page["next_offset"] == 2 and len(_units_of(page)) == 1
+    assert NEXT_OFFSET_WARNING in page["statement"]
+    assert "조문단위 안 조문내용" in page["statement"]
+    ok = call("law_service", mst="1", sections="full", max_chars=1000, offset=2)
+    assert NEXT_OFFSET_WARNING not in ok["statement"]
+
+
+@pytest.mark.parametrize("max_chars", [None, 5000, 24000])
+def test_slim_toc_walk_delivers_every_entry_exactly_once(call, monkeypatch, max_chars):
+    raw = toc_law()
+    StubClient.payload["law"] = raw
+    units = json.loads(raw)["법령"]["조문"]["조문단위"]
+    expected = [sizing.toc_entry(u) for u in units]
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    kw = {"max_chars": max_chars} if max_chars else {}
+    pages = _walk(call, "law_service", "next_offset", mst="1", sections="brief", **kw)
+    got = [e for p in pages for e in p["lexlink_toc"]]
+    assert got == expected and len(pages) > 1
+    for p in pages:
+        assert not any(f.startswith("lexlink_toc: ") and "건만 표시" in f for f in p.get("truncated_fields", []))
+
+
+# ---------------------------------------------------------------- without SLIM: unchanged
+
+def golden_outputs(call) -> dict:
+    """sha256 of each non-SLIM paged response (json.dumps keeps key order). Shared with the
+    generator run on origin/main that wrote fixtures/law_paging_nonslim_main.json."""
+    out = {}
+
+    def rec(name, res):
+        out[name] = hashlib.sha256(json.dumps(res, ensure_ascii=False).encode()).hexdigest()
+
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = big_law()
+    for tool in ("law_service", "eflaw_service"):
+        extra = {"ef_yd": "20200101"} if tool == "eflaw_service" else {}
+        for mc in (1000, 5000, 8000, 20000):
+            for i, p in enumerate(_walk(call, tool, "next_offset", mst="1", sections="full", max_chars=mc, **extra)):
+                rec(f"{tool}/full/{mc}/{i}", p)
+        rec(f"{tool}/brief", call(tool, mst="1", **extra))
+    get_cache().invalidate()
+    StubClient.payload["law"] = toc_law()
+    for mc in (None, 1000):
+        kw = {"max_chars": mc} if mc else {}
+        for i, p in enumerate(_walk(call, "law_service", "next_offset", mst="1", sections="brief", **kw)):
+            rec(f"toc/{mc}/{i}", p)
+    StubClient.payload["jo"] = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성민법"},
+                                                 "조문": {"조문단위": {"조문번호": "3", "조문내용": "제3조 본문"}}}},
+                                        ensure_ascii=False)
+    rec("toc/with_jo", call("law_service", mst="1", jo="000300", sections="brief"))
+    return out
+
+
+def test_non_slim_paging_is_byte_identical_to_main(call):
+    expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    got = golden_outputs(call)
+    assert list(got) == list(expected)
+    assert [k for k in got if got[k] != expected[k]] == []

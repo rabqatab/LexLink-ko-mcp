@@ -193,6 +193,11 @@ _CUT_RE = re.compile(r"^(?P<path>[^:]+): (?P<b>\d+)(?P<u>자|건) 중 (?P<a>\d+)
 NEXT_OFFSET_WARNING = "주의: next_offset은 잘린 부분을 건너뜀 — max_chars를 줄여 다시 호출"
 
 
+def _in_article_unit(path: str) -> bool:
+    """A cut inside one 조문단위 item (its text), not a drop of whole items from the list."""
+    return "조문단위" in path.split(".")[:-1]
+
+
 def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
     """(entry describing the body cut or None, leaf names of the other cut fields)."""
     keys = BODY_FIELDS.get(body_name, (body_name,))
@@ -202,7 +207,7 @@ def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
         if not m:
             continue
         leaf = m.group("path").split(".")[-1]
-        if leaf in keys or m.group("path") == "raw_content":
+        if leaf in keys or m.group("path") == "raw_content" or ("조문단위" in keys and _in_article_unit(m.group("path"))):
             body = body or m
         elif leaf not in others:
             others.append(leaf)
@@ -217,7 +222,9 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
         body, others = _slim_body_cut(slim_cut, body_name)
         if body is not None:
             leaf = body.group("path").split(".")[-1]
+            nested = _in_article_unit(body.group("path"))
             what = ("응답 본문(raw_content)" if body.group("path") == "raw_content"
+                    else f"조문단위 안 {leaf}" if nested
                     else leaf if body.group("u") == "건" else body_name)
             u, b, a = body.group("u"), int(body.group("b")), body.group("a")
             full = result.get("full_body_chars")
@@ -229,8 +236,10 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
             else:
                 head = f"{what} {_n(b)}{u} 중 {_n(a)}{u}만 남음"
             text = head + "(SLIM_RESPONSE 크기 한도로 잘림, truncated_fields 참조)"
-            if result.get("next_offset") is not None:
-                # next_offset was computed before the guard cut this page (separate issue)
+            if result.get("next_offset") is not None and (u == "자" or nested):
+                # #84: paging keeps every whole unit/article of a page within the guard (a dropped
+                # list item never skips); only text cut inside the one item a page cannot shrink
+                # below is still skipped by next_offset
                 text += f". {NEXT_OFFSET_WARNING}"
             return text
         if not others:

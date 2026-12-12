@@ -319,11 +319,26 @@ def test_slim_cut_of_a_brief_names_the_full_body():
     assert t.startswith("판례내용 34,834자 중 brief 5,252자, 그중 3,546자만 남음(SLIM_RESPONSE")
 
 
-def test_slim_cut_of_a_page_warns_about_next_offset():
+def test_slim_drop_of_whole_units_on_a_page_no_longer_warns_about_next_offset():
+    # #84: paging keeps a page's units whole under the guard, so a dropped unit is not skipped
     from lexlink.statements import NEXT_OFFSET_WARNING, _size_tail
     t = _size_tail({"next_offset": 57}, "조문 본문", {"max_chars": 20000},
                    ["raw_content.법령.조문.조문단위: 40건 중 12건만 표시"])
-    assert t.startswith("조문단위 40건 중 12건만 남음(") and t.endswith(NEXT_OFFSET_WARNING)
+    assert t.startswith("조문단위 40건 중 12건만 남음(") and NEXT_OFFSET_WARNING not in t
+
+
+def test_slim_text_cut_on_a_page_still_warns_about_next_offset():
+    # the one case that can still skip: text cut inside the single item a page cannot shrink below
+    from lexlink.statements import NEXT_OFFSET_WARNING, _size_tail
+    t = _size_tail({"next_offset": 58}, "조문 본문", {"offset": 57, "max_chars": 1000},
+                   ["raw_content.법령.조문.조문단위.0.조문내용: 30000자 중 6000자만 표시"])
+    assert t.startswith("조문단위 안 조문내용 30,000자 중 6,000자만 남음(") and t.endswith(NEXT_OFFSET_WARNING)
+    t = _size_tail({"next_offset": 5000}, "판례내용", {"max_chars": 5000},
+                   ["raw_content.PrecService.판례내용: 5000자 중 3000자만 표시"])
+    assert t.endswith(NEXT_OFFSET_WARNING)
+    last = _size_tail({}, "조문 본문", {"offset": 57, "max_chars": 1000},
+                      ["raw_content.법령.조문.조문단위.0.조문내용: 30000자 중 6000자만 표시"])
+    assert NEXT_OFFSET_WARNING not in last   # no next page, nothing to skip
 
 
 def test_shortening_cuts_at_a_clause_and_keeps_the_slim_warning():
