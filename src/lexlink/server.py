@@ -47,6 +47,7 @@ from .resolver import get_resolver
 from .tool_policy import policy_meta
 from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
+from . import law_info as law_info_mod
 from ._helpers import (
     LexLinkRequestMiddleware, install_sdk_log_masking,
     TOOL_ANNOTATIONS, stringify_id, handle_tool_error, ToolValidationError,
@@ -71,8 +72,9 @@ logger = logging.getLogger(__name__)
 
 
 def _today() -> str:
-    """Today as YYYYMMDD (module-level so tests can patch it)."""
-    return datetime.date.today().strftime("%Y%m%d")
+    """Today in Korea (Asia/Seoul, UTC+9, no DST) as YYYYMMDD (module-level so tests can patch it)."""
+    kst = datetime.timezone(datetime.timedelta(hours=9))
+    return datetime.datetime.now(kst).date().strftime("%Y%m%d")
 
 
 def create_server() -> MCPServer:
@@ -177,6 +179,8 @@ returns a table of contents (`lexlink_toc`); use `jo` for one article.
 - simplify_article: Get a law article's text unchanged (the text is NOT simplified or rewritten and there is NO term glossary: the legal-term database links are unreliable; use lstrm_search for terms)
 - check_precedent_odds: Find precedent statistics and key outcome factors for a legal question
 - law_amendment_summary: See all revisions of a law in a date range
+- law_info: 제개정이유, 소관부처, 담당 부서·전화 of one revision
+- upcoming_changes: Revisions promulgated but not yet in force (optionally for one article)
 - law_as_of: The law (or one article) as in force on a given date D, with MST/시행일/공포일 (사건일 기준 적용 법령)
 - article_amendment_diff: Compare how a specific article changed between two versions
 
@@ -4387,7 +4391,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     def _resolve_law_versions(law_name: str, resolved_oc: str, response_type: str,
                               need_history: bool = False, law_id: str = "",
-                              include_repealed: bool = False) -> dict:
+                              include_repealed: bool = False,
+                              max_pages: int = HISTORY_MAX_PAGES,
+                              exact_retry: bool = False) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         Step 1: eflaw search by name → rows for the best-matching 법령ID
@@ -4408,7 +4414,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             target_name = re.sub(r"\s+", "", law_name)
             # include_repealed: a repealed law has no 현행 row, so the default (current-only)
             # name search cannot see it; retry once with nw=1,2,3 unless an exact name matched.
-            for extra in ([{}, {"nw": "1,2,3"}] if include_repealed else [{}]):
+            # exact_retry: the default search returns 연혁 rows too and can be filled by a longer name
+            # (공영주택법 ahead of 주택법); nw=3 (현행 only) then has the exact row.
+            # (an alias such as 자통법 never equals an official name: no retry for those)
+            if exact_retry and get_resolver().resolve(law_name) != law_name:
+                exact_retry = False
+            variants = [{}] + ([{"nw": "3"}] if exact_retry else []) + ([{"nw": "1,2,3"}] if include_repealed else [])
+            first = None
+            for extra in variants:
                 search_params = {
                     "oc": resolved_oc, "target": "eflaw", "type": response_type,
                     "query": law_name, "display": 100, "page": 1, **extra,
@@ -4424,8 +4437,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     return _upstream_failure_response(law_name, err)
                 searched_rows = law_rows(search_result)
                 rows = select_law_rows(searched_rows, law_name)
+                if first is None:
+                    first = (searched_rows, rows)
                 if any(re.sub(r"\s+", "", r.get("법령명한글", "")) == target_name for r in rows):
                     break
+            else:
+                if exact_retry and first is not None:
+                    searched_rows, rows = first  # no exact name anywhere: keep the first search's best guess
             if not rows:
                 raise ToolValidationError(
                     f"법령 '{law_name}'을(를) 찾을 수 없습니다.",
@@ -4453,7 +4471,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             fetched: list = []
             raw_count = 0
             page = 1
-            while page <= HISTORY_MAX_PAGES:
+            while page <= max_pages:
                 lid_params = {
                     "oc": resolved_oc, "target": "eflaw", "type": response_type,
                     "lid": law_id, "display": 100, "page": page, "nw": "1,2,3",
@@ -4472,9 +4490,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 _, total = _items_from_result(lid_result, response_type)
                 if not raw_rows or raw_count >= total:
                     break
-                if page == HISTORY_MAX_PAGES:
+                if page == max_pages:
                     info["warnings"] = [
-                        f"연혁 조회가 {HISTORY_MAX_PAGES}페이지({raw_count}행)에서 중단되었습니다 "
+                        f"연혁 조회가 {max_pages}페이지({raw_count}행)에서 중단되었습니다 "
                         f"(upstream 총 {total}행): 오래된 개정 이력이 누락되었을 수 있습니다"
                     ]
                 page += 1
@@ -5436,6 +5454,338 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if warning:
             result["warning"] = warning
         return result
+
+    def _clean_law_name(name: str) -> str:
+        """Query form: no quotes/brackets around the name, ·→ㆍ (law names use ㆍ)."""
+        return re.sub(r"[「」『』\"'“”‘’]", "", name or "").replace("·", "ㆍ").strip()
+
+    def _squash_law_name(name: str) -> str:
+        return re.sub(r"\s+", "", _clean_law_name(name))
+
+    def _name_check(requested: str, resolved: dict):
+        """(error response | None, warnings): the resolved law must be the requested one.
+
+        Same name (whitespace and ·/ㆍ ignored) passes. A 법령약칭명 match passes with a
+        ``resolved_name_differs`` warning. Anything else is NOT_FOUND, never another law.
+        """
+        want = _squash_law_name(requested)
+        got = resolved.get("law_name", "")
+        if _squash_law_name(got) == want:
+            return None, []
+        abbrs = {_squash_law_name(r.get("법령약칭명", "")) for r in resolved.get("rows", []) if isinstance(r, dict)}
+        if want and want in abbrs:
+            return None, [f"resolved_name_differs: 요청 '{requested}'은 약칭이며 '{got}'(법령ID {resolved.get('law_id', '')})로 조회했습니다."]
+        cid = resolved.get("law_id", "")
+        hints = ["정식 법령명 또는 법령약칭으로 다시 시도하거나, 법령ID(id/law_id)를 지정하세요.",
+                 f"가장 가까운 검색 결과 '{got}'의 법령ID는 {cid}입니다. 그 법령이 맞으면 id/law_id={cid}로 호출하세요."]
+        if want not in _squash_law_name(got) and _squash_law_name(got) not in want:
+            hints.append(f"'{requested}'은(는) 약칭일 수 있으나 약칭표에 없습니다. 전체 공식 명칭"
+                         "(예: '정보통신망 이용촉진 및 정보보호 등에 관한 법률')으로 다시 호출하세요.")
+        alias = get_resolver().resolve(_clean_law_name(requested))
+        if alias and _squash_law_name(alias) == _squash_law_name(got):
+            return None, [f"resolved_name_differs: 요청 '{requested}'은 약칭이며 '{got}'(법령ID {resolved.get('law_id', '')})로 조회했습니다."]
+        err = create_error_response(
+            error_code=ErrorCode.NOT_FOUND,
+            message=(f"법령 '{requested}'과(와) 이름이 같은 법령을 찾지 못했습니다(가장 가까운 검색 결과: '{got}'). "
+                     f"No law named '{requested}' (closest search hit: '{got}', not used)."),
+            hints=hints,
+        )
+        return err, []
+
+    # ==================== TOOL: law_info ====================
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def law_info(
+        law_name: Annotated[Optional[str], Field(description="법령명(정확한 명칭 권장). id/mst 중 하나가 없으면 필수. Law name.")] = None,
+        id: Annotated[Optional[Union[str, int]], Field(description="법령ID. 현행본의 정보를 돌려준다. Law ID (current revision).")] = None,
+        mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 특정 개정본(시행예정 포함)의 제개정이유를 볼 때. Revision serial number.")] = None,
+        reason_offset: Annotated[int, Field(ge=0, description="제개정이유 글자 위치(0부터). 응답의 reason_next_offset으로 이어 읽기. Character offset into the reason text.")] = 0,
+        reason_max_chars: Annotated[int, Field(ge=200, le=20000, description="제개정이유 한 번에 돌려줄 최대 글자 수(200~20000, 기본 3000). Page size in characters.")] = 3000,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        Law metadata: 제개정이유, 소관부처, 연락부서(담당 부서·전화) (법령 정보 조회).
+
+        Returns the 소관부처, the contact department and phone, the revision kind (제개정구분),
+        공포번호/공포일자, 시행일자 and the 제개정이유 (the reason for THIS revision, as published) of one
+        revision. Give a law_name or id for the current revision, or an mst for a specific one (e.g. a
+        시행예정 revision from upcoming_changes). The reason is cut to reason_max_chars; continue with
+        reason_offset=reason_next_offset. 제정/폐지 등 reason이 없는 개정은 reason_available=false.
+        Upstream carries the reason only on a whole-law request, so this tool reads the whole law
+        (large laws are about 1MB upstream) but returns only the fields above. The article text itself is
+        not returned: use law_service/eflaw_service (with jo) or law_as_of.
+
+        Args:
+            law_name: Law name (e.g., "민법"); resolved to the current revision
+            id: 법령ID (current revision)
+            mst: 법령일련번호 of one revision
+            reason_offset: Start of the reason slice, in characters (default 0)
+            reason_max_chars: Slice size in characters, 200..20000 (default 3000)
+            oc: Optional OC override
+
+        Returns:
+            law_info {law_id, law_name, law_type, ministry, ministry_code, contact_dept, phone,
+            contact_depts, amendment_type, promulgation_no, promulgation_date, effective_date, mst},
+            reason_excerpt, reason_chars, reason_offset, reason_truncated, reason_next_offset (when cut),
+            reason_available
+
+        Examples:
+            >>> law_info(law_name="민법")
+            >>> law_info(mst="291317", reason_max_chars=1000)
+        """
+        (id, mst, _) = stringify_id(id, mst, None)
+        has_name = bool(law_name and str(law_name).strip())
+        if not has_name and not id and not mst:
+            raise ValueError("One of 'law_name', 'id' or 'mst' is required")
+        resolved_oc = resolve_oc(override_oc=oc)
+        resolved_mst = ""
+        warnings: list = []
+        if sum(bool(x) for x in (mst, id, has_name)) > 1:
+            used = "mst" if mst else "id"
+            warnings.append(f"conflicting_identifiers: law_name/id/mst를 함께 줬습니다. 우선순위 mst > id > law_name에 따라 {used}만 사용했습니다.")
+        if mst:
+            snake = {"oc": resolved_oc, "target": "law", "type": "JSON", "mst": mst}
+            resolved_mst = mst
+        elif id:
+            snake = {"oc": resolved_oc, "target": "law", "type": "JSON", "id": id}
+            cur_result = run_search(
+                get_client=_get_client, target="eflaw", query="",
+                snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON", "lid": id, "display": 1, "page": 1},
+                response_type="JSON", display=1, ranking_field=None, list_type=None)
+            cur_rows = [r for r in law_rows(cur_result) if r.get("법령ID") == id]
+            if cur_rows:
+                resolved_mst = str(cur_rows[0].get("법령일련번호", "") or "")
+        else:
+            name = _clean_law_name(require_text(law_name, "law_name"))
+            resolved = _resolve_law_versions(name, resolved_oc, "JSON", exact_retry=True)
+            if resolved.get("status") == "error":
+                return resolved
+            name_err, name_warn = _name_check(name, resolved)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+            cur = resolved.get("current") or {}
+            resolved_mst = str(cur.get("법령일련번호", "") or "")
+            snake = {"oc": resolved_oc, "target": "law", "type": "JSON"}
+            if resolved_mst:
+                snake["mst"] = resolved_mst
+            else:
+                snake["id"] = resolved["law_id"]
+            if resolved.get("same_name_laws"):
+                warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                    f"{s['law_id']}({s['law_type']})" for s in resolved["same_name_laws"]))
+        result = run_service(get_client=_get_client, target="law", snake_params=snake,
+                             response_type="JSON", sections="full")
+        if result.get("status") != "ok":
+            return result
+        parsed = law_info_mod.parse_law_info(result.get("raw_content", ""))
+        if parsed is None:
+            return create_error_response(
+                error_code=ErrorCode.NOT_FOUND,
+                message="법령 기본정보를 찾지 못했습니다. No law header in the upstream response.",
+                hints=["law_name/id/mst를 확인하세요. 시행예정 개정은 upcoming_changes의 mst를 쓰세요."],
+            )
+        info = parsed["info"]
+        info["mst"] = resolved_mst
+        paged = law_info_mod.page_reason(parsed["reason"], reason_offset, reason_max_chars)
+        out = {"status": "ok", "law_info": info, "reason_applies_to_this_law": True, "reason_available": bool(parsed["reason"]), **paged,
+               "source": "lawService.do target=law (기본정보 + 제개정이유)"}
+        if not parsed["reason"]:
+            out["note"] = "이 개정본에는 제개정이유가 없습니다(제정·폐지·일괄개정 등은 비어 있을 수 있음)."
+        elif reason_offset >= len(parsed["reason"]):
+            out["note"] = "reason_offset이 제개정이유 길이를 넘었습니다."
+        if info["amendment_type"] in ("타법개정", "타법폐지"):
+            out["reason_applies_to_this_law"] = False
+            out["reason_note"] = ("제개정구분이 타법개정/타법폐지입니다: 제개정이유는 이 법이 아니라 이 법을 고친 "
+                                  "다른 법률의 것일 수 있습니다.")
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    # ==================== TOOL: upcoming_changes ====================
+    UPCOMING_HISTORY_PAGES = 3       # 100 rows/page, newest first: bounds the history lookup
+    UPCOMING_DIFF_CAP = 3            # MSTs compared per call (2 upstream calls each)
+    UPCOMING_TEXT_EACH = 2500        # chars of old_text / new_text kept per version
+    UPCOMING_TEXT_TOTAL = 12000      # chars of old_text + new_text kept over all versions
+    UPCOMING_CHANGES_EACH = 20       # changed lines listed per version
+    UPCOMING_LINE_MAX = 400          # chars per changed line
+
+    def _bounded_diff(diff: dict, prev_mst: str, mst: str, budget: list) -> dict:
+        """article_diff entry with bounded text and change lists (budget = [chars left])."""
+        changes = diff.get("changes", []) or []
+        shown = []
+        for ch in changes[:UPCOMING_CHANGES_EACH]:
+            shown.append({k: (v[:UPCOMING_LINE_MAX] + "…" if isinstance(v, str) and len(v) > UPCOMING_LINE_MAX else v)
+                          for k, v in ch.items()})
+        entry = {
+            "article": diff.get("article", ""),
+            "old_mst": prev_mst, "new_mst": mst,
+            "has_changes": diff.get("has_changes", False),
+            "summary": diff.get("summary", ""),
+            "changes": shown, "changes_total": len(changes),
+        }
+        notes = []
+        if len(changes) > len(shown):
+            notes.append(f"changes는 {len(shown)}/{len(changes)}줄만 싣습니다.")
+        for key, field in (("old_text", "old_version"), ("new_text", "new_version")):
+            text = (diff.get(field) or {}).get("text", "") or ""
+            take = max(0, min(UPCOMING_TEXT_EACH, budget[0]))
+            entry[key] = text[:take]
+            entry[f"{key}_chars"] = len(text)
+            budget[0] -= len(entry[key])
+            if len(text) > take:
+                notes.append(f"{key}는 {take}/{len(text)}자만 싣습니다(전문은 law_service/eflaw_service jo 사용).")
+        if notes:
+            entry["truncated"] = True
+            entry["note"] = " ".join(notes)
+        return entry
+
+    def _promulgation_key(row: dict) -> tuple:
+        no = str(row.get("공포번호", "") or "")
+        return (str(row.get("공포일자", "") or ""), int(no) if no.isdigit() else -1)
+
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def upcoming_changes(
+        law_name: Annotated[Optional[str], Field(description="법령명. law_id가 없으면 필수. Law name.")] = None,
+        law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
+        article: Annotated[Optional[Union[int, str]], Field(description="조문 번호(예: 35, '35의5'). 주면 시행예정 개정마다 직전 버전과 그 조문이 달라지는지 비교한다. Article to check.")] = None,
+        article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        Promulgated but not yet in force (시행 예정 개정 조회): revisions with a 시행일자 after today (Asia/Seoul).
+
+        One entry per revision (MST), oldest 시행일 first, with mst, 공포일자/번호, 개정종류,
+        effective_dates (every 시행일자 after today; a staged revision has several), effective_date
+        (the earliest) and days_until_effective. If the revision is already the one in force
+        (`current.mst`) but has later stages, the entry has partially_in_force=true and
+        already_effective_dates. With `article`, each revision is compared with the revision
+        promulgated just before it (by 공포일자, 공포번호; never newer against older): has_changes,
+        bounded changes and bounded old/new text (see truncated / *_chars). At most 3 revisions are
+        compared; the rest say so. If the promulgation order is not unambiguous the comparison is
+        skipped and flagged. Use the mst with law_info for the 제개정이유 and 담당 부서.
+
+        Limits: only the version-level 시행일자 is used. An article whose own 시행일 is set differently
+        by the 부칙 (staged enforcement) is not computed here; check it with law_as_of(article=...).
+        Upstream lists a revision only after promulgation, so a bill not yet promulgated never appears.
+        A name that matches no law exactly (or by 약칭) is NOT_FOUND, not a different law.
+
+        Args:
+            law_name: Law name (e.g., "1인 창조기업 육성에 관한 법률")
+            law_id: 법령ID alternative (wins over law_name if both are given)
+            article: Optional article number to check for change
+            article_branch: Article branch number (default 0)
+            oc: Optional OC override
+
+        Returns:
+            as_of (today), current {mst, effective_date}, upcoming [ {mst, effective_date,
+            effective_dates, date, announcement_no, type, status, days_until_effective,
+            partially_in_force?, already_effective_dates?, article_diff?} ], total_upcoming (revisions)
+
+        Examples:
+            >>> upcoming_changes(law_name="1인 창조기업 육성에 관한 법률")
+            >>> upcoming_changes(law_name="119구조ㆍ구급에 관한 법률", article=1)
+        """
+        has_name = bool(law_name and str(law_name).strip())
+        if not has_name and not law_id:
+            raise ValueError("One of 'law_name' or 'law_id' is required")
+        (law_id, _, _) = stringify_id(law_id, None, None)
+        resolved_oc = resolve_oc(override_oc=oc)
+        num = branch = None
+        if article is not None and str(article).strip() != "":
+            num, branch = normalize_article(article, article_branch)
+        name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
+        info = _resolve_law_versions(name, resolved_oc, "JSON", need_history=True, law_id=law_id or "",
+                                     max_pages=UPCOMING_HISTORY_PAGES, exact_retry=True)
+        if info.get("status") == "error":
+            return info
+        warnings = list(info.get("warnings") or [])
+        if has_name and law_id:
+            warnings.append("conflicting_identifiers: law_name과 law_id를 함께 줬습니다. law_id만 사용했습니다.")
+            mismatch, _ = _name_check(name, info)
+            if mismatch:
+                warnings.append(f"name_does_not_match_law_id: law_id {law_id}의 법령은 '{info['law_name']}'이며 요청한 law_name '{name}'과 다릅니다.")
+        elif has_name:
+            name_err, name_warn = _name_check(name, info)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+        today = _today()
+        today_date = datetime.datetime.strptime(today, "%Y%m%d").date()
+        cands = build_candidates(info["rows"])
+        in_force = select_as_of(cands, today)["selected"]
+        # one entry per MST
+        by_mst: dict = {}
+        for c in cands:
+            e = by_mst.setdefault(c["mst"], {"row": c["row"], "dates": []})
+            e["dates"].append(c["effective_date"])
+        # promulgation order of all MSTs (oldest first); ties cannot be ordered
+        order = sorted(by_mst, key=lambda m: _promulgation_key(by_mst[m]["row"]))
+        keys = [_promulgation_key(by_mst[m]["row"]) for m in order]
+        upcoming = []
+        diffs_done = 0
+        budget = [UPCOMING_TEXT_TOTAL]
+        future = sorted((m for m, e in by_mst.items() if any(d > today for d in e["dates"])),
+                        key=lambda m: (min(d for d in by_mst[m]["dates"] if d > today), m))
+        for mst in future:
+            e = by_mst[mst]
+            future_dates = sorted(d for d in e["dates"] if d > today)
+            past_dates = sorted(d for d in e["dates"] if d <= today)
+            rec = revision_record(e["row"])
+            rec["effective_date"] = future_dates[0]
+            rec["effective_dates"] = future_dates
+            rec["days_until_effective"] = (
+                datetime.datetime.strptime(future_dates[0], "%Y%m%d").date() - today_date).days
+            if past_dates or (in_force is not None and in_force["mst"] == mst):
+                rec["partially_in_force"] = True
+                rec["already_effective_dates"] = past_dates
+            if num is not None:
+                idx = order.index(mst)
+                prev_mst = order[idx - 1] if idx > 0 else None
+                if prev_mst is None:
+                    rec["article_diff"] = {"note": "비교할 이전 버전이 없습니다(최초 제정)."}
+                elif keys[idx - 1] == keys[idx]:
+                    rec["article_diff"] = {"skipped": "ambiguous_promulgation_order",
+                                           "note": f"MST {prev_mst}와 {mst}의 공포일자·공포번호가 같아 직전 버전을 정할 수 없어 비교하지 않았습니다."}
+                elif min(by_mst[prev_mst]["dates"]) > min(e["dates"]):
+                    rec["article_diff"] = {"skipped": "inconsistent_order",
+                                           "note": f"MST {prev_mst}는 {mst}보다 먼저 공포됐지만 시행일이 더 늦어 새/옛 버전 순서가 일관되지 않아 비교하지 않았습니다. "
+                                           f"직접 비교하려면 article_amendment_diff(mst_old={prev_mst}, mst_new={mst}, article=…)를 쓰세요."}
+                elif diffs_done >= UPCOMING_DIFF_CAP:
+                    rec["article_diff"] = {"note": f"비교는 시행예정 {UPCOMING_DIFF_CAP}건까지만 합니다."}
+                else:
+                    diffs_done += 1
+                    diff = article_amendment_diff(mst_old=prev_mst, mst_new=mst, article=num,
+                                                  article_branch=branch, oc=oc, type="JSON", ctx=ctx)
+                    if diff.get("status") != "ok":
+                        rec["article_diff"] = {"old_mst": prev_mst, "new_mst": mst, "error": diff}
+                        warnings.append(f"조문 비교 실패({diff.get('error_code')}): MST {prev_mst} vs {mst}")
+                    else:
+                        rec["article_diff"] = _bounded_diff(diff, prev_mst, mst, budget)
+            upcoming.append(rec)
+        out = {
+            "status": "ok",
+            "law_name": info["law_name"], "law_id": info["law_id"], "law_type": info["law_type"],
+            "as_of": today,
+            "current": ({"mst": in_force["mst"], "effective_date": in_force["effective_date"]} if in_force else None),
+            "upcoming": upcoming,
+            "total_upcoming": len(upcoming),
+            "source": "eflaw_search (법령ID filter, nw=1,2,3); 시행일자 > today (Asia/Seoul), one entry per MST",
+        }
+        if num is not None:
+            out["article"] = article_label(num, branch)
+        if not upcoming:
+            out["warning"] = "no_upcoming"
+            out["note"] = "공포됐으나 아직 시행되지 않은 개정이 조회되지 않았습니다(미공포 개정안은 조회되지 않음)."
+        if info.get("same_name_laws"):
+            warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     # ==================== PHASE 9: CHAIN TOOLS & UTILITIES ====================
 
@@ -8261,7 +8611,7 @@ Tool selection priority for unclear queries:
             }
         ]
 
-    logger.info("LexLink server initialized with 68 tools, 9 prompts, and 2 resources")
+    logger.info("LexLink server initialized with 70 tools, 9 prompts, and 2 resources")
     logger.info("Phase 1 & 2 Tools (15):")
     logger.info("  - eflaw_search, law_search, eflaw_service, law_service, eflaw_josub, law_josub")
     logger.info("  - elaw_search, elaw_service, admrul_search, admrul_service")
