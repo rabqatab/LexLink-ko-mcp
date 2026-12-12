@@ -384,7 +384,7 @@ def test_tool_registered_and_docs_point_to_it(as_of):
     assert len(tools) == 68 and "law_as_of" in tools
     for name in ("eflaw_search", "eflaw_service", "eflaw_josub"):
         assert "law_as_of" in tools[name].description
-    assert "law_as_of" in server._mcp_server.instructions
+    assert "law_as_of" in server.instructions
 
 
 def test_truncated_history_is_reported_and_blocks_before_first_claim(as_of, monkeypatch):

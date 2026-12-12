@@ -5,9 +5,11 @@ With ``LEXLINK_ACCEPT_OC_HEADER=true`` a ``tools/call`` whose HTTP request carri
 ``X-LexLink-OC`` header uses that OC for every law.go.kr request made during the call; otherwise
 the server env ``OC`` is used. The tool argument ``oc`` stays ignored in HTTP mode.
 
-The value travels in a contextvar set by the per-call wrapper in ``_helpers`` (the MCP session runs
-handlers in its own tasks, so middleware contextvars do not reach the tools; sync tools run in
-anyio worker threads and ``run_coroutine_sync`` threads, both of which copy the context). The value
+The value travels in a contextvar set by the MCP middleware ``_helpers.LexLinkRequestMiddleware``
+for each ``tools/call``, ``resources/read`` and ``prompts/get`` from the headers of the HTTP request
+that carried that message, in both protocol eras (2025-11-25 sessions and 2026-07-28 sessionless
+requests); ASGI middleware contextvars do not reach the tools. Sync tools run in anyio worker
+threads and ``run_coroutine_sync`` threads, both of which copy the context. The value
 is never put in cache keys, log lines, results or error text: ``client.redact_oc`` masks the
 env OC and the current request OC everywhere.
 """

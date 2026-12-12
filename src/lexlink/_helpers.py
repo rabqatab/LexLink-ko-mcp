@@ -54,8 +54,8 @@ def run_coroutine_sync(coro):
     """Run ``coro`` to completion from sync code and return its result.
 
     Uses ``asyncio.run`` inside a dedicated worker thread, so it works both
-    with and without an already running event loop (FastMCP runs sync tools on
-    its loop; ``run_until_complete`` there raises RuntimeError). Exceptions from
+    with and without an already running event loop (a coroutine on the event
+    loop; ``run_until_complete`` there raises RuntimeError). Exceptions from
     the coroutine propagate to the caller. The caller's contextvars are copied into the
     thread (a plain executor thread starts with an empty context), so the per-call
     upstream request counter still sees the coroutine's requests.
@@ -349,174 +349,133 @@ def slim_limited(func):
     @functools.wraps(func)
     def sync_wrapper(*args, **kwargs):
         return enforce_slim_limit(func(*args, **kwargs), note=note)
-    # FastMCP calls a sync tool function on the event loop; install_threaded_tool_calls() moves it to a worker thread
-    sync_wrapper._lexlink_threaded = True
-    return sync_wrapper
-
-
-_THREADED_CALLS_INSTALLED = False
-
-
-def _record_upstream_calls(count: int) -> None:
-    """Hand the call's upstream request count to the HTTP logger (HTTP requests only)."""
-    try:
-        from mcp.server.lowlevel.server import request_ctx
-        ctx = request_ctx.get()
-        request = getattr(ctx, "request", None)
-        session_id = request.headers.get("mcp-session-id") if request is not None else None
-        upstream_count.record(session_id, ctx.request_id, count)
-    except Exception:  # LookupError outside a request, or no HTTP request (stdio)
-        pass
-
-
-def _request_headers():
-    """Starlette headers of the HTTP request carrying this tools/call (None for stdio)."""
-    try:
-        from mcp.server.lowlevel.server import request_ctx
-        request = getattr(request_ctx.get(), "request", None)
-        return request.headers if request is not None else None
-    except Exception:  # LookupError outside a request
-        return None
-
-
-def _mask_request_oc_in_result(root) -> None:
-    """Mask the caller's own OC literally in the CallToolResult returned to that caller.
-
-    Cached/shared bodies are only masked structurally (``redact_oc(shared=True)``); the literal
-    caller OC is removed here, from this caller's copy only.
-    """
-    from mcp import types
-    if not oc_context.get_request_oc() or not isinstance(root, types.CallToolResult):
-        return
-
-    def mask(obj):
-        if isinstance(obj, str):
-            return redact_oc(obj)
-        if isinstance(obj, dict):
-            return {mask(k): mask(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [mask(v) for v in obj]
-        return obj
-
-    for item in root.content or []:
-        text = getattr(item, "text", None)
-        if isinstance(text, str):
-            item.text = redact_oc(text)
-    if root.structuredContent is not None:
-        root.structuredContent = mask(root.structuredContent)
-
-
-def _wrap_request_oc(server_cls, method_name: str, req_type) -> None:
-    original = getattr(server_cls, method_name)
-
-    def patched(self, *args, **kwargs):
-        decorator = original(self, *args, **kwargs)
-
-        def register(func):
-            registered = decorator(func)
-            inner = self.request_handlers[req_type]
-
-            async def handler(req):
-                token = oc_context.begin_request_oc(_request_headers())
-                try:
-                    return await inner(req)
-                finally:
-                    oc_context.end_request_oc(token)
-
-            self.request_handlers[req_type] = handler
-            return registered
-
-        return register
-
-    setattr(server_cls, method_name, patched)
+    return sync_wrapper  # the SDK runs sync tool functions in a worker thread (anyio.to_thread)
 
 
 UPSTREAM_CALLS_META_KEY = "lexlink/upstream_calls"
+# Requests whose handlers can call resolve_oc (law.go.kr): each gets the OC of its own HTTP request,
+# never one inherited from the request that created the session.
+_OC_METHODS = frozenset({"tools/call", "resources/read", "prompts/get"})
 
 
-def _install_upstream_call_meta() -> None:
-    """Count law.go.kr requests per tools/call and report the count in-band.
+def _mask_oc(obj):
+    """``obj`` with the current secret OCs masked in every string (keys included)."""
+    if isinstance(obj, str):
+        return redact_oc(obj)
+    if isinstance(obj, dict):
+        return {_mask_oc(k): _mask_oc(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_mask_oc(v) for v in obj]
+    return obj
 
-    Wraps the lowlevel server's CallToolRequest handler (registered by ``Server.call_tool``), which
-    builds every CallToolResult including error results. The counter runs around the whole handler,
-    so it sees the tool in anyio worker threads and ``run_coroutine_sync`` (both copy the context;
-    any other thread a tool spawns must do so too). The count goes into ``result._meta`` and, for
-    the HTTP request log, into ``upstream_count`` keyed by (session, JSON-RPC id).
+
+class LexLinkRequestMiddleware:
+    """mcp 2.x ``ServerMiddleware``: per-request OC, upstream call count and OC masking.
+
+    Runs for every inbound request in both protocol eras (2025-11-25 sessions and 2026-07-28
+    stateless requests) and on stdio, in the task that awaits the handler. The SDK runs sync tool
+    functions in ``anyio.to_thread.run_sync``, which copies this task's context, so the OC and the
+    counter contextvars reach the tool (``run_coroutine_sync`` copies them too; any other thread a
+    tool spawns must do so as well).
+
+    - ``tools/call``, ``resources/read``, ``prompts/get``: the ``X-LexLink-OC`` header of the HTTP
+      request carrying this message (``ctx.request.headers``; none on stdio) becomes the request OC
+      (``oc_context``; only with LEXLINK_ACCEPT_OC_HEADER=true).
+    - ``tools/call``: law.go.kr requests are counted around the whole handler (error results
+      included); the count goes into ``result._meta["lexlink/upstream_calls"]`` and, for the HTTP
+      request log, into the per-HTTP-request holder ``raw_logger.LoggingMiddleware`` put in the ASGI
+      scope state (so sessionless requests are counted too). The caller's own OC is masked in the
+      result returned to that caller, and in the message/data of a JSON-RPC error.
     """
-    from mcp import types
-    from mcp.server.lowlevel.server import Server
 
-    original_call_tool = Server.call_tool
-
-    def call_tool(self, *, validate_input: bool = True):
-        register = original_call_tool(self, validate_input=validate_input)
-
-        def decorator(func):
-            registered = register(func)
-            inner = self.request_handlers[types.CallToolRequest]
-
-            async def handler(req):
-                token = start_counter()
-                oc_token = oc_context.begin_request_oc(_request_headers())
-                try:
-                    result = await inner(req)
-                    _mask_request_oc_in_result(getattr(result, "root", None))
-                finally:
-                    oc_context.end_request_oc(oc_token)
-                    count = end_counter(token)
-                    _record_upstream_calls(count)
-                root = getattr(result, "root", None)
-                if isinstance(root, types.CallToolResult):
-                    root.meta = {**(root.meta or {}), UPSTREAM_CALLS_META_KEY: count}
-                return result
-
-            self.request_handlers[types.CallToolRequest] = handler
-            return registered
-
-        return decorator
-
-    Server.call_tool = call_tool
-
-    # resources/read and prompts/get can call resolve_oc too (e.g. lexlink://law/{name}): they get
-    # the OC of their own request, never one inherited from the session-creating request.
-    for method_name, req_type in (("read_resource", types.ReadResourceRequest),
-                                  ("get_prompt", types.GetPromptRequest)):
-        _wrap_request_oc(Server, method_name, req_type)
+    async def __call__(self, ctx, call_next):
+        method = getattr(ctx, "method", None)
+        if method not in _OC_METHODS or getattr(ctx, "request_id", None) is None:
+            return await call_next(ctx)
+        request = getattr(ctx, "request", None)
+        is_call = method == "tools/call"
+        oc_token = oc_context.begin_request_oc(getattr(request, "headers", None))
+        counter = start_counter() if is_call else None
+        count = 0
+        try:
+            try:
+                result = await call_next(ctx)
+            except Exception as exc:
+                masked = _masked_mcp_error(exc)
+                if masked is exc:
+                    raise
+                raise masked from None  # the original message carries the OC
+            if is_call and isinstance(result, dict) and oc_context.get_request_oc():
+                result = _mask_oc(result)
+        finally:
+            if counter is not None:
+                count = end_counter(counter)
+                upstream_count.record(request, ctx.request_id, count)
+            oc_context.end_request_oc(oc_token)
+        if is_call and isinstance(result, dict):
+            meta = result.get("_meta")
+            result["_meta"] = {**(meta if isinstance(meta, dict) else {}), UPSTREAM_CALLS_META_KEY: count}
+        return result
 
 
-def install_threaded_tool_calls() -> None:
-    """Run LexLink's synchronous tool functions in worker threads instead of on the event loop.
+class _OcMaskingLogFilter(logging.Filter):
+    """Mask secret OCs (env OC and the current request OC) in SDK log records.
 
-    The tools use blocking HTTP (``requests``-style client), and FastMCP calls a sync tool
-    function directly on the event loop, so one slow upstream call (건축법 lsDelegated: 3.7 MB, several
-    seconds) froze every other session, even a cache_stats ping, until it returned (measured over
-    Streamable HTTP). Only functions marked by ``slim_limited`` are moved; ``tool.fn`` itself stays
-    a plain sync function. Idempotent.
+    mcp 2.x logs ``str(exc)`` of failed tools/resources and tracebacks of unexpected ones; such
+    text can carry the caller's OC. The record is rendered once here (message and traceback) and
+    masked; the record keeps its level and logger.
     """
-    global _THREADED_CALLS_INSTALLED
-    if _THREADED_CALLS_INSTALLED:
-        return
-    import anyio.to_thread
-    from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 
-    original = FuncMetadata.call_fn_with_arg_validation
-
-    async def call_fn_with_arg_validation(self, fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
-        if not fn_is_async and getattr(fn, "_lexlink_threaded", False):
-            sync_fn = fn
-
-            async def fn(**kwargs):
-                return await anyio.to_thread.run_sync(functools.partial(sync_fn, **kwargs))
-            fn_is_async = True
-
-        return await original(self, fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly)
-
-    FuncMetadata.call_fn_with_arg_validation = call_fn_with_arg_validation
-    _install_upstream_call_meta()
-    _THREADED_CALLS_INSTALLED = True
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if oc_context.secret_ocs():
+                record.msg = redact_oc(record.getMessage())
+                record.args = None
+                if record.exc_info and not record.exc_text:
+                    record.exc_text = logging.Formatter().formatException(record.exc_info)
+                if record.exc_text:
+                    record.exc_text = redact_oc(record.exc_text)
+                if record.stack_info:
+                    record.stack_info = redact_oc(record.stack_info)
+        except Exception:  # never drop or break a log line
+            pass
+        return True
 
 
-install_threaded_tool_calls()
+_OC_LOG_FILTER = _OcMaskingLogFilter()
+
+
+def install_sdk_log_masking() -> None:
+    """Attach the OC-masking filter to every ``mcp`` SDK logger (idempotent).
+
+    Logger filters do not propagate to child loggers, so each one is attached individually; the
+    SDK creates its loggers at import time, and the modules that handle requests are imported by
+    then (``mcp.server.mcpserver`` imports the runner, transports and dispatcher).
+    """
+    import mcp.server.mcpserver  # noqa: F401 - make sure the SDK loggers exist
+    import mcp.server.streamable_http_manager  # noqa: F401
+    import mcp.server.sse  # noqa: F401
+    import mcp.server.stdio  # noqa: F401
+    names = [n for n in list(logging.Logger.manager.loggerDict) if n == "mcp" or n.startswith("mcp.")]
+    for name in names:
+        lg = logging.getLogger(name)
+        if _OC_LOG_FILTER not in lg.filters:
+            lg.addFilter(_OC_LOG_FILTER)
+
+
+def _masked_mcp_error(exc: Exception) -> Exception:
+    """An ``MCPError`` whose message/data still contain a secret OC, rebuilt with them masked.
+
+    Any other exception (and an MCPError without an OC) is returned unchanged.
+    """
+    from mcp.shared.exceptions import MCPError
+    if not isinstance(exc, MCPError):
+        return exc
+    message, data = _mask_oc(exc.message), _mask_oc(exc.data)
+    if message == exc.message and data == exc.data:
+        return exc
+    return MCPError(exc.code, message, data)
+
 
 
 from .params import map_params_to_upstream

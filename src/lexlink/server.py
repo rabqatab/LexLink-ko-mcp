@@ -17,9 +17,8 @@ import threading
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Annotated, Optional, Union
-from urllib.parse import unquote
 
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 from pydantic import Field, StrictInt
 
 from . import __version__
@@ -46,6 +45,7 @@ from .resolver import get_resolver
 from .tool_policy import policy_meta
 from . import guards, prec_extras
 from ._helpers import (
+    LexLinkRequestMiddleware, install_sdk_log_masking,
     TOOL_ANNOTATIONS, stringify_id, handle_tool_error, ToolValidationError,
     slim_response, run_search, run_service, annotate_prec_body_availability,
     extract_order, classify_order, extract_key_factors, extract_legal_terms, compute_text_diff, run_coroutine_sync,
@@ -72,12 +72,14 @@ def _today() -> str:
     return datetime.date.today().strftime("%Y%m%d")
 
 
-def create_server(transport_security=None) -> FastMCP:
+def create_server() -> MCPServer:
     """
     Create and configure the LexLink MCP server.
 
     Returns:
-        Configured FastMCP server instance with registered tools
+        Configured MCPServer instance with registered tools. Transport options
+        (Host/Origin validation, body limit, session timers) belong to the
+        transport: pass them to ``streamable_http_app()`` / ``sse_app()``.
     """
     # Server instructions - automatically provided to all LLM clients
     SERVER_INSTRUCTIONS = """
@@ -249,14 +251,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 - Article format (jo): write the article number as is: 568, "568", "35의5" or "제35조의5". The 6-digit code is also accepted but error-prone: 4-digit article + 2-digit branch ("056800" = 제568조, "003505" = 제35조의5; "000300" is 제3조, NOT 제300조 = "030000"). Prefer the plain number; a wrong 6-digit code is read literally ("005680" = 제56조의80, not 제568조).
 """
 
-    server = FastMCP(
+    install_sdk_log_masking()
+    server = MCPServer(
         "LexLink - Korean Law API",
         instructions=SERVER_INSTRUCTIONS,
-        transport_security=transport_security,
+        version=__version__,
+        # One middleware for both protocol eras: per-request OC, upstream call count, OC masking
+        middleware=[LexLinkRequestMiddleware()],
     )
-    # FastMCP has no version argument; set it on the low-level server so that
-    # `initialize` reports LexLink's own version instead of the mcp library's.
-    server._mcp_server.version = __version__
 
     # Central registration wrapper: every tool result goes through the SLIM_RESPONSE size
     # guard, and every tool is published with its policy metadata (tool_policy.py) as
@@ -535,15 +537,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """Look up a law by name or abbreviation.
 
         Resolution order:
-          1. URL-decode the template value (clients send percent-encoded Korean)
+          1. The template value arrives percent-decoded (mcp 2.x decodes it once; decoding
+             it again here would turn a literal "%41" into "A")
           2. Frequently-used cache (full names + abbreviations, plus names learned
              from eflaw_search/law_search results)
           3. resolver.py seed/learned aliases (자통법 → 자본시장과 금융투자업에 관한 법률)
           4. Live law_search lookup (1 upstream call) when OC is configured
         """
         import json
-        raw_name = name
-        name = unquote(name or "").strip()
+        name = (name or "").strip()
         if not name:
             return json.dumps(
                 {"error": "invalid_name", "message": "Law name is empty. Use lexlink://law/{한글 법령명 또는 약칭}."},
@@ -616,8 +618,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         }
         if resolved != name:
             payload["resolved_as"] = resolved
-        if raw_name != name:
-            payload["decoded_from"] = raw_name
         if lookup_error:
             payload["lookup_error"] = lookup_error
         return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -4796,7 +4796,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     from .citation import extract_article_citations
                     art_num = int(top["article"]) if top["article"].isdigit() else 0
                     if art_num > 0:
-                        # FastMCP already runs a loop; run the coroutine in a worker thread
+                        # a loop may already run in this thread; run the coroutine in a worker thread
                         cit_result = run_coroutine_sync(
                             extract_article_citations(
                                 mst=mst, law_name=top["law_name"],

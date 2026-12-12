@@ -100,7 +100,7 @@ class ResponseCache:
         self._max_entries = max_entries
         self._hits = 0
         self._misses = 0
-        # tool functions run in worker threads (see _helpers.install_threaded_tool_calls)
+        # tool functions run in worker threads (mcp runs sync tools via anyio.to_thread)
         self._lock = threading.RLock()
 
     def get(self, target: str, params: dict) -> Optional[dict]:

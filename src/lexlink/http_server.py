@@ -78,10 +78,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+MCP_PATH = "/mcp"
+# mcp 2.x rejects larger request bodies with 413 (mcp 1.26 had no limit). The default
+# matches mcp-gateway's GATEWAY_MAX_REQUEST_BYTES (8 MiB) so nothing the gateway forwards is
+# refused here; tool-call bodies are a few KB.
+DEFAULT_MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+
+
+def max_request_body_bytes() -> int:
+    """LEXLINK_MAX_REQUEST_BODY_BYTES (default 8 MiB, must be > 0)."""
+    raw = os.getenv("LEXLINK_MAX_REQUEST_BODY_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_REQUEST_BODY_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"LEXLINK_MAX_REQUEST_BODY_BYTES must be an integer, got {raw!r}") from None
+    if value <= 0:
+        raise RuntimeError("LEXLINK_MAX_REQUEST_BODY_BYTES must be > 0")
+    return value
+
 
 def create_app(transport: str = "http", *, clock=time.monotonic):
     """
-    Build the ASGI app: Auth > Logging > RateLimit > SessionBinding > FastMCP.
+    Build the ASGI app: Auth > Logging > RateLimit > SessionBinding > mcp app.
 
     Owns the single create_server() call and the session manager lifespan.
     Raises RuntimeError at startup if authentication is not configured
@@ -105,9 +125,10 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
         clock: monotonic clock for idle-session expiry (tests inject a fake)
 
     Idle sessions (LEXLINK_SESSION_IDLE_TTL_SEC, default 3600, 0 disables) are
-    ended by an internal DELETE sent straight to the inner FastMCP app (no
-    middleware, no auth); the session manager keeps terminated transports in
-    its instance table, so the entry is dropped afterwards (see _release).
+    ended by an internal DELETE sent straight to the inner mcp app (no
+    middleware, no auth). This is the only idle timer: the SDK's own
+    ``session_idle_timeout`` is disabled. 2026-07-28 (sessionless) requests
+    bypass session binding entirely (see http_security.is_modern_request).
     """
     tokens = load_auth_tokens()  # fail closed before anything else
     # mcp logs session ids (INFO/WARNING); keep them out of the logs
@@ -126,25 +147,41 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
             "results (POST /messages returns 202 immediately). Prefer TRANSPORT=http. "
             "See docs/OPERATIONS.md."
         )
-    fastmcp = create_server(transport_security=build_transport_security())
+    security = build_transport_security()
+    mcp = create_server()
+    # sync on purpose: uvicorn --factory calls create_app inside its running loop
     tool_schemas = {
         t.name: set((t.parameters or {}).get("properties", {}))
-        for t in fastmcp._tool_manager.list_tools()
+        for t in mcp._tool_manager.list_tools()
     }
+    mcp_path = MCP_PATH
     if transport == "sse":
-        inner = fastmcp.sse_app()
+        inner = mcp.sse_app(transport_security=security,
+                            max_request_body_size=max_request_body_bytes())
     else:
-        inner = fastmcp.streamable_http_app()
-
-    mcp_path = fastmcp.settings.streamable_http_path
+        # One endpoint for both protocol eras (mcp routes on MCP-Protocol-Version):
+        # 2025-11-25 initialize + Mcp-Session-Id, and 2026-07-28 sessionless requests.
+        # Sessions stay governed by SessionBindingMiddleware (LEXLINK_MAX_SESSIONS,
+        # LEXLINK_SESSION_IDLE_TTL_SEC): the SDK's own idle timer and session cap are off,
+        # so there is exactly one idle timer and one cap.
+        inner = mcp.streamable_http_app(
+            streamable_http_path=mcp_path,
+            transport_security=security,
+            max_request_body_size=max_request_body_bytes(),
+            session_idle_timeout=None,
+            max_sessions=None,
+            stateless_http=False,
+        )
 
     async def _terminate(session_id: str, host: bytes):
         """Internal ASGI DELETE for ``session_id`` straight to the inner app.
 
         Needs only the Host header (transport security) and the session id;
-        DELETE has no Accept/Content-Type requirement and the protocol
-        version header defaults to a supported one in mcp 1.26. Returns the
-        status code; the response is fully consumed.
+        DELETE has no Accept/Content-Type requirement, and without an
+        MCP-Protocol-Version header mcp takes the 2025-era session path and
+        the version defaults to a supported one. Returns the status code; the
+        response is fully consumed. mcp 2.x forgets the session itself once
+        the DELETE terminated it.
         """
         scope = {
             "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
@@ -171,20 +208,10 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
         await asyncio.wait_for(inner(scope, receive, send), timeout=10)
         return result[0] if result else None
 
-    def _release(session_id: str) -> None:
-        # mcp 1.26 keeps a terminated transport in the manager's instance
-        # table forever (its cleanup skips terminated sessions). There is no
-        # public API to drop it, so this single guarded pop is the least
-        # invasive fix; if the attribute is gone it degrades to a no-op and
-        # the binding middleware's expired-id memory still answers 404.
-        instances = getattr(fastmcp.session_manager, "_server_instances", None)
-        if isinstance(instances, dict):
-            instances.pop(session_id, None)
-
     binding = SessionBindingMiddleware(
         None, clock=clock,
         terminate=_terminate if transport != "sse" else None,
-        release=_release if transport != "sse" else None,
+        modern_bypass=transport != "sse",
     )
 
     @asynccontextmanager
@@ -194,7 +221,7 @@ def create_app(transport: str = "http", *, clock=time.monotonic):
             if transport == "sse":
                 yield
             else:
-                async with fastmcp.session_manager.run():
+                async with mcp.session_manager.run():
                     if binding.sweeper_enabled:
                         sweeper = asyncio.create_task(binding.run_sweeper())
                         binding.sweep_task = sweeper
