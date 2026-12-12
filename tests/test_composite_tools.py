@@ -394,7 +394,7 @@ def test_simplify_article_returns_text_and_withholds_the_glossary(server):
 def test_simplify_article_description_says_text_is_not_simplified_and_no_glossary(server):
     tool = server._tool_manager.get_tool("simplify_article")
     assert "NOT simplified" in tool.description and "NO term glossary" in tool.description or "no term glossary" in tool.description.lower()
-    assert "NOT simplified" in server._mcp_server.instructions
+    assert "NOT simplified" in server.instructions
 
 
 @pytest.mark.unit

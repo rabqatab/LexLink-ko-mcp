@@ -115,7 +115,16 @@ async def test_not_found_message_shows_decoded_name(server):
     assert out["query"] == "존재하지않는법"
     assert "존재하지않는법" in out["message"]
     assert "%" not in out["message"]
-    assert out["decoded_from"] == encoded
+    # mcp 2.x percent-decodes template values before the handler runs, so the handler never
+    # sees the encoded form (no "decoded_from"); decoding is done exactly once
+    assert "decoded_from" not in out
+
+
+@pytest.mark.anyio
+async def test_template_value_is_decoded_exactly_once(server):
+    # "%2541" is the encoding of the literal text "%41"; a second decode would give "A"
+    out = await _read(server, "lexlink://law/" + quote("없는법%41"))
+    assert out["query"] == "없는법%41"
 
 
 @pytest.mark.anyio
@@ -142,10 +151,8 @@ def test_version_matches_pyproject():
 
 
 def test_server_reports_lexlink_version(server):
-    assert server._mcp_server.version == lexlink.__version__
-    opts = server._mcp_server.create_initialization_options()
-    assert opts.server_version == lexlink.__version__
-    assert opts.server_version != "1.26.0"
+    assert server.version == lexlink.__version__
+    assert server.version not in ("1.26.0", "2.3.0")
 
 
 @pytest.mark.anyio

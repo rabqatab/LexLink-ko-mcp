@@ -347,7 +347,7 @@ def test_policy_meta_still_on_every_tool(call):
         assert t.meta and META_KEY in t.meta, t.name
     names = {t.name for t in tools}
     assert {"prec_service", "detc_service", "expc_service", "decc_service", "law_service", "eflaw_service"} <= names
-    props = {t.name: t.inputSchema["properties"] for t in tools}
+    props = {t.name: t.input_schema["properties"] for t in tools}
     for n in ("prec_service", "detc_service", "expc_service", "decc_service", "law_service", "eflaw_service"):
         assert {"sections", "offset", "max_chars"} <= set(props[n])
 

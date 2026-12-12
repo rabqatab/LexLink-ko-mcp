@@ -227,10 +227,36 @@ def test_caller_oc_that_looks_like_a_json_key_does_not_poison_the_shared_cache(m
         _, text_a = _call(c, h, "law_search", {"query": "민법"}, "totalCnt")
         n = len(seen)
         _, text_b = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=11)
-        assert len(seen) == n  # B was served from the shared cache
+        # A's OC occurs literally in A's body, so that body was not put in the shared cache
+        assert len(seen) == n + 1
         assert "totalCnt" in text_b and "법령명한글" in text_b  # intact for everyone else
+        _, text_c = _call(c, h, "law_search", {"query": "민법"}, HDR_OC, rid=12)
+        assert len(seen) == n + 1  # B's body (no literal OC) is shared as before
+        assert "totalCnt" in text_c
     assert "totalCnt" not in text_a  # the caller's own OC is masked in its own copy
     assert "***" in text_a
+
+
+def test_cached_body_never_carries_another_callers_oc_in_free_text(monkeypatch, app_env):
+    """alice's OC echoed by the upstream in free text (not an OC= field) must never reach bob
+    through the shared response cache."""
+    seen, mode, tmp = app_env
+    _flag(monkeypatch)
+    mode["echo_free_text"] = True
+    with TestClient(http_server.create_app()) as c:
+        h = _session(c)
+        _, alice = _call(c, h, "law_search", {"query": "민법"}, HDR_OC)
+        assert "echo" in alice and HDR_OC not in alice  # masked in alice's own copy
+        mode["echo_free_text"] = False
+        n = len(seen)
+        _, bob = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=11)
+        assert HDR_OC not in bob and "echo" not in bob
+        assert len(seen) == n + 1  # bob went upstream: alice's body had not been cached
+        _, bob2 = _call(c, h, "law_search", {"query": "민법"}, HDR_OC2, rid=12)
+        assert len(seen) == n + 1 and HDR_OC not in bob2  # bob's clean body is cached
+    from lexlink.cache import get_cache
+    assert HDR_OC not in repr(get_cache()._cache)
+    assert HDR_OC not in _logs(tmp)
 
 
 def test_header_oc_echoed_in_free_text_is_masked_in_result_and_logs(monkeypatch, app_env):
@@ -271,7 +297,7 @@ def test_duplicate_headers_are_invalid_in_tool_path_and_logger(monkeypatch, app_
         assert "VALIDATION_ERROR" in text
     assert seen == []
     log = _logs(tmp)
-    assert HDR_OC not in log and HDR_OC2 not in log and '"oc_source": "server"' in log
+    assert HDR_OC not in log and HDR_OC2 not in log and '"oc_source": "invalid"' in log
 
 
 def _read_resource(c, h, name, oc=None, rid=50):
@@ -295,3 +321,41 @@ def test_resource_read_uses_its_own_request_oc_not_the_session_creators(monkeypa
         seen.clear()
         _call(c, h, "law_search", {"query": "형법"}, rid=53)
         assert {o for _, o in seen} == {ENV_OC}
+
+
+@pytest.mark.parametrize("tool", ["law_search", "eflaw_search"])
+def test_learned_law_names_never_carry_another_callers_oc(monkeypatch, app_env, tool):
+    """alice's OC echoed by the upstream in 법령명한글 must not be learned into the process-global
+    law-name cache (lexlink://laws/frequently-used) or the resolver aliases bob reads."""
+    from lexlink.resolver import get_resolver
+    seen, mode, tmp = app_env
+    _flag(monkeypatch)
+    mode["echo_free_text"] = True
+    with TestClient(http_server.create_app()) as c:
+        alice = _session(c)
+        _, text = _call(c, alice, tool, {"query": "민법"}, HDR_OC)
+        assert "echo" in text and HDR_OC not in text
+        mode["echo_free_text"] = False
+        bob = _session(c)
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 60, "method": "resources/read",
+                                 "params": {"uri": "lexlink://laws/frequently-used"}},
+                   headers={**bob, "X-LexLink-OC": HDR_OC2})
+        assert r.status_code == 200 and "민법" in r.text
+        assert HDR_OC not in r.text and "echo" not in r.text
+        assert HDR_OC not in _read_resource(c, bob, "민법 echo", oc=HDR_OC2, rid=61)
+    res = get_resolver()
+    assert HDR_OC not in repr(res._aliases) and HDR_OC not in repr(res._name_to_id)
+    assert HDR_OC not in _logs(tmp)
+
+
+def test_contains_secret_oc(monkeypatch):
+    from lexlink import oc_context
+    monkeypatch.setenv("OC", ENV_OC)
+    monkeypatch.setenv("LEXLINK_ACCEPT_OC_HEADER", "true")
+    assert oc_context.contains_secret_oc(f"x {ENV_OC}") and not oc_context.contains_secret_oc("민법", None)
+    token = oc_context.begin_request_oc({oc_context.OC_HEADER: HDR_OC})
+    try:
+        assert oc_context.contains_secret_oc({"a": [f"{HDR_OC}"]})
+        assert not oc_context.contains_secret_oc({"a": ["민법"]})
+    finally:
+        oc_context.end_request_oc(token)

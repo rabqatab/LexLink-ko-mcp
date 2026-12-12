@@ -356,7 +356,7 @@ def test_documentation_examples_are_real_and_unambiguous():
     server = server_mod.create_server()
     doc = server._tool_manager.get_tool("article_citation").fn.__doc__
     assert "제37조의2" not in doc
-    instructions = server._mcp_server.instructions
+    instructions = server.instructions
     assert "제300조" in instructions and "030000" in instructions
 
 

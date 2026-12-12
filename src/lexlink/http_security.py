@@ -5,7 +5,7 @@ Provides:
     - BearerAuthMiddleware: constant-time bearer token check (fail closed)
     - RateLimitMiddleware: per-token concurrency + sliding-window limits
     - SessionBindingMiddleware: MCP session id -> token binding (Streamable HTTP + SSE)
-    - build_transport_security(): Host/Origin validation settings for FastMCP
+    - build_transport_security(): Host/Origin validation settings for the mcp transport
     - resolve_client_ip(): X-Forwarded-For handling for trusted proxies
 
 All middlewares only act on ``scope["type"] == "http"``; lifespan is passed
@@ -137,7 +137,7 @@ def load_auth_tokens() -> Optional[list[str]]:
 def build_transport_security():
     """TransportSecuritySettings from LEXLINK_ALLOWED_HOSTS/ORIGINS, or None.
 
-    None leaves FastMCP's default (DNS-rebinding protection for localhost only).
+    None leaves the mcp default (DNS-rebinding protection for localhost only).
     Protection is never disabled.
     """
     hosts = _csv_env("LEXLINK_ALLOWED_HOSTS")
@@ -148,7 +148,7 @@ def build_transport_security():
         )
     if not hosts:
         logger.warning(
-            "LEXLINK_ALLOWED_HOSTS is not set: FastMCP's default only accepts "
+            "LEXLINK_ALLOWED_HOSTS is not set: the mcp default only accepts "
             "localhost Host headers, so requests via a public domain will be "
             "rejected (421). Set LEXLINK_ALLOWED_HOSTS to your public host(s)."
         )
@@ -327,13 +327,42 @@ class RateLimitMiddleware:
 # Session binding
 # ---------------------------------------------------------------------------
 
-# Byte-identical to what mcp's StreamableHTTPSessionManager sends for an
-# unknown session id (404, application/json), so a foreign id is
-# indistinguishable from a non-existent one.
-_SDK_NOT_FOUND = (
-    b'{"jsonrpc":"2.0","id":"server-error",'
-    b'"error":{"code":-32600,"message":"Session not found"}}'
-)
+# mcp's StreamableHTTPSessionManager answers an unknown session id with 404 and a
+# JSON-RPC error body (2.3: ``{"jsonrpc":"2.0","id":null,"error":{"code":-32600,
+# "message":"Session not found"}}``). It is recognised by content (``_is_sdk_not_found``),
+# not by bytes, so an SDK change in id, key order or spacing still gets the actionable
+# body below.
+_SDK_NOT_FOUND_MESSAGE = "Session not found"
+
+
+def _is_sdk_not_found(body: bytes) -> bool:
+    """True for the SDK's JSON-RPC "Session not found" error body (any id, any layout)."""
+    if not body or len(body) > 4096:
+        return False
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    return (isinstance(error, dict) and data.get("jsonrpc") == "2.0" and "result" not in data
+            and error.get("message") == _SDK_NOT_FOUND_MESSAGE)
+
+
+MCP_PROTOCOL_VERSION_HEADER = b"mcp-protocol-version"
+
+
+def is_modern_request(scope: dict) -> bool:
+    """True when mcp routes this Streamable HTTP request to its 2026-07-28 (sessionless) path.
+
+    Mirrors ``StreamableHTTPSessionManager._handle_request`` exactly: the first
+    ``MCP-Protocol-Version`` header, when present and not one of the initialize-handshake
+    versions (2024-11-05 .. 2025-11-25), sends the request to the modern single-exchange path,
+    which never creates, reads or ends a session (an ``Mcp-Session-Id`` header is ignored there).
+    Unknown values go there too: the SDK rejects them with a structured error.
+    """
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+    pv = _header(scope, MCP_PROTOCOL_VERSION_HEADER)
+    return pv is not None and pv.decode("latin-1") not in HANDSHAKE_PROTOCOL_VERSIONS
 # What we send instead (status stays 404): a machine-readable marker plus a
 # short English + Korean instruction, so clients can re-initialize on their own.
 _STREAMABLE_NOT_FOUND = json.dumps({
@@ -439,8 +468,12 @@ class SessionBindingMiddleware:
 
     def __init__(self, app, max_sessions: Optional[int] = None,
                  idle_ttl: Optional[float] = None, clock=time.monotonic,
-                 terminate=None, release=None):
+                 terminate=None, release=None, modern_bypass: bool = False):
         self.app = app
+        # Streamable HTTP on mcp 2.x only: 2026-07-28 requests are sessionless (see
+        # is_modern_request) and pass straight through. Never enable it for SSE, where
+        # the header means nothing to mcp and binding must stay enforced.
+        self.modern_bypass = modern_bypass
         self.max_sessions = (
             _int_env("LEXLINK_MAX_SESSIONS", 10000) if max_sessions is None else max_sessions
         )
@@ -554,6 +587,17 @@ class SessionBindingMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if self.modern_bypass and is_modern_request(scope):
+            # 2026-07-28: no session to create, bind, reserve, expire or look up
+            # (no 503 at the cap, no session 404). Auth, logging and rate limits
+            # still apply in the outer middlewares. mcp ignores Mcp-Session-Id on
+            # this path; it is removed anyway, so that no SDK version can ever
+            # route an unchecked id to another token's session.
+            headers = scope.get("headers", [])
+            if any(k == b"mcp-session-id" for k, _ in headers):
+                scope = {**scope, "headers": [(k, v) for k, v in headers if k != b"mcp-session-id"]}
+            await self.app(scope, receive, send)
+            return
         token_id = scope.get("state", {}).get("token_id", NO_AUTH_TOKEN_ID)
         method = scope.get("method")
         sse_messages = _is_sse_messages(scope)
@@ -646,8 +690,8 @@ class SessionBindingMiddleware:
             if held_404:
                 # SDK "Session not found" 404: swap in the actionable body
                 start = held_404.pop()
-                if message["type"] == "http.response.body" and message.get("body") == _SDK_NOT_FOUND \
-                        and not message.get("more_body"):
+                if message["type"] == "http.response.body" and not message.get("more_body") \
+                        and _is_sdk_not_found(message.get("body", b"")):
                     hdrs = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
                     hdrs.append((b"content-length", str(len(_STREAMABLE_NOT_FOUND)).encode()))
                     await send({**start, "headers": hdrs})

@@ -5,9 +5,11 @@ With ``LEXLINK_ACCEPT_OC_HEADER=true`` a ``tools/call`` whose HTTP request carri
 ``X-LexLink-OC`` header uses that OC for every law.go.kr request made during the call; otherwise
 the server env ``OC`` is used. The tool argument ``oc`` stays ignored in HTTP mode.
 
-The value travels in a contextvar set by the per-call wrapper in ``_helpers`` (the MCP session runs
-handlers in its own tasks, so middleware contextvars do not reach the tools; sync tools run in
-anyio worker threads and ``run_coroutine_sync`` threads, both of which copy the context). The value
+The value travels in a contextvar set by the MCP middleware ``_helpers.LexLinkRequestMiddleware``
+for each ``tools/call``, ``resources/read`` and ``prompts/get`` from the headers of the HTTP request
+that carried that message, in both protocol eras (2025-11-25 sessions and 2026-07-28 sessionless
+requests); ASGI middleware contextvars do not reach the tools. Sync tools run in anyio worker
+threads and ``run_coroutine_sync`` threads, both of which copy the context. The value
 is never put in cache keys, log lines, results or error text: ``client.redact_oc`` masks the
 env OC and the current request OC everywhere.
 """
@@ -87,3 +89,29 @@ def secret_ocs() -> list[str]:
         if v and v not in out:
             out.append(v)
     return out
+
+
+def contains_secret_oc(*values: Any) -> bool:
+    """True when the server env OC or the current request OC occurs literally in any of
+    ``values`` (strings, or dicts/lists checked through their JSON form).
+
+    Used before learning into process-global stores (law-name cache, resolver aliases) that are
+    shared by every caller: such a row is simply not learned.
+    """
+    secrets = secret_ocs()
+    if not secrets:
+        return False
+    import json
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                return True  # cannot check: do not learn
+        if any(oc in text for oc in secrets):
+            return True
+    return False
