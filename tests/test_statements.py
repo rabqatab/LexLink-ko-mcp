@@ -319,11 +319,60 @@ def test_slim_cut_of_a_brief_names_the_full_body():
     assert t.startswith("판례내용 34,834자 중 brief 5,252자, 그중 3,546자만 남음(SLIM_RESPONSE")
 
 
-def test_slim_cut_of_a_page_warns_about_next_offset():
+def test_slim_drop_of_whole_units_on_a_page_warns_about_next_offset():
+    # safety net (#84 review): paging fits pages to the guard, but if the guard still drops whole
+    # items that next_offset counts past, the statement says so
     from lexlink.statements import NEXT_OFFSET_WARNING, _size_tail
     t = _size_tail({"next_offset": 57}, "조문 본문", {"max_chars": 20000},
                    ["raw_content.법령.조문.조문단위: 40건 중 12건만 표시"])
     assert t.startswith("조문단위 40건 중 12건만 남음(") and t.endswith(NEXT_OFFSET_WARNING)
+    toc = _size_tail({"next_offset": 300, "toc_total": 900, "lexlink_toc": ["a"] * 12, "truncated": True},
+                     "조문 본문", {"offset": 200}, ["lexlink_toc: 100건 중 12건만 표시"])
+    assert "다른 필드(lexlink_toc)" in toc and toc.endswith(NEXT_OFFSET_WARNING)
+    last = _size_tail({}, "조문 본문", {"offset": 57}, ["raw_content.법령.조문.조문단위: 40건 중 12건만 표시"])
+    assert NEXT_OFFSET_WARNING not in last
+
+
+def test_toc_page_statement_names_toc_entries_and_other_fields_skip_indexes():
+    from lexlink.statements import _size_tail
+    t = _size_tail({"next_offset": 300, "toc_total": 1337, "lexlink_toc": ["a"] * 100, "truncated": True,
+                    "full_body_chars": 500000}, "조문 본문", {"offset": 200, "sections": "brief"})
+    assert t == "목차만(조문 1,337개 중 201~300번째, 다음 offset=300; 조문 본문 500,000자 제외)"
+    o = _size_tail({}, "판례내용", {}, ["raw_content.X.참조.0: 900자 중 300자만 표시"])
+    assert "다른 필드(참조)" in o
+
+
+def test_own_statement_after_slim_cut_drops_counts_and_warns_on_skip():
+    from lexlink.statements import ARTICLE_CUT_NOTE, NEXT_OFFSET_WARNING, amend_own_statement
+    st = "합성법 제9조(정의), 2026-12-09 시행, 항 31개, 호 41개, 목 2개, 삭제 1개"
+    res = {"statement": st, "lexlink_toc": ["x"] * 10, "next_offset": 10, "raw_content": "{}"}
+    out = dict(res, lexlink_toc=["x"] * 4, truncated=True)
+    got = amend_own_statement(res, out, ["article.paragraphs: 31건 중 15건만 표시",
+                                         "lexlink_toc: 10건 중 4건만 표시"], 20000)
+    assert "항 31개" not in got["statement"] and ARTICLE_CUT_NOTE in got["statement"]
+    assert got["statement"].endswith(NEXT_OFFSET_WARNING) and list(got) == list(out)
+    only_article = amend_own_statement({**res, "next_offset": None}, out, ["article.paragraphs: 31건 중 15건만 표시"], 20000)
+    assert only_article["statement"] == ("합성법 제9조(정의), 2026-12-09 시행, " + ARTICLE_CUT_NOTE
+                                         + ". 전부 받으려면 law_josub/eflaw_josub에 jo와 hang을 주어 항 단위로 조회(한 항도 크면 ho까지)")
+    # the jo article's own text cut is not a skip of the TOC page
+    jo_only = amend_own_statement(res, out, ["raw_content.법령.조문.조문단위.항: 31건 중 14건만 표시"], 20000)
+    assert NEXT_OFFSET_WARNING not in jo_only["statement"] and ARTICLE_CUT_NOTE in jo_only["statement"]
+    untouched = amend_own_statement(res, out, ["raw_content.법령.기본정보.x: 900자 중 300자만 표시"], 20000)
+    assert untouched is out
+
+
+def test_slim_text_cut_on_a_page_still_warns_about_next_offset():
+    # the one case that can still skip: text cut inside the single item a page cannot shrink below
+    from lexlink.statements import NEXT_OFFSET_WARNING, _size_tail
+    t = _size_tail({"next_offset": 58}, "조문 본문", {"offset": 57, "max_chars": 1000},
+                   ["raw_content.법령.조문.조문단위.0.조문내용: 30000자 중 6000자만 표시"])
+    assert t.startswith("조문단위 안 조문내용 30,000자 중 6,000자만 남음(") and t.endswith(NEXT_OFFSET_WARNING)
+    t = _size_tail({"next_offset": 5000}, "판례내용", {"max_chars": 5000},
+                   ["raw_content.PrecService.판례내용: 5000자 중 3000자만 표시"])
+    assert t.endswith(NEXT_OFFSET_WARNING)
+    last = _size_tail({}, "조문 본문", {"offset": 57, "max_chars": 1000},
+                      ["raw_content.법령.조문.조문단위.0.조문내용: 30000자 중 6000자만 표시"])
+    assert NEXT_OFFSET_WARNING not in last   # no next page, nothing to skip
 
 
 def test_shortening_cuts_at_a_clause_and_keeps_the_slim_warning():
@@ -340,3 +389,37 @@ def test_shortening_cuts_at_a_clause_and_keeps_the_slim_warning():
     assert "[SLIM_RESPONSE로 잘림]" in out["statement"]
     head = out["statement"].split("…")[0]
     assert st.startswith(head) and st[len(head)] in " "  # cut right after a boundary
+
+
+def test_own_statement_keeps_the_skip_warning_whenever_a_variant_with_it_fits():
+    # #84 review 3: near the limit a shorter statement with the warning beats a longer one without it
+    from lexlink._helpers import _json_size
+    from lexlink.statements import NEXT_OFFSET_WARNING, amend_own_statement
+    st = "합성법 제9조(정의), 2026-12-09 시행, 항 31개, 호 5개, 목 2개"
+    cuts = ["article.paragraphs: 31건 중 11건만 표시", "lexlink_toc: 300건 중 280건만 표시"]
+    seen_short_with_warning = False
+    for pad in range(19500, 19900, 4):
+        out = {"status": "ok", "raw_content": "x" * pad, "statement": st, "article": {}, "truncated": True}
+        if _json_size(out) > 20000:
+            break
+        got = amend_own_statement({**out, "lexlink_toc": [], "next_offset": 5}, out, cuts, 20000)
+        assert _json_size(got) <= 20000 and "항 31개" not in got["statement"]
+        warn_fits = _json_size(dict(out, statement=NEXT_OFFSET_WARNING)) <= 20000
+        assert (NEXT_OFFSET_WARNING in got["statement"]) == warn_fits
+        seen_short_with_warning |= got["statement"] in (
+            "합성법 제9조(정의), 2026-12-09 시행, SLIM_RESPONSE로 잘림. " + NEXT_OFFSET_WARNING,
+            "합성법 제9조(정의). " + NEXT_OFFSET_WARNING, NEXT_OFFSET_WARNING)
+    assert seen_short_with_warning
+
+
+def test_unit_hint_follows_the_deepest_cut_unit_and_skips_hang_without_numbered_hang():
+    import json as _j
+    from lexlink.statements import unit_hint
+    numbered = {"raw_content": _j.dumps({"법령": {"조문": {"조문단위": {"조문번호": "449", "항": [{"항번호": "①"}]}}}})}
+    plain = {"raw_content": _j.dumps({"법령": {"조문": {"조문단위": {"조문번호": "840", "항": {"호": [{"호번호": "1."}]}}}}})}
+    assert "jo와 hang을 주어 항 단위" in unit_hint(numbered, ["raw_content.법령.조문.조문단위.항: 6건 중 1건만 표시"])
+    assert "jo, hang, ho를 주어 호 단위" in unit_hint(numbered, ["raw_content.법령.조문.조문단위.항.호: 83건 중 37건만 표시"])
+    assert "jo, hang, ho, mok를 주어 목 단위" in unit_hint(numbered, ["article.paragraphs.0.items.3.subitems: 9건 중 2건만 표시"])
+    h = unit_hint(plain, ["raw_content.법령.조문.조문단위.항.호: 20건 중 5건만 표시"])
+    assert "jo와 ho를 주어 호 단위" in h and "hang" not in h
+    assert "SLIM_RESPONSE 없이" in unit_hint(plain, ["raw_content.법령.조문.조문단위.조문내용: 30000자 중 6000자만 표시"])

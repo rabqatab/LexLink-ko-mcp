@@ -1044,7 +1044,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         response = run_service(get_client=_get_client, target="eflaw",
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
-                               has_jo=bool(jo))
+                               has_jo=bool(jo), slim_finish=lambda r: _attach_article_struct(
+                                   r, type, jo, mst=(None if id else mst), ef_yd=ef_yd))
         result = _check_article_present_suggest(
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
@@ -1137,7 +1138,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         response = run_service(get_client=_get_client, target="law",
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
-                               has_jo=bool(jo))
+                               has_jo=bool(jo), slim_finish=lambda r: _attach_article_struct(
+                                   r, type, jo, mst=(None if id else mst)))
         result = _check_article_present_suggest(
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],

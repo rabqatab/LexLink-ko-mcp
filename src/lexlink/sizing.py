@@ -600,10 +600,10 @@ def toc_entry(unit: dict) -> str:
     return content or label
 
 
-def law_toc(raw: Any, offset: Optional[int], max_chars: Optional[int]) -> Optional[dict]:
+def law_toc(raw: Any, offset: Optional[int], max_chars: Optional[int], stop: Optional[int] = None) -> Optional[dict]:
     """Paged TOC fields (lexlink_toc: list of strings, toc_total, next_offset) of a full law payload.
     A page's serialized list (``json.dumps(..., ensure_ascii=False)``) stays within ``max_chars``
-    (at least one entry)."""
+    (at least one entry); ``stop`` (entry index) ends the page earlier."""
     from ._helpers import ToolValidationError
     data = _parse_json(raw)
     holder = law_units_holder(data) if data is not None else None
@@ -618,7 +618,7 @@ def law_toc(raw: Any, offset: Optional[int], max_chars: Optional[int]) -> Option
             hints=[f"offset은 0 이상 {len(entries) - 1} 이하여야 합니다. 이전 응답의 next_offset을 사용하세요"],
         )
     page, used, i = [], 2, start   # the brackets
-    while i < len(entries):
+    while i < len(entries) and (stop is None or i < stop or not page):
         cost = len(json.dumps(entries[i], ensure_ascii=False)) + (2 if page else 0)
         if page and used + cost > limit:
             break
@@ -650,7 +650,7 @@ def _toc_detail(toc: dict) -> Optional[dict]:
 
 
 def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], with_article: bool = False,
-              toc_source_raw: Optional[str] = None) -> dict:
+              toc_source_raw: Optional[str] = None, finish=None) -> dict:
     """TOC brief of a full law response (``with_article``: keep the response's own body and take
     the TOC from ``toc_source_raw``, the whole-law payload)."""
     raw = response.get("raw_content")
@@ -659,6 +659,17 @@ def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], w
     toc = law_toc(source, offset, max_chars)
     if data is None or toc is None:
         return dict(response)
+    start = offset or 0
+    first_end = start + len(toc["lexlink_toc"])
+
+    def build(end: int) -> dict:  # under SLIM_RESPONSE the TOC page shrinks until the guard keeps it whole
+        page = toc if end == first_end else law_toc(source, offset, max_chars, stop=end)
+        return _brief_law_page(response, raw, source, page, with_article)
+    return _slim_fit(build, lambda r: r.get("lexlink_toc"), start, first_end, finish)[1]
+
+
+def _brief_law_page(response: dict, raw: Any, source: Any, toc: dict, with_article: bool) -> dict:
+    data = _parse_json(raw)
     toc_detail = _toc_detail(toc)
     out = dict(response)
     src_data = _parse_json(source)
@@ -703,12 +714,53 @@ def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], w
     return out
 
 
-def page_law(response: dict, offset: Optional[int], max_chars: Optional[int]) -> dict:
+def _slim_list_kept(result: dict, locate, page: list) -> int:
+    """How many leading items of ``page`` survive SLIM_RESPONSE unchanged in ``result``
+    (``locate(result)`` returns the list as the guard leaves it)."""
+    from ._helpers import enforce_slim_limit
+    slimmed = enforce_slim_limit(result)
+    if slimmed is result:
+        return len(page)
+    got = locate(slimmed) or []
+    kept = 0
+    while kept < min(len(got), len(page)) and got[kept] == page[kept]:
+        kept += 1
+    return kept
+
+
+def _slim_fit(build, locate, start: int, end: int, finish=None) -> tuple:
+    """(end, result): under SLIM_RESPONSE shrink the item range [start, end) until the size guard
+    keeps every item of the page whole, so ``next_offset`` = end never skips an item. A single
+    item is never split further (the guard may still cut it). Without SLIM: ``build(end)`` as is.
+    ``finish(result)``: the fields the tool adds afterwards; the guard is tried on that final shape."""
+    from ._helpers import slim_enabled
+    out = build(end)
+    if not slim_enabled():
+        return end, out
+    while end - start > 1:
+        final = finish(out) if finish else out
+        page = locate(final) or []
+        kept = _slim_list_kept(final, locate, page)
+        if kept >= len(page):
+            break
+        end = start + max(1, min(kept, end - start - 1))
+        out = build(end)
+    return end, out
+
+
+def _raw_units(result: dict) -> Optional[list]:
+    data = _parse_json(result.get("raw_content")) if isinstance(result, dict) else None
+    holder = law_units_holder(data) if data is not None else None
+    return _units(holder) if holder is not None else None
+
+
+def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None) -> dict:
     """One page of 조문단위 (whole units that fit in ``max_chars``), upstream structure kept.
 
     The non-article keys (부칙, 별표 ...) go on the first page only, and only when they fit the
     budget together with at least one article; otherwise they are left out and a ``truncated_detail``
-    entry says they come only with ``sections="full"`` without paging.
+    entry says they come only with ``sections="full"`` without paging. Under SLIM_RESPONSE the page
+    also holds only as many units as the size guard keeps whole, so ``next_offset`` never skips one.
     """
     from ._helpers import ToolValidationError
     data = _parse_json(response.get("raw_content"))
@@ -730,38 +782,43 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int]) ->
     first_cost = len(article_unit_text(units[start])) if units else 0
     include_extra = bool(extra_keys) and start == 0 and extra_chars + first_cost <= limit
     budget = limit - (extra_chars if include_extra else 0)
-    page, used, i = [], 0, start
+    used, i = 0, start
     while i < len(units):
         cost = len(article_unit_text(units[i]))
-        if page and used + cost > budget:
+        if i > start and used + cost > budget:
             break
-        page.append(units[i])
         used += cost
         i += 1
-    holder["조문단위"] = page
     if not include_extra:
         for k in extra_keys:
             del parent[k]
-    out = dict(response)
-    out["raw_content"] = _dump(data)
     src = _parse_json(response["raw_content"])
-    out["full_chars"] = count_text_chars(src)
-    out["full_body_chars"] = total_chars
-    if i < len(units):
-        out["next_offset"] = i
+    full_chars = count_text_chars(src)
     dropped_first = bool(extra_keys) and start == 0 and not include_extra
-    if start > 0 or i < len(units) or dropped_first:
-        out["truncated"] = True
-        out["truncated_fields"] = [f"조문단위: {len(units)}개 중 {start + 1}~{i}번째({used}자)만 표시"]
-        out["truncated_note"] = (
-            f"조문단위 {start + 1}~{i}번째 쪽입니다. "
-            + (f"이어 받기: offset={i}. " if i < len(units) else "마지막 쪽입니다. ")
-            + 'offset/max_chars 없이 sections="full"이면 전체를 한 번에 받습니다.'
-        )
-        out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
-        if dropped_first:
-            out["truncated_detail"].append({
-                "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,
-                "note": '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'})
-            out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
-    return out
+
+    def build(end: int) -> dict:
+        holder["조문단위"] = units[start:end]
+        used = sum(len(article_unit_text(u)) for u in units[start:end])
+        out = dict(response)
+        out["raw_content"] = _dump(data)
+        out["full_chars"] = full_chars
+        out["full_body_chars"] = total_chars
+        if end < len(units):
+            out["next_offset"] = end
+        if start > 0 or end < len(units) or dropped_first:
+            out["truncated"] = True
+            out["truncated_fields"] = [f"조문단위: {len(units)}개 중 {start + 1}~{end}번째({used}자)만 표시"]
+            out["truncated_note"] = (
+                f"조문단위 {start + 1}~{end}번째 쪽입니다. "
+                + (f"이어 받기: offset={end}. " if end < len(units) else "마지막 쪽입니다. ")
+                + 'offset/max_chars 없이 sections="full"이면 전체를 한 번에 받습니다.'
+            )
+            out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
+            if dropped_first:
+                out["truncated_detail"].append({
+                    "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,
+                    "note": '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'})
+                out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
+        return out
+
+    return _slim_fit(build, _raw_units, start, i, finish)[1]
