@@ -650,7 +650,7 @@ def _toc_detail(toc: dict) -> Optional[dict]:
 
 
 def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], with_article: bool = False,
-              toc_source_raw: Optional[str] = None) -> dict:
+              toc_source_raw: Optional[str] = None, finish=None) -> dict:
     """TOC brief of a full law response (``with_article``: keep the response's own body and take
     the TOC from ``toc_source_raw``, the whole-law payload)."""
     raw = response.get("raw_content")
@@ -665,7 +665,7 @@ def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], w
     def build(end: int) -> dict:  # under SLIM_RESPONSE the TOC page shrinks until the guard keeps it whole
         page = toc if end == first_end else law_toc(source, offset, max_chars, stop=end)
         return _brief_law_page(response, raw, source, page, with_article)
-    return _slim_fit(build, lambda r: r.get("lexlink_toc"), start, first_end)[1]
+    return _slim_fit(build, lambda r: r.get("lexlink_toc"), start, first_end, finish)[1]
 
 
 def _brief_law_page(response: dict, raw: Any, source: Any, toc: dict, with_article: bool) -> dict:
@@ -728,17 +728,19 @@ def _slim_list_kept(result: dict, locate, page: list) -> int:
     return kept
 
 
-def _slim_fit(build, locate, start: int, end: int) -> tuple:
+def _slim_fit(build, locate, start: int, end: int, finish=None) -> tuple:
     """(end, result): under SLIM_RESPONSE shrink the item range [start, end) until the size guard
     keeps every item of the page whole, so ``next_offset`` = end never skips an item. A single
-    item is never split further (the guard may still cut it). Without SLIM: ``build(end)`` as is."""
+    item is never split further (the guard may still cut it). Without SLIM: ``build(end)`` as is.
+    ``finish(result)``: the fields the tool adds afterwards; the guard is tried on that final shape."""
     from ._helpers import slim_enabled
     out = build(end)
     if not slim_enabled():
         return end, out
     while end - start > 1:
-        page = locate(out) or []
-        kept = _slim_list_kept(out, locate, page)
+        final = finish(out) if finish else out
+        page = locate(final) or []
+        kept = _slim_list_kept(final, locate, page)
         if kept >= len(page):
             break
         end = start + max(1, min(kept, end - start - 1))
@@ -752,7 +754,7 @@ def _raw_units(result: dict) -> Optional[list]:
     return _units(holder) if holder is not None else None
 
 
-def page_law(response: dict, offset: Optional[int], max_chars: Optional[int]) -> dict:
+def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None) -> dict:
     """One page of 조문단위 (whole units that fit in ``max_chars``), upstream structure kept.
 
     The non-article keys (부칙, 별표 ...) go on the first page only, and only when they fit the
@@ -819,4 +821,4 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int]) ->
                 out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
         return out
 
-    return _slim_fit(build, _raw_units, start, i)[1]
+    return _slim_fit(build, _raw_units, start, i, finish)[1]

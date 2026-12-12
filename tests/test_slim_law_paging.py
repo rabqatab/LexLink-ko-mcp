@@ -2,7 +2,7 @@
 
 Following next_offset from 0 to the end must deliver every 조문단위 (and every TOC entry) exactly
 once, even though the SLIM size guard would cut an over-size page. Without SLIM the responses stay
-byte-identical to the code before #84 (hashes recorded from origin/main 8be6a6e). Offline,
+byte-identical to main except the TOC-page statement wording (hashes recorded from main 8be6a6e and 135455f, identical). Offline,
 synthetic laws only.
 """
 
@@ -16,7 +16,7 @@ import pytest
 import lexlink.server as server_mod
 from lexlink import sizing
 from lexlink.cache import get_cache
-from lexlink.statements import NEXT_OFFSET_WARNING
+from lexlink.statements import ARTICLE_CUT_NOTE, NEXT_OFFSET_WARNING, ONE_UNIT_WARNING
 
 pytestmark = pytest.mark.unit
 
@@ -142,10 +142,10 @@ def test_slim_single_oversize_article_is_the_only_case_left_to_skip(call, monkey
     monkeypatch.setenv("SLIM_RESPONSE", "1")
     page = call("law_service", mst="1", sections="full", max_chars=1000, offset=1)
     assert page["next_offset"] == 2 and len(_units_of(page)) == 1
-    assert NEXT_OFFSET_WARNING in page["statement"]
+    assert ONE_UNIT_WARNING in page["statement"] and "max_chars를 줄여" not in page["statement"]
     assert "조문단위 안 조문내용" in page["statement"]
     ok = call("law_service", mst="1", sections="full", max_chars=1000, offset=2)
-    assert NEXT_OFFSET_WARNING not in ok["statement"]
+    assert "건너뜀" not in ok["statement"]
 
 
 @pytest.mark.parametrize("max_chars", [None, 5000, 24000])
@@ -163,6 +163,47 @@ def test_slim_toc_walk_delivers_every_entry_exactly_once(call, monkeypatch, max_
         assert not any(f.startswith("lexlink_toc: ") and "건만 표시" in f for f in p.get("truncated_fields", []))
 
 
+# ---------------------------------------------------------------- brief + jo (#84 review)
+
+def jo_article(n_hang=8, per=300) -> str:
+    """Shaped like lawService JO answers: one 조문단위 with numbered 항 (the #64 article view repeats it)."""
+    unit = {"조문번호": "2", "조문가지번호": "", "조문여부": "조문", "조문제목": "정의", "조문시행일자": "20200101",
+            "조문내용": "제2조(정의)", "항": [{"항번호": f"{'①②③④⑤⑥⑦⑧⑨⑩'[j % 10]}",
+                                         "항내용": f"{'①②③④⑤⑥⑦⑧⑨⑩'[j % 10]} " + "가나다라" * (per // 4)}
+                                        for j in range(n_hang)]}
+    return json.dumps({"법령": {"기본정보": {"법령명_한글": "합성민법", "법령ID": "000001", "시행일자": "20200101"},
+                               "조문": {"조문단위": unit}}}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("n_hang", [8, 25])
+@pytest.mark.parametrize("max_chars", [None, 1000, 24000])
+def test_slim_brief_with_jo_walk_delivers_every_toc_entry_once(call, monkeypatch, n_hang, max_chars):
+    raw = toc_law()
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = raw
+    StubClient.payload["jo"] = jo_article(n_hang=n_hang)
+    expected = [sizing.toc_entry(u) for u in json.loads(raw)["법령"]["조문"]["조문단위"]]
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    kw = {"max_chars": max_chars} if max_chars else {}
+    pages = _walk(call, "law_service", "next_offset", mst="1", jo="000200", sections="brief", **kw)
+    assert [e for p in pages for e in p["lexlink_toc"]] == expected
+    assert all("article" in p for p in pages)            # the #64 view was there when the page was fitted
+    for p in pages:
+        assert not any(f.startswith("lexlink_toc: ") and "건만 표시" in f for f in p.get("truncated_fields", []))
+        assert "건너뜀" not in p["statement"]
+
+
+def test_slim_large_jo_article_statement_does_not_claim_the_cut_counts(call, monkeypatch):
+    StubClient.payload["law"] = toc_law(n=200)
+    StubClient.payload["jo"] = jo_article(n_hang=31, per=600)
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    one = call("law_service", mst="1", jo="000200")
+    assert one["truncated"] is True and "항 31개" not in one["statement"] and ARTICLE_CUT_NOTE in one["statement"]
+    pages = _walk(call, "law_service", "next_offset", mst="1", jo="000200", sections="brief")
+    units = json.loads(StubClient.payload["law"])["법령"]["조문"]["조문단위"]
+    assert [e for p in pages for e in p["lexlink_toc"]] == [sizing.toc_entry(u) for u in units]
+    assert all("항 31개" not in p["statement"] for p in pages)
+
+
 # ---------------------------------------------------------------- without SLIM: unchanged
 
 def golden_outputs(call) -> dict:
@@ -171,7 +212,9 @@ def golden_outputs(call) -> dict:
     out = {}
 
     def rec(name, res):
-        out[name] = hashlib.sha256(json.dumps(res, ensure_ascii=False).encode()).hexdigest()
+        rest = {k: v for k, v in res.items() if k != "statement"}
+        out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
+        out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 
     StubClient.payload["law"] = StubClient.payload["eflaw"] = big_law()
     for tool in ("law_service", "eflaw_service"):
@@ -194,7 +237,12 @@ def golden_outputs(call) -> dict:
 
 
 def test_non_slim_paging_is_byte_identical_to_main(call):
+    """Every key but `statement` is byte-identical to main. The statement changes only on TOC
+    pages that have a next page: "목차만(조문 N개 중 a~b번째, 다음 offset=…)" instead of
+    "조문 본문 … 중 일부 쪽" (#84 review)."""
     expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
     got = golden_outputs(call)
     assert list(got) == list(expected)
-    assert [k for k in got if got[k] != expected[k]] == []
+    changed = [k for k in got if got[k] != expected[k]]
+    assert [k for k in changed if not k.endswith("#statement")] == []
+    assert all(k.startswith(("toc/", "law_service/brief", "eflaw_service/brief")) for k in changed)

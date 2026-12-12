@@ -1081,6 +1081,7 @@ def run_service(
     page_drop_fields: tuple = (),
     has_jo: bool = False,
     opinion_kind: str = "supreme",
+    slim_finish=None,
 ) -> dict:
     """Common service tool logic. Handles: param mapping, API call, section filtering.
 
@@ -1132,7 +1133,7 @@ def run_service(
             response, get_client=get_client, target=target, snake_params=snake_params,
             response_type=response_type, sections=sections, size_mode=size_mode, offset=offset,
             max_chars=max_chars, body_field=body_field, page_drop_fields=page_drop_fields,
-            has_jo=has_jo, opinion_kind=opinion_kind)
+            has_jo=has_jo, opinion_kind=opinion_kind, slim_finish=slim_finish)
         if sections != "summary":
             return _annotate_empty_body(response, cached_full, body_fields, response_type)
 
@@ -1196,8 +1197,10 @@ def run_service(
 def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: dict, response_type: str,
                      sections: Optional[str], size_mode: str, offset: Optional[int],
                      max_chars: Optional[int], body_field: Optional[str], page_drop_fields: tuple,
-                     has_jo: bool, opinion_kind: str = "supreme") -> dict:
-    """Derive the brief/paged view from a full response (never mutates ``response``'s raw_content)."""
+                     has_jo: bool, opinion_kind: str = "supreme", slim_finish=None) -> dict:
+    """Derive the brief/paged view from a full response (never mutates ``response``'s raw_content).
+    ``slim_finish``: what the tool adds to the result afterwards (law: the #64 article fields), so a
+    law page is fitted to the SLIM limit in its final shape."""
     from . import sizing
     paging = offset is not None or max_chars is not None
     is_json = response_type == "JSON"
@@ -1225,14 +1228,14 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
             if whole.get("status") != "ok":
                 return response
             return sizing.brief_law(response, offset, max_chars, with_article=True,
-                                    toc_source_raw=whole.get("raw_content"))
-        return sizing.brief_law(response, offset, max_chars)
+                                    toc_source_raw=whole.get("raw_content"), finish=slim_finish)
+        return sizing.brief_law(response, offset, max_chars, finish=slim_finish)
     if paging:
-        return sizing.page_law(response, offset, max_chars)
+        return sizing.page_law(response, offset, max_chars, finish=slim_finish)
     if sections is None and not has_jo:
         chars = sizing.law_article_chars(raw)
         if chars is not None and chars > sizing.AUTO_BRIEF_THRESHOLD:
-            return sizing.brief_law(response, offset, max_chars)
+            return sizing.brief_law(response, offset, max_chars, finish=slim_finish)
     return response
 
 
