@@ -2263,7 +2263,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 possible_overruling_needs_review / not_found_in_scan / incomplete_search / unknown /
                 unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
                 id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
-                same keys in every outcome. 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
+                same keys in every outcome (plus `dataset_check` when LEXLINK_OVERRULE_GRAPH is usable, see prec_status). 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
                 is not "never overruled". On a failed check the precedent is still returned with verdict
                 "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override
@@ -2304,8 +2304,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         out = guards.add_notes(dict(response), guards.LM_NOT_SENT_NOTE if lm else None)
         out = guards.add_warnings(out, *prec_extras.service_date_warnings(out))
         if check_overruled and out.get("status") == "ok" and not offset:
-            from .precedent_status import run_overruled_check
-            out["overruled_check"] = run_overruled_check(get_client=_get_client, oc=resolved_oc, prec_id=id)
+            from .precedent_status import prec_body_case_text, run_overruled_check
+            out["overruled_check"] = run_overruled_check(get_client=_get_client, oc=resolved_oc, prec_id=id,
+                                                         case_text=prec_body_case_text(out))
         return out
 
     # ==================== prec_status (precedent citator) ====================
@@ -2343,6 +2344,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "incomplete_search" (citing list truncated, or a candidate not read) or
             "no_overruling_found_in_searched_set" (NOT "not overruled": see searched_scope and
             caveats; treat as 확인 필요). Also target, searched_scope, upstream_calls.
+            With env LEXLINK_OVERRULE_GRAPH set to a usable file, also `dataset_check` {status (agrees / dataset_only /
+            live_only / not_in_dataset / conflict_in_dataset), edges, dataset_version, note}: a local 초안(AI 추출)
+            secondary source, never a verdict on its own. Absent otherwise.
             Accepts "94므1713", "1994므1713" or a full citation; id must be digits.
 
         Examples:

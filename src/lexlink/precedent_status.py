@@ -687,7 +687,7 @@ class UpstreamFailure(Exception):
         self.response = response
 
 
-def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
+def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
                     max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
     """Resolve the target, run :func:`check_status` and shape the tool response."""
     from ._helpers import ToolValidationError, run_service
@@ -812,7 +812,7 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
     target = brief(target_row) if target_row else {"case_number": label, "id": "", "decision_date": "",
                                                      "decision_type": "", "court": "", "case_name": ""}
     target["found_in_index"] = target_row is not None
-    return {
+    result = {
         "status": "ok",
         "overruling_status": out["overruling_status"],
         "statement": statement(out["overruling_status"], label, scope, n_decisions),
@@ -825,6 +825,12 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         "caveats": caveats,
         "evidence_note": "quote는 업스트림 본문을 그대로 옮긴 것입니다(<br/> 제거, 공백만 정리).",
     }
+    from . import overrule_graph   # secondary local evidence (#98); absent (no new key) unless LEXLINK_OVERRULE_GRAPH is usable
+    live_by = [(e.get("source") or {}).get("case_number") for e in out["evidence"]]
+    ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by)
+    if ds is not None:
+        result["dataset_check"] = ds
+    return result
 
 
 _VERDICTS = {
@@ -838,6 +844,33 @@ _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
 CHECK_TIME_BUDGET_SEC = 30.0
 MAX_CONCURRENT_CHECKS = 4
 _CHECK_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CHECKS)
+
+
+def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
+                    max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
+    """:func:`_run_prec_status` plus, for an error response whose target is known from ``case_number``, the local
+    ``dataset_check`` (#98: a live failure must not hide a dataset edge). Unchanged when no dataset is usable."""
+    res = _run_prec_status(get_client=get_client, oc=oc, case_number=case_number, prec_id=prec_id,
+                           max_scan=max_scan, deadline=deadline)
+    if res.get("status") != "ok" and case_number and isinstance(res, dict):
+        from . import overrule_graph
+        try:
+            key, co = parse_target(case_number)
+        except ValueError:
+            return res
+        ds = overrule_graph.dataset_check([key, *co], None)
+        if ds is not None:
+            res = {**res, "dataset_check": ds}
+    return res
+
+
+def prec_body_case_text(resp: dict) -> Optional[str]:
+    """사건번호 of a prec_service response (None when unreadable); only used to look up the local dataset."""
+    try:
+        fields = parse_prec_service(resp.get("raw_content", ""))
+    except Exception:  # noqa: BLE001
+        return None
+    return (fields or {}).get("사건번호") or None
 
 
 def overruled_check_note(max_scan: int) -> str:
@@ -857,7 +890,26 @@ def _check_shell(verdict: str, max_scan: int, *, partial: bool = True, statement
 
 
 def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN,
-                        time_budget_sec: float = CHECK_TIME_BUDGET_SEC) -> dict:
+                        time_budget_sec: float = CHECK_TIME_BUDGET_SEC, case_text: Optional[str] = None) -> dict:
+    """Wrapper adding ``dataset_check`` (#98) when LEXLINK_OVERRULE_GRAPH is usable; ``case_text`` is the body's 사건번호
+    (used only when the scan itself produced no result)."""
+    out = _run_overruled_check(get_client=get_client, oc=oc, prec_id=prec_id, max_scan=max_scan,
+                               time_budget_sec=time_budget_sec)
+    ds = out.pop("_dataset_check", None)
+    if ds is None and case_text:
+        from . import overrule_graph
+        try:
+            key, co = parse_target(case_text)
+            ds = overrule_graph.dataset_check([key, *co], None)
+        except ValueError:
+            ds = None
+    if ds is not None:
+        out["dataset_check"] = ds
+    return out
+
+
+def _run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DEFAULT_MAX_SCAN,
+                         time_budget_sec: float = CHECK_TIME_BUDGET_SEC) -> dict:
     """``overruled_check`` object for ``prec_service(check_overruled=True)``. Never raises: any failure
     becomes ``verdict: "unverifiable"`` (same keys) so the precedent body is still returned. The scan runs in a
     worker thread (contextvars copied); past ``time_budget_sec`` the result is ``incomplete_search`` (partial) and
@@ -923,4 +975,6 @@ def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DE
         "upstream_calls": res.get("upstream_calls"),
         "searched_scope": scope,
     })
+    if res.get("dataset_check") is not None:
+        out["_dataset_check"] = res["dataset_check"]
     return out

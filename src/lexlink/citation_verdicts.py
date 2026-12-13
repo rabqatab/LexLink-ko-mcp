@@ -1350,6 +1350,17 @@ def _judge_precedent(pi, ctx) -> dict:
                 except ValueError as e:   # run_prec_status could not read the case number
                     st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "message": str(e)}
                 overruled = _summarize_overruling(st)
+                if s_err := (overruled.get("status") == "error"):
+                    # a live failure must not hide a dataset edge (#98): local lookup by the hit's case number
+                    from . import overrule_graph
+                    from .precedent_status import parse_target
+                    try:
+                        _k, _co = parse_target(hit["case_number"])
+                        _ds = overrule_graph.dataset_check([_k, *_co], None)
+                    except ValueError:
+                        _ds = None
+                    if _ds is not None:
+                        overruled["dataset_check"] = _ds
                 s = overruled.get("status")
                 if s == "overruled_found":
                     flags.add("overruled")
@@ -1363,6 +1374,17 @@ def _judge_precedent(pi, ctx) -> dict:
                 elif s == "error":
                     _add(reasons, "overruling_unchecked")
                     failed_check = overruled.get("unverifiable_reason") or "upstream_error"
+                ds_status = (overruled.get("dataset_check") or {}).get("status")
+                if ds_status == "dataset_only" and s != "overruled_found":
+                    # the dataset alone never concludes "overruled": it only turns a clean/unfinished scan into 확인 필요
+                    # (a failed live check stays "unverifiable": the reason and edge are added, nothing is weakened)
+                    if not s_err:
+                        flags.add("ambiguous")
+                    _add(reasons, "dataset_overruled_live_unconfirmed")
+                elif ds_status == "agrees" and s == "overruled_found":
+                    _add(reasons, "dataset_corroborates_overruling")
+                elif ds_status == "agrees_different_overruling" and s == "overruled_found":
+                    _add(reasons, "dataset_names_different_overruling")   # verdict stays overruled (live evidence)
 
         out = {"verdict": decide(flags, _PREC_ORDER), "reasons": reasons, "checks": checks,
                "source_text": source_text, "source_url": PREC_URL.format(pid) if pid else None, "hit": hit}
@@ -1406,6 +1428,8 @@ def _summarize_overruling(st: dict) -> dict:
                                "judgment_type": src.get("decision_type")}
         out["evidence"] = {"kind": ev[0].get("evidence"), "quote": ev[0].get("quote"),
                            "confidence": ev[0].get("confidence")}
+    if st.get("dataset_check") is not None:   # secondary local evidence (#98); key absent unless LEXLINK_OVERRULE_GRAPH is usable
+        out["dataset_check"] = st["dataset_check"]
     leads = st.get("leads") or []
     if leads and not ev:
         src = leads[0].get("source") or {}
