@@ -1363,6 +1363,13 @@ def _judge_precedent(pi, ctx) -> dict:
                 elif s == "error":
                     _add(reasons, "overruling_unchecked")
                     failed_check = overruled.get("unverifiable_reason") or "upstream_error"
+                ds_status = (overruled.get("dataset_check") or {}).get("status")
+                if ds_status == "dataset_only" and s != "overruled_found":
+                    # the dataset alone never concludes "overruled": it only turns a clean/unfinished scan into 확인 필요
+                    flags.add("ambiguous")
+                    _add(reasons, "dataset_overruled_live_unconfirmed")
+                elif ds_status == "agrees" and s == "overruled_found":
+                    _add(reasons, "dataset_corroborates_overruling")
 
         out = {"verdict": decide(flags, _PREC_ORDER), "reasons": reasons, "checks": checks,
                "source_text": source_text, "source_url": PREC_URL.format(pid) if pid else None, "hit": hit}
@@ -1406,6 +1413,8 @@ def _summarize_overruling(st: dict) -> dict:
                                "judgment_type": src.get("decision_type")}
         out["evidence"] = {"kind": ev[0].get("evidence"), "quote": ev[0].get("quote"),
                            "confidence": ev[0].get("confidence")}
+    if st.get("dataset_check") is not None:   # secondary local evidence (#98); key absent unless LEXLINK_OVERRULE_GRAPH is usable
+        out["dataset_check"] = st["dataset_check"]
     leads = st.get("leads") or []
     if leads and not ev:
         src = leads[0].get("source") or {}
