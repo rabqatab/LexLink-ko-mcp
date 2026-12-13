@@ -2470,8 +2470,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         resolved_oc = resolve_oc(override_oc=oc)
         cache = get_cache()
 
+        # #91 re-review: the result before the generic SLIM size guard (law_as_of's own SLIM fields are
+        # still applied and reported in truncated_fields), so no staged signal is cut away
+        _law_as_of_unguarded = getattr(law_as_of, "__wrapped__", law_as_of)
+
         def as_of_fn(who: str, d: str, art: str) -> dict:
-            return law_as_of(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
+            return _law_as_of_unguarded(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
 
         def article_body(mst: str, eff: str, jo: str) -> dict:
             # #91: the whole eflaw body of (MST, 시행일) first. law_as_of already read it (a cache hit, no
@@ -7175,6 +7179,30 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             got = extract_article(res.get("raw_content", ""), fmt, *wanted)
             if staged_later and key not in fallback_keys and (got.get("effective") or "") < key[1]:
                 unconfirmed_keys.add(key)   # possibly the earlier 시행일's unit (see above)
+            if body_problems.get(key) == "ARTICLE_MISSING_FROM_WHOLE_BODY" \
+                    and not (got.get("effective") and str(got["effective"]) >= key[1]):
+                # #91 re-review: a trusted whole body (its 시행일자 checked) lacks the article and JO answers a
+                # unit of an earlier 시행일 (or undated): JO ignores efYd for later 시행일, so that unit may be an
+                # article a later stage removed. Only a unit dated on/after efYd may override the body.
+                body_problems.pop(key, None)
+                whole_ = full_memo.get(key) or {}
+                law_meta_, available_ = {}, []
+                try:
+                    data_ = parse_law_payload(whole_.get("raw_content", ""), fmt)
+                    law_meta_ = _law_meta(data_)
+                    available_ = sorted({article_label(n_, b_) for n_, b_ in
+                                         (_unit_number(u_) for u_ in find_article_units(data_)
+                                          if isinstance(u_, dict) and u_.get("조문여부", "조문") != "전문") if n_})
+                except Exception:
+                    pass
+                err_ = ArticleNotFoundError(
+                    f"{law_meta_.get('law_name', '') + ' ' if law_meta_.get('law_name') else ''}{article_label(*wanted)}: "
+                    f"이 법령 버전(MST {key[0]}, 시행일 {key[1]})에 해당 조문이 없습니다.",
+                    hints=["조문이 신설되기 전 버전이거나 삭제된 조문일 수 있습니다.",
+                           "law_amendment_summary로 다른 MST를 확인하거나 조문 번호/가지번호를 확인하세요.",
+                           *([f"응답에 포함된 조문: {', '.join(available_[:20])}"] if available_ else [])])
+                err_.law = law_meta_
+                raise err_
             if key in body_problems:
                 unconfirmed_keys.add(key)   # the whole body disagreed or was unreliable: never a diff base
             return got, None

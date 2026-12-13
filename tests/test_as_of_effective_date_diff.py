@@ -538,3 +538,77 @@ def test_cache_byte_cap_evicts_oldest():
     assert c.stats()["bytes"] == 6 and c.stats()["max_bytes"] == 10
     c.invalidate()
     assert c.stats()["bytes"] == 0
+
+
+# ==== re-review of b8318b8 (#91) =================================================================
+
+def test_removed_at_later_stage_jo_does_not_resurrect(as_of):
+    # reviewer repro: 제5조 exists at D0 and is gone from the trusted D1 whole body; JO answers the D0 unit
+    out = as_of(law_name=NAME, as_of="20270201", article=5)
+    assert out["status"] == "error" and out["error_code"] == "ARTICLE_NOT_FOUND"
+    assert any("law_amendment_summary" in h for h in out["hints"])
+    assert any(h.startswith("응답에 포함된 조문:") and "제1조" in h for h in out["hints"])
+
+
+def test_jo_dated_on_or_after_efyd_may_override_the_body(as_of, monkeypatch):
+    # the D1 body lacks 제1조 but JO answers a unit dated D1: JO wins (data warning, no diff)
+    orig_get = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        r = orig_get(self, endpoint, params, response_type)
+        if endpoint == "/DRF/lawService.do" and r.get("status") == "ok" and params["MST"] == "700" \
+                and params["efYd"] == D1:
+            body = json.loads(r["raw_content"])
+            if params.get("JO") == "000100":
+                body["법령"]["조문"] = {"조문단위": _unit(1, "제1조(목적) 이 법은 목적을 정한다.", D1)}
+            elif not params.get("JO"):
+                body["법령"]["조문"]["조문단위"] = [u for u in body["법령"]["조문"]["조문단위"] if u["조문번호"] != "1"]
+            r = dict(r, raw_content=json.dumps(body, ensure_ascii=False))
+        return r
+    monkeypatch.setattr(FakeClient, "get", get)
+    out = as_of(law_name=NAME, as_of="20270201", article=1)
+    assert out["status"] == "ok" and out["article"]["upstream_article_effective_date"] == D1
+    assert any(w["code"] == "ARTICLE_MISSING_FROM_WHOLE_BODY" for w in out["data_warnings"])
+
+
+@pytest.mark.parametrize("r", [
+    {"reason": None},                                                           # partial_effect missing
+    {"partial_effect": {"mst_effective_dates": ["a"]}, "truncated_fields": ["partial_effect"]},
+    {"partial_effect": {"mst_effective_dates": ["a"]}, "truncated_fields": ["partial_effect.note: 1자 중"]},
+])
+def test_unreadable_partial_effect_is_staged(r):
+    v = cv.staged_checks(r)
+    assert v["state_unverifiable"] is True and cv.staged_reason(v) == "staged"
+    assert cv.staged_reason(cv.staged_checks({"partial_effect": {"mst_effective_dates": ["a"]}})) is None
+
+
+def test_citation_verdicts_reads_law_as_of_before_the_slim_guard(monkeypatch):
+    import lexlink._helpers as helpers
+    seen = []
+    real = helpers.enforce_slim_limit
+
+    def spy(result, *a, **k):
+        if isinstance(result, dict) and "partial_effect" in result:
+            seen.append(result)
+        return real(result, *a, **k)
+    monkeypatch.setattr(helpers, "enforce_slim_limit", spy)
+    monkeypatch.setattr(server_mod, "LawAPIClient", FakeClient)
+    monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
+    monkeypatch.setenv("OC", "test")
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    FakeClient.calls, FakeClient.fail_full = [], {}
+    tool = server_mod.create_server()._tool_manager.get_tool("citation_verdicts").fn
+    out = tool(citations=[{"id": "a", "law_name": NAME, "article": 2}], check_constitutional=False)
+    assert seen == []   # law_as_of's result never went through the generic size guard
+    st = out["citations"][0]["checks"]["staged"]
+    assert st["effective_date_diff"]["changes_on"] == [D1, D2] and "staged" in out["citations"][0]["reasons"]
+
+
+@pytest.mark.parametrize("val", ["0", "-5", "abc"])
+def test_cache_max_bytes_env_rejects_bad_values(monkeypatch, val):
+    from lexlink.cache import ResponseCache
+    monkeypatch.setenv("LEXLINK_CACHE_MAX_BYTES", val)
+    assert ResponseCache().stats()["max_bytes"] == 128 * 1024 * 1024
+    monkeypatch.setenv("LEXLINK_CACHE_MAX_BYTES", "1000")
+    assert ResponseCache().stats()["max_bytes"] == 1000

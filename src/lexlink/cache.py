@@ -116,12 +116,18 @@ class ResponseCache:
         self._max_entries = max_entries
         # byte cap (#91: whole law bodies, several MB each, are now cached more often). Size = length of
         # raw_content (characters), a cheap proxy. LEXLINK_CACHE_MAX_BYTES overrides; default 128 MB.
+        default_bytes = 128 * 1024 * 1024
         if max_bytes is None:
+            env = os.getenv("LEXLINK_CACHE_MAX_BYTES", "").strip()
             try:
-                max_bytes = int(os.getenv("LEXLINK_CACHE_MAX_BYTES", "") or 128 * 1024 * 1024)
+                max_bytes = int(env) if env else default_bytes
             except ValueError:
-                max_bytes = 128 * 1024 * 1024
-        self._max_bytes = max(0, max_bytes)
+                logger.warning("LEXLINK_CACHE_MAX_BYTES is not an integer; using the default (128 MB)")
+                max_bytes = default_bytes
+            if max_bytes <= 0:
+                logger.warning("LEXLINK_CACHE_MAX_BYTES must be positive; using the default (128 MB)")
+                max_bytes = default_bytes
+        self._max_bytes = max_bytes if max_bytes > 0 else default_bytes
         self._sizes: dict[str, int] = {}
         self._bytes = 0
         self._hits = 0

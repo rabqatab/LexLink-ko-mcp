@@ -1093,7 +1093,7 @@ def staged_reason(v: dict) -> Optional[str]:
     by effective_date_diff, or a law-level staged revision without proof that this article is unaffected.
     "staged_law_level_only": law-level only AND proof = a fully checked diff (every later 시행일 compared,
     no change, no error) AND a complete 부칙 scan (the diff cannot see dates without a 시행일 row)."""
-    if v["article"] or v["unresolved_scopes"] or v["diff_changes_on"]:
+    if v["article"] or v["unresolved_scopes"] or v["diff_changes_on"] or v.get("state_unverifiable"):
         return "staged"
     if v["law_level"]:
         return "staged_law_level_only" if (v["diff_clear"] and v["scan_complete"]) else "staged"
@@ -1112,6 +1112,9 @@ def staged_checks(r: dict) -> dict:
     effective_date_diff (law_as_of's field passed through, None when absent), diff_changes_on and diff_clear
     (the diff is checked, every later 시행일 was compared, no change and no error)."""
     pe = r.get("partial_effect") or {}
+    # #91 re-review: partial_effect missing or cut by SLIM -> the staged state cannot be read: "staged"
+    state_unverifiable = not isinstance(r.get("partial_effect"), dict) or any(
+        str(f).startswith("partial_effect") for f in (r.get("truncated_fields") or []))
     scan = pe.get("article_scan") or {}
     date_unresolved = r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED"
     truncated = any(str(f).startswith("partial_effect.article_scan.") for f in (r.get("truncated_fields") or []))
@@ -1129,6 +1132,7 @@ def staged_checks(r: dict) -> dict:
         and set(diff["compared_dates"]) == set(diff["later_dates"]))
     unresolved = scan.get("unresolved_scopes") or []
     return {
+        "state_unverifiable": state_unverifiable,
         "possible": bool(pe.get("possible")),
         "found": bool(scan.get("article_staged_enforcement_found")),
         "unresolved_scopes_count": len(unresolved),
