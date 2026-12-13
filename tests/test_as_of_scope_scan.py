@@ -385,3 +385,51 @@ def test_law_as_of_scope_scan_failure_keeps_article_hits(as_of, monkeypatch):
     assert scan["checked"] is True and scan["article_staged_enforcement_found"] is True
     assert scan["scan_complete"] is False and scan["unresolved_scopes"] == []
     assert any("범위 검사에 실패" in c for c in out["caveats"])
+
+
+# --- second review follow-up ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("verb", ["시행하나", "시행하되", "시행하지만", "시행하고"])
+def test_split_segment_starting_with_article_is_not_the_own_heading(verb):
+    u = unit(f"제1조(시행일) 이 법은 공포한 날부터 {verb}, 제12조 및 제13조는 2027년 1월 1일부터 시행한다.")
+    hits = scan_bupchik([u], 12, 0, D)
+    assert len(hits) == 1 and hits[0]["later_dates"] == ["20270101"]
+    assert scan_bupchik_scopes([u], 12, 0, D)[1] == []       # named article: the article scan owns it
+
+
+def test_split_segment_article_with_paren_exclusion():
+    u = unit("제1조(시행일) 이 법은 공포한 날부터 시행하나, 제12조(제3항은 제외한다)는 2027년 1월 1일부터 시행한다.")
+    hits = scan_bupchik([u], 12, 0, D)
+    assert len(hits) == 1 and hits[0]["later_dates"] == ["20270101"]
+
+
+def test_own_heading_still_skipped():
+    u = unit("제1조(시행일) 이 법은 2027년 1월 1일부터 시행한다.")
+    assert scan_bupchik([u], 1, 0, D) == []
+
+
+def test_trailing_clause_without_article_stays_attached_for_the_article():
+    u = head("제12조의 개정규정은 공포한 날부터 시행하나, 2027년 1월 1일까지는 종전의 규정에 따른다.")
+    hits = scan_bupchik([u], 12, 0, D)
+    assert len(hits) == 1 and hits[0]["later_dates"] == ["20270101"]
+    w = unit("제1조(시행일) 이 법은 공포한 날부터 시행하나, 2027년 1월 1일까지는 종전의 규정에 따른다.")
+    assert scan_bupchik([w], 12, 0, D) == [] and scan_bupchik_scopes([w], 12, 0, D)[1] == []
+
+
+@pytest.mark.parametrize("clause", [
+    "이 법 중 「주택임대차보호법」에 따른 임대차에 관한 부분은 2027년 1월 1일부터 시행한다.",
+    "「민법」에 따른 임대차에 관한 부분은 2027년 1월 1일부터 시행한다.",
+    "부칙 제5조에 따라 개정되는 「주택법」 제10조의 개정규정 및 이 법 중 임대차에 관한 부분은 2027년 1월 1일부터 시행한다.",
+])
+def test_subject_of_this_law_not_hidden_by_quoted_law(clause):
+    assert [x["scope_kind"] for x in scan_bupchik_scopes([head(clause)], 12, 0, D)[1]] == ["subject"]
+
+
+@pytest.mark.parametrize("clause", [
+    "이 법 중 임대차에 관한 부분은 2027년 1월 1일부터, 등록에 관한 부분은 2028년 1월 1일부터 각각 시행한다.",
+    "임대차 신고 제도 및 등록 제도는 2027년 1월 1일부터 각각 시행한다.",
+    "이 법 중 임대차에 관한 부분은 2027년 1월 1일부터 시행된다.",
+    "이 법 중 임대차에 관한 부분은 2027년 1월 1일을 시행일로 한다.",
+])
+def test_enforcing_predicate_variants(clause):
+    assert len(scan_bupchik_scopes([head(clause)], 12, 0, D)[1]) == 1

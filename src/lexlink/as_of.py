@@ -183,7 +183,9 @@ _DATE_PATTERNS = (
 # "제A조[의B]부터 제C조[의D]까지" (groups 1-4) and the older "제A조[의B] 내지 제C조[의D]" (groups 1-2, 5-6)
 _RANGE_RE = re.compile(
     r"제(\d+)조(?:의(\d+))?\s*(?:부터\s*제(\d+)조(?:의(\d+))?\s*까지|내지\s*제(\d+)조(?:의(\d+))?)")
-_CLAUSE_SPLIT_RE = re.compile(
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=시행하고,)\s*|(?<=시행하며,)\s*|(?<=시행하되,)\s*")
+# the scope scan also splits after 시행하나/시행하지만 (the article scan keeps those clauses together, as before)
+_CLAUSE_SPLIT_SCOPE_RE = re.compile(
     r"(?<=시행하고,)\s*|(?<=시행하며,)\s*|(?<=시행하되,)\s*|(?<=시행하나,)\s*|(?<=시행하지만,)\s*")
 _SENT_SPLIT_RE = re.compile(r"(?<=다)\.(?:\s+|(?=다만))|(?:^|\s)다만,?\s*")
 
@@ -387,8 +389,8 @@ def scan_bupchik(units: list[dict], article: int, branch: int, d: str, limit: in
                     under_each_ho = False
                 sentences = [seg for sent_ in _SENT_SPLIT_RE.split(line.strip())
                              for seg in _CLAUSE_SPLIT_RE.split(sent_)]  # "…시행하고, …시행하며, …시행한다"
-                for sent in sentences:
-                    if not _names_article(sent, article, branch, at_chunk_start=(li == 0)):
+                for si, sent in enumerate(sentences):
+                    if not _names_article(sent, article, branch, at_chunk_start=(li == 0 and si == 0)):
                         continue
                     if "시행" not in sent and not is_item:
                         continue
@@ -429,18 +431,19 @@ _SCOPE_KIND = {"편": "part", "장": "chapter", "절": "section", "관": "subsec
 
 
 _QUOTED_LAW_RE = re.compile(
-    r"[「『][^」』]*[」』](?:\s*중)?(?:\s*제\d+(?:조|장|편|절|관|항|호|목)(?:의\d+)?)*")
-_ENFORCING_RE = re.compile(r"(?:부터|에|로)\s*시행\s*(?:한다|하고|하며|하되|하나|하지만|함)|시행일(?:은|을)")
+    r"[「『][^」』]*[」』](?P<jung>\s*중(?![가-힣]))?(?:\s*제\d+(?:조|장|편|절|관|항|호|목)(?:의\d+)?)*")
+_ENFORCING_RE = re.compile(r"(?:부터|에|로)\s*(?:각각\s*)?(?:이를\s*)?시행\s*(?:한다|하고|하며|하되|하나|하지만|함|된다)"
+    r"|시행일(?:은|을)|(?:을|를)\s*시행일로\s*한다")
 _ENFORCE_NOISE_RE = re.compile(r"이\s*(?:법|영|규칙)\s*시행\s*(?:당시|전|후|이후|일)")
 
 
 def _mask_quoted_laws(text: str) -> str:
-    """Replace 「…」/『…』 (with the 제N조/장 references attached to it) by '§'; what remains concerns this law."""
-    return _QUOTED_LAW_RE.sub("§", text)
+    """Replace 「…」/『…』 (with the 제N조/장 references attached to it) by '§' ('¶' when followed by 중, i.e. "「…」 중 …" qualifies that law); what remains concerns this law."""
+    return _QUOTED_LAW_RE.sub(lambda m: "¶" if m.group("jung") else "§", text)
 
 
 def _sentences(line: str) -> list[str]:
-    return [seg for sent_ in _SENT_SPLIT_RE.split(line.strip()) for seg in _CLAUSE_SPLIT_RE.split(sent_)]
+    return [seg for sent_ in _SENT_SPLIT_RE.split(line.strip()) for seg in _CLAUSE_SPLIT_SCOPE_RE.split(sent_)]
 
 
 def _bupchik_chunks(lines: list[str]) -> list[list[str]]:
@@ -574,7 +577,7 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                     under_each_ho = True
                 elif not _ITEM_RE.match(line) and li > 0:
                     under_each_ho = False
-                for sent in _sentences(line):
+                for si, sent in enumerate(_sentences(line)):
                     body = sent[_SENTENCE_HEAD_RE.match(sent).end():]
                     if not under_each_ho:
                         head_kind = ""
@@ -587,12 +590,15 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                             body = sent[_SENTENCE_HEAD_RE.match(sent).end():]
                     if not (is_item or _ENFORCE_RE.search(sent)):
                         continue
-                    if _names_article(sent, article, branch, at_chunk_start=(li == 0)):
+                    if _names_article(sent, article, branch, at_chunk_start=(li == 0 and si == 0)):
                         continue
                     mbody = _mask_quoted_laws(body)
                     chains = _scope_chains(mbody)
                     subject_m = _SUBJECT_RE.search(mbody)
-                    subject = bool(subject_m) and "§" not in mbody[:subject_m.start()]
+                    # "「주택법」 중 …에 관한 부분" is that law's; next to a 편/장 the phrase may qualify a quoted law
+                    # ("제3장(「민법」 제750조의 특례에 관한 부분 …)"), so there a § before it also disqualifies it
+                    subject = bool(subject_m) and "¶" not in mbody[:subject_m.start()] \
+                        and not (chains and "§" in mbody[:subject_m.start()])
                     if is_head and head_kind != "scope":
                         continue
                     if (_WHOLE_LAW_RE.match(body.strip()) and not is_item
@@ -602,7 +608,7 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                         continue
                     own_article_refs = [m for m in _ANY_ARTICLE_RE.finditer(mbody)
                                         if not _is_other_law_prefix(mbody[:m.start()])]
-                    if not (chains or subject) and (_ANY_ARTICLE_RE.search(mbody) or is_item or "§" in mbody):
+                    if not (chains or subject) and (_ANY_ARTICLE_RE.search(mbody) or is_item or "§" in mbody or "¶" in mbody):
                         continue  # ties articles / an item without a scope / only another law: not a scope sentence
                     if own_article_refs and not chains:
                         continue
