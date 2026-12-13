@@ -27,7 +27,7 @@ from typing import Any, Optional
 DEFAULT_MAX_ITEMS = 30
 MAX_ITEMS_CAP = 200
 ORDIN_DEFAULT_MAX_ITEMS = 10
-DEFAULT_MAX_TOTAL = 200
+DEFAULT_MAX_TOTAL = 100
 MAX_TOTAL_CAP = 500
 
 _LAW_SLOTS = ("시행령", "시행규칙")
@@ -45,6 +45,13 @@ def admrul_url(seq: str) -> str:
 
 def ordin_url(seq: str) -> str:
     return f"https://www.law.go.kr/ordinInfoP.do?ordinSeq={seq}" if seq else ""
+
+
+URL_TEMPLATES = {
+    "law": "https://www.law.go.kr/lsInfoP.do?lsiSeq={mst}",
+    "admrul": "https://www.law.go.kr/admRulInfoP.do?admRulSeq={admrul_seq}",
+    "ordin": "https://www.law.go.kr/ordinInfoP.do?ordinSeq={ordin_seq}",
+}
 
 
 def source_url(mst: str) -> str:
@@ -153,12 +160,14 @@ def parse(raw: Any) -> Optional[dict]:
 
     tree = body.get("상하위법")
     top = {}
+    top_count = 0
     if isinstance(tree, dict):
         # The only top key is "법률": the top law of the whole system (for a 시행령 input that is its 법률).
         for branch in tree.values():
             for n in _as_list(branch):
                 if isinstance(n, dict):
                     th = n.get("기본정보") if isinstance(n.get("기본정보"), dict) else {}
+                    top_count += 1
                     if not top and th:
                         top = law_item(th)
                     walk({k: v for k, v in n.items()}, "", _s(th.get("법령명")) or root["name"])
@@ -169,7 +178,7 @@ def parse(raw: Any) -> Optional[dict]:
             for r in _as_list(v):
                 if isinstance(r, dict) and _s(r.get("법령명")):
                     related.append(law_item(r))
-    return {"root": root, "root_kind": root_kind, "top": top, "levels": levels, "related": related}
+    return {"root": root, "root_kind": root_kind, "top": top, "top_count": top_count, "levels": levels, "related": related}
 
 
 _EXPECTED_KIND = {
@@ -207,7 +216,8 @@ def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> d
         else:
             show = True
         if show:
-            ranked = sorted(ordered, key=lambda k: -len(uniq[(cat, k)]))   # stable: ties keep upstream order
+            # stable: ties keep upstream order; 대통령령 always leads the 시행령 layer
+            ranked = sorted(ordered, key=lambda k: (0 if (cat == "시행령" and k == "대통령령") else 1, -len(uniq[(cat, k)])))
             sub = [f"{k} {len(uniq[(cat, k)])}" for k in ranked[:3]]
             if len(ranked) > 3:
                 sub.append(f"외 {len(ranked) - 3}종")
@@ -234,19 +244,38 @@ def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> d
         remaining -= take
     tree = []
     truncated = []
+    shown_total = 0
     for path, items in levels.items():
+        take = alloc[path]
+        # the queried law is always listed: it takes the place of the last allotted item when it falls outside
+        pinned = [i for i, it in enumerate(items) if root["id"] and it.get("id") == root["id"]]
+        idx = list(range(min(take, len(items))))
+        for i in pinned:
+            if i not in idx:
+                if idx and len(idx) >= take:
+                    idx.pop()
+                idx.append(i)
+        idx.sort()
         shown = []
-        for it in items[:alloc[path]]:
-            it = {k: v for k, v in it.items() if k != "category"}
-            if root["id"] and it.get("id") == root["id"]:
+        for i in idx:
+            it = {k: v for k, v in items[i].items() if k not in ("category", "url")}
+            if i in pinned:
                 it["queried"] = True
             shown.append(it)
-        entry = {"level": path, "total": len(items), "items": shown}
+        entry = {"level": path, "total": len(items)}
+        parents = {it.get("parent") for it in shown}
+        if len(parents) == 1 and len(shown) > 1:   # one parent for the whole level: say it once
+            entry["parent"] = parents.pop()
+            for it in shown:
+                it.pop("parent", None)
+        entry["items"] = shown
+        shown_total += len(shown)
         if len(items) > len(shown):
             entry["truncated"] = True
             entry["omitted"] = len(items) - len(shown)
             truncated.append({"level": path, "total": len(items), "shown": len(shown), "omitted": entry["omitted"]})
         tree.append(entry)
-    return {"statement": statement, "tree": tree, "truncated_levels": truncated, "shown_total": sum(alloc.values()), "total_cap_hit": total_cap_hit,
+    truncated.sort(key=lambda t: -t["omitted"])
+    return {"statement": statement, "tree": tree, "truncated_levels": truncated, "shown_total": shown_total, "total_cap_hit": total_cap_hit,
             "counts": {c: n(c) for c in ("시행령", "시행규칙", "행정규칙", "자치법규") if n(c)},
             "counts_by_kind": by_kind}
