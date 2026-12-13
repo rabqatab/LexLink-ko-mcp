@@ -513,6 +513,42 @@ def detect_upstream_body_error(
                 upstream_target=target,
             )
 
+    # 9) JSON requested, body is a bare {"result": ..., "msg": ...} envelope (no law payload keys):
+    # law.go.kr's generic failure message in JSON form (e.g. a rejected request). A larger object that
+    # merely contains a "result" key is a normal payload and is not touched.
+    if fmt == "JSON" and jtext[:1] == "{":
+        try:
+            obj = json.loads(jtext, strict=False)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and obj:
+            norm = {str(k).strip().lower(): v for k, v in obj.items()}
+            up_msg = str(norm.get("msg") or "").strip()
+            up_result = norm.get("result")
+            result_txt = str(up_result if up_result is not None else "").strip()
+            code_txt = str(norm.get("code") if norm.get("code") is not None else "").strip()
+            success_like = (result_txt.lower() in ("success", "정상", "ok") or up_msg.lower() in ("success", "정상", "ok")
+                            or code_txt in ("0", "00"))
+            if (set(norm) <= {"result", "msg", "code"} and set(norm) & {"result", "msg"}
+                    and len(norm) == len(obj) and all(v is None or isinstance(v, (str, int, float, bool)) for v in obj.values())
+                    and (up_msg or result_txt) and not success_like
+                    and not any(_is_no_match_message(t, n) for t in (up_msg, result_txt) for n in (False, True))):
+                shown = (up_msg or result_txt)[:300]
+                return create_error_response(
+                    error_code=ErrorCode.UPSTREAM_ERROR,
+                    message="법제처 API가 오류 메시지를 반환했습니다"
+                            + f": {shown}"
+                            + " (law.go.kr returned an error envelope).",
+                    hints=[
+                        "잠시 후 다시 시도하세요 (retry)",
+                        "요청 인자(ID/MST/JO/날짜 등)가 올바른지 확인하세요 (check the parameters)",
+                    ],
+                    request_id=request_id,
+                    upstream_target=target,
+                    upstream_msg=up_msg[:300],
+                    upstream_result=up_result if not isinstance(up_result, str) else up_result.strip(),
+                )
+
     return None
 
 

@@ -223,7 +223,8 @@ def golden_outputs(call) -> dict:
     out = {}
 
     def rec(name, res):
-        rest = {k: v for k, v in res.items() if k != "statement"}
+        # `law` is the additive #93 object of article responses; it is not part of main's bytes
+        rest = {k: v for k, v in res.items() if k not in ("statement", "law")}
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
         out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 

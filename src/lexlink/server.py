@@ -567,8 +567,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         )
 
     def _attach_article_struct(result: dict, response_type: str, jo_code, hang_c=None, ho_c=None,
-                               mok_c=None, mst=None, ef_yd=None) -> dict:
-        """Additive (#64): statement / article / deleted_units / source_url for an article response.
+                               mok_c=None, mst=None, ef_yd=None, law_target=False) -> dict:
+        """Additive (#64): statement / article / deleted_units / source_url for an article response,
+        plus (#93) `law` {law_name, law_id, mst, effective_date, text_effective_date, promulgation_date,
+        promulgation_no} (mst is null unless the call used mst; identify an id-based call by promulgation_*)
+        and `warnings` (only when ef_yd was passed and the unit returned is of another 조문시행일자).
         Never changes an existing field and never fails the call; skipped for errors, HTML,
         a page that does not hold the requested article and anything that does not parse as one article. Built from the final
         raw_content, so it reflects a locally narrowed 항/호/목 (#61); an XML body that stayed
@@ -586,7 +589,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if state == "filtered" and new_raw:
                     data = json.loads(new_raw)
             struct = build_article_struct(None, response_type, unit_label=unit_label, data=data,
-                                          jo_code=jo_code, mst=mst, ef_yd=ef_yd)
+                                          jo_code=jo_code, mst=mst, ef_yd=ef_yd, law_target=law_target)
         except Exception:
             logger.debug("article struct skipped", exc_info=True)
             return result
@@ -596,7 +599,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         "whole requested article; call without sections to get it (크기 제한 응답에는 요청 조문 전체가 없어 구조화 필드를 만들지 못했습니다)")
                 return {**result, "notes": list(result.get("notes") or []) + [note]}
             return result
-        return {**result, **struct}
+        merged = {**result, **struct}
+        if struct.get("warnings") and result.get("warnings"):
+            merged["warnings"] = list(result["warnings"]) + list(struct["warnings"])
+        return merged
 
     def _check_article_present_suggest(response: dict, jo_code: Optional[str], response_type: str,
                                        probe, raw_jo=None) -> dict:
@@ -1151,12 +1157,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                snake_params=snake_params, response_type=type,
                                sections=sections, size_mode="law", offset=offset, max_chars=max_chars,
                                has_jo=bool(jo), slim_finish=lambda r: _attach_article_struct(
-                                   r, type, jo, mst=(None if id else mst)))
+                                   r, type, jo, mst=(None if id else mst), law_target=True))
         result = _check_article_present_suggest(
             response, jo, type, raw_jo=raw_jo, probe=
             lambda c: run_service(get_client=_get_client, target=snake_params["target"],
                                   snake_params={**snake_params, "jo": c}, response_type=type))
-        return _attach_article_struct(result, type, jo, mst=(None if id else mst))
+        return _attach_article_struct(result, type, jo, mst=(None if id else mst), law_target=True)
 
     # ==================== TOOL 5: eflaw_josub ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -1326,7 +1332,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             get_client=_get_client, target=snake_params["target"],
             snake_params={k: v for k, v in snake_params.items() if k not in ("hang", "ho", "mok")},
             response_type=type))
-        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst))
+        return _attach_article_struct(result, type, jo, hang, ho, mok, mst=(None if id else mst), law_target=True)
 
     # ==================== TOOL 7: elaw_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
