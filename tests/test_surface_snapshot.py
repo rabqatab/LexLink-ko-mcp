@@ -28,7 +28,7 @@ ALLOWED_DIFFS = {("initialize", "capabilities", "experimental")}
 # Tools added after the reference ref (append the new names here, e.g. #65's citation_verdicts).
 # They must be exactly the tools the working tree has beyond the reference; everything else
 # is compared in full. initialize.instructions lists them, so that one text may differ.
-EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "article_penalties"]
+EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties"]
 ALLOWED_DIFFS = ALLOWED_DIFFS | {("initialize", "instructions")}
 
 
