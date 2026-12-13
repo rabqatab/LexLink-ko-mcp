@@ -102,7 +102,7 @@ def test_basic_tree_statement_and_two_calls(tool):
     assert list(lv) == ["시행령", "시행령/시행규칙", "시행령/시행규칙/행정규칙/훈령", "행정규칙/예규", "행정규칙/고시"]
     assert lv["시행령"]["items"][0]["parent"] == "가나법" and lv["시행령"]["items"][0]["kind"] == "대통령령"
     assert lv["시행령/시행규칙"]["items"][0]["parent"] == "가나법 시행령"
-    assert "url" not in lv["시행령"]["items"][0] and "lsiSeq={mst}" in out["url_templates"]["law"]
+    assert "url" not in lv["시행령"]["items"][0] and "lsiSeq={mst}" in out["url_templates"]["law"]["template"] and out["url_templates"]["law"]["key"] == "mst"
     assert lv["행정규칙/예규"]["parent"] == "가나법" and "parent" not in lv["행정규칙/예규"]["items"][0]
     ex = lv["행정규칙/예규"]
     assert ex["total"] == 2 and [i["admrul_seq"] for i in ex["items"]] == ["2100000000021", "2100000000022"]
@@ -184,7 +184,7 @@ def test_ordinances_and_unknown_slot_kind(tool):
     assert out["statement"] == "가(법률): 행정규칙 1(기타 1), 자치법규 3(조례 2·규칙 1)"
     lv = _levels(out)
     assert lv["자치법규/조례"]["items"][0]["ordin_seq"] == "3001"
-    assert lv["자치법규/규칙"]["items"][0]["ordin_seq"] == "3003" and "ordinSeq={ordin_seq}" in out["url_templates"]["ordin"]
+    assert lv["자치법규/규칙"]["items"][0]["ordin_seq"] == "3003" and "ordinSeq={ordin_seq}" in out["url_templates"]["ordin"]["template"]
 
 
 def test_시행령_input_marks_queried_and_top_law(tool):
@@ -314,7 +314,7 @@ def test_oc_link_never_copied(tool):
     out = tool(law_name="가나법")
     text = json.dumps(out, ensure_ascii=False)
     assert "OC=" not in text and "test&target" not in text and "/DRF/" not in text and "본문상세링크" not in text
-    assert all(v.startswith("https://www.law.go.kr/") for v in out["url_templates"].values())
+    assert all(v["template"].startswith("https://www.law.go.kr/") for v in out["url_templates"].values())
 
 
 def test_upstream_error_passes_through(tool):
@@ -484,3 +484,30 @@ def test_same_name_laws_dicts_carry_no_new_keys(tool):
     out = server._tool_manager.get_tool("law_as_of").fn(law_name="가나법", as_of="20261215")
     others = out.get("same_name_other_laws") or []
     assert others and all(set(o) == {"law_id", "law_type", "ministry"} for o in others)
+
+
+def test_level_parent_is_hoisted_only_when_all_items_share_it(tool):
+    """4th review: a cut level must not name one parent for items that hang under several."""
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           "시행령": [{"기본정보": _law("나 시행령", "2", "2", "대통령령"),
+                     "자치법규": {"조례": [_ord(f"나 조례 {i}", f"n{i}", str(100 + i)) for i in range(5)]}},
+                    {"기본정보": _law("가 시행령", "3", "3", "대통령령"),
+                     "자치법규": {"조례": [_ord("가 조례", "g0", "200")]}}]}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": top})
+    out = tool(law_id="1", max_items=3)
+    lv = _levels(out)["시행령/자치법규/조례"]
+    assert lv["total"] == 6 and len(lv["items"]) == 3 and "parent" not in lv
+    assert all(i["parent"] == "나 시행령" for i in lv["items"])      # shown items are all 나's, but 가's exists
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(law_id="1", max_items=10)      # not cut: still two parents -> per item
+    assert "parent" not in _levels(out)["시행령/자치법규/조례"]
+
+
+def test_level_parent_hoisted_when_single_parent_even_if_cut(tool):
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           "시행령": {"기본정보": _law("가 시행령", "2", "2", "대통령령"),
+                    "자치법규": {"조례": [_ord(f"조례 {i}", f"o{i}", str(100 + i)) for i in range(8)]}}}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": top})
+    lv = _levels(tool(law_id="1", max_items=3))["시행령/자치법규/조례"]
+    assert lv["parent"] == "가 시행령" and all("parent" not in i for i in lv["items"])

@@ -48,10 +48,12 @@ def ordin_url(seq: str) -> str:
 
 
 URL_TEMPLATES = {
-    "law": "https://www.law.go.kr/lsInfoP.do?lsiSeq={mst}",
-    "admrul": "https://www.law.go.kr/admRulInfoP.do?admRulSeq={admrul_seq}",
-    "ordin": "https://www.law.go.kr/ordinInfoP.do?ordinSeq={ordin_seq}",
+    "law": {"template": "https://www.law.go.kr/lsInfoP.do?lsiSeq={mst}", "key": "mst"},
+    "admrul": {"template": "https://www.law.go.kr/admRulInfoP.do?admRulSeq={admrul_seq}", "key": "admrul_seq"},
+    "ordin": {"template": "https://www.law.go.kr/ordinInfoP.do?ordinSeq={ordin_seq}", "key": "ordin_seq"},
 }
+URL_NOTE = ("tree 항목의 링크는 url_templates로 만든다: 법령(시행령·시행규칙 등)은 law/mst, 행정규칙은 admrul/admrul_seq, "
+            "자치법규는 ordin/ordin_seq. 해당 키가 비어 있는 항목은 링크를 만들 수 없다. related_laws·system_top_law는 개별 url을 그대로 둔다.")
 
 
 def source_url(mst: str) -> str:
@@ -263,7 +265,7 @@ def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> d
                 it["queried"] = True
             shown.append(it)
         entry = {"level": path, "total": len(items)}
-        parents = {it.get("parent") for it in shown}
+        parents = {it.get("parent") for it in items}   # ALL items of the level, not only the shown ones
         if len(parents) == 1 and len(shown) > 1:   # one parent for the whole level: say it once
             entry["parent"] = parents.pop()
             for it in shown:

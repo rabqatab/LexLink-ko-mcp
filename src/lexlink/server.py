@@ -6195,6 +6195,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "counts": summary["counts"],
             "counts_by_kind": summary["counts_by_kind"],
             "url_templates": law_hierarchy_mod.URL_TEMPLATES,
+            "url_note": law_hierarchy_mod.URL_NOTE,
             "counts_note": "counts·statement는 고유 법령·규칙 수입니다. tree[].total은 등장 횟수라 같은 행정규칙이 여러 상위 법령 밑에 있으면 더 큽니다.",
             "related_laws": related[:eff_items],
             "source_url": law_hierarchy_mod.source_url(root["mst"]),
