@@ -834,6 +834,9 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
     if not out["unit"]:
         um = re.search(r"단위\s*[:：]\s*([^)\s]+)", text)
         out["unit"] = um.group(1) if um else None
+    if not out["unit"] and any("원" in v for t in parsed for r in t["rows"]
+                               for v in [*r["amounts"].values(), *(x for sr in r.get("sub_rows", []) for x in sr["amounts"].values())]):
+        out["unit"] = "각 금액 칸에 표기"     # "200만원": the unit is written in the cells
     for t in parsed:
         out["columns"] = out["columns"] or t["columns"]
         for r in t["rows"]:

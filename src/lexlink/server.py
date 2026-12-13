@@ -6451,22 +6451,37 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         out["fine_schedule"] = rows[:FINE_ROWS_MAX]
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
-                        schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행을 찾았습니다."
+                        def _n(role): return sum(1 for r in rows if r["reference_role"] == role)
+                        split = f"직접 {_n('direct')}행, 준용 {_n('applied_mutatis_mutandis')}행" + (
+                            f", 설명·제외 {_n('descriptor') + _n('exception')}행" if _n("descriptor") + _n("exception") else "")
+                        schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행({split})을 찾았습니다."
+                                         + ("" if any(p["is_fine"] for p in penalties) or not rows else
+                                            " 직접 가리키는 과태료 조항이 없어 괄호 안 언급(준용 등) 때문에 읽은 표입니다.")
                                          if sources and all(s["parsed"] for s in sources) else
                                          " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
                                          " 시행령에서 과태료 별표를 찾지 못했습니다.")
         tail_ind = (f" 그 밖에 괄호 안(준용·설명·제외)에서만 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
-        if penalties:
-            brief = []
-            for p in penalties[:4]:
+        def _brief(ps):
+            out_ = []
+            for p in ps[:4]:
                 where = p["article"] + (p["paragraph"] or "") + (p["item"] or "")
                 kinds = ap.tier_summary(p["tiers"]) if p.get("tiered") else "·".join(
                     k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") + (f" {k['min_text']}" if k.get("min_text") and not k["max_text"] else "")
                     for k in p["penalty_kinds"])
-                brief.append(f"{where}({kinds})")
-            more = f" 외 {len(penalties) - 4}건" if len(penalties) > 4 else ""
-            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(penalties)}건이 이 조문을 직접 가리킵니다: "
-                         + ", ".join(brief) + more + "." + schedule_note + tail_ind)
+                out_.append(f"{where}({kinds})")
+            return ", ".join(out_) + (f" 외 {len(ps) - 4}건" if len(ps) > 4 else "")
+
+        sure = [p for p in penalties if not p.get("role_confidence")]
+        unsure = [p for p in penalties if p.get("role_confidence")]
+        if unsure:
+            tail_ind = (f" (대상자·물건을 가리키는 언급일 수 있는 조항 {len(unsure)}건: {_brief(unsure)}.)" if sure else "") + tail_ind
+        if sure:
+            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(sure)}건이 이 조문을 직접 가리킵니다: "
+                         + _brief(sure) + "." + schedule_note + tail_ind)
+        elif unsure:
+            statement = (f"{law_label}의 벌칙·과태료 조항 중 {art_label}{'을' if branch and str(branch)[-1] in '013678' else '를'} 가리키는 언급이 {len(unsure)}건 있으나 "
+                         f"모두 대상자·물건을 가리키는 언급일 수 있어 직접 위반 조항인지 확인이 필요합니다: {_brief(unsure)}." + schedule_note + tail_ind
+                         + " 이 도구는 같은 법의 벌칙·과태료 조항만 봅니다.")
         else:
             josa = "을" if branch and str(branch)[-1] in "013678" else "를"
             statement = (f"{law_label}의 벌칙·과태료 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"

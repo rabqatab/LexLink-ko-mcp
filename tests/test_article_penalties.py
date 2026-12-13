@@ -915,3 +915,52 @@ def test_sb_proviso_and_concurrent_sentences_are_not_tiers():
 def test_tier_summary_names_the_death_penalty():
     t = ap.parse_penalty_tiers("상해에 이르게 한 때에는 3년 이상의 징역에 처한다. 사망에 이르게 한 때에는 사형, 무기 또는 5년 이상의 징역에 처한다.")
     assert ap.tier_summary(t) == "단계별(최고 사형)"
+
+
+# ---------------------------------------------------------------------------
+# statement wording (round 4)
+# ---------------------------------------------------------------------------
+
+def _only(*arts):
+    body = law_body(extra_articles=list(arts))
+    units = body["법령"]["조문"]["조문단위"]
+    units[:] = [u for u in units if str(u["조문번호"]) not in ("30", "31", "32", "33")]
+    return body
+
+
+def test_statement_splits_fine_rows_by_role_and_says_why_the_table_was_read(tool):
+    # 의료법 82 shape: the only 과태료 mention of the article is a 준용 parenthesis, a direct hit is criminal
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제14조를 위반한 자는 1천만원 이하의 벌금에 처한다."),
+        _art(35, "과태료", text="제35조(과태료) 제45조를 위반한 자(제14조에 따라 준용되는 경우를 포함한다)에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE.replace("나. 법 제14조에 따른 게시 또는 비", "나. 법 제45조(법 제14조에 따라 준용)에 따른 게시 또는 비")))
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"]
+    st = out["statement"]
+    assert "개 행(직접 0행, 준용 1행)" in st and "괄호 안 언급(준용 등) 때문에 읽은 표" in st
+    # with a direct 과태료 hit the note is not added
+    FakeClient.bodies["5001"] = _only(_art(35, "과태료", text="제35조(과태료) 제14조를 위반한 자에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE))
+    st = tool(law_name="시험법", article=14)["statement"]
+    assert "(직접 1행, 준용 0행)" in st and "때문에 읽은 표" not in st
+
+
+def test_statement_puts_sure_hits_first_and_marks_low_confidence_ones(tool):
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."),
+        _art(35, "벌칙", text="제35조(벌칙) 제2조를 위반한 자는 1천만원 이하의 벌금에 처한다."))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert st.index("제35조") < st.index("제34조")
+    assert "벌칙·과태료 조항 1건이 이 조문을 직접 가리킵니다: 제35조" in st
+    assert "대상자·물건을 가리키는 언급일 수 있는 조항 1건" in st
+    # only low-confidence hits: never "직접 가리킵니다"
+    FakeClient.bodies["5001"] = _only(_art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert "직접 가리킵니다" not in st and "대상자·물건을 가리키는 언급일 수 있어" in st and "제34조" in st
+
+
+def test_unit_written_in_the_cells_is_not_a_missing_unit():
+    t = SEP_TABLE.replace("│100 │200      │", "│100만원│200만원 │").replace("│50  │100      │", "│50만원 │100만원 │")
+    res = ap.fine_rows_for(unit(t), 14, 0)
+    assert res["parsed"] and res["unit"] and res["rows"][0]["amounts"]["1회"] == "100만원"
+    assert ap.fine_rows_for(unit(SEP_TABLE), 14, 0)["unit"] is None       # no unit anywhere: still unread
