@@ -96,9 +96,13 @@ def test_clause_split_after_siheng_doeji():
 
 def test_other_law_scope_excluded():
     for clause in ("「민법」 제3장은 2027년 1월 1일부터 시행한다.",
-                   "민법 제3장은 2027년 1월 1일부터 시행한다.",
                    "「주택법」 중 임대차에 관한 부분은 2027년 1월 1일부터 시행한다."):
         assert scan_bupchik_scopes([head(clause)], 12, 0, D)[1] == []
+
+
+def test_unbracketed_other_law_scope_is_ambiguous_unresolved():
+    un = scan_bupchik_scopes([head("민법 제3장은 2027년 1월 1일부터 시행한다.")], 12, 0, D)[1]
+    assert [x["scope_kind"] for x in un] == ["chapter"]
 
 
 def test_amending_other_laws_chunk_excluded():
@@ -139,10 +143,12 @@ def test_delegated_date_in_scope_sentence_is_unresolved_date():
     assert un[0]["later_dates"] == [] and un[0]["unresolved_dates"] and un[0]["scope_kind"] == "chapter"
 
 
-def test_older_unit_unresolved_date_is_settled_not_listed():
+def test_older_unit_unresolved_date_is_listed_as_settled():
     old = unit("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제3장은 대통령령으로 정하는 날부터 시행한다.", announced="20200101")
     new = unit("제1조(시행일) 이 법은 공포한 날부터 시행한다.", announced="20261201")
-    assert scan_bupchik_scopes([old, new], 12, 0, D, own=("20261201", "1"))[1] == []
+    un = scan_bupchik_scopes([old, new], 12, 0, D, own=("20261201", "1"))[1]
+    assert len(un) == 1 and un[0]["settled_unresolved_dates"] and "unresolved_dates" not in un[0]
+    assert scan_is_complete([old, new], [], unresolved_scopes=un) is False   # like an article's settled_unresolved
     assert len(scan_bupchik_scopes([old, new], 12, 0, D, own=None)[1]) == 1
     # a later absolute date from an older unit is still listed
     old2 = unit("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제3장은 2028년 1월 1일부터 시행한다.", announced="20200101")
@@ -292,3 +298,90 @@ def test_law_as_of_reports_unresolved_scopes(as_of, monkeypatch):
     assert any("unresolved_scopes" in c for c in out["caveats"])
     assert "단정할 수 없습니다" in out["statement"]
     assert staged_checks(out)["scan_complete"] is False
+
+
+# --- review follow-up -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("clause", [
+    "제3장 및 부칙 제5조에 따라 개정되는 「주택법」 제10조의 개정규정은 2027년 1월 1일부터 시행한다.",
+    "제3장(「민법」 제750조의 특례에 관한 부분을 포함한다)은 2027년 1월 1일부터 시행한다.",
+    "제3장 및 「민법」 제12조는 2027년 1월 1일부터 시행한다.",
+])
+def test_quoted_law_does_not_hide_this_laws_scope(clause):
+    un = scan_bupchik_scopes([head(clause)], 12, 0, D)[1]
+    assert [x["scope_kind"] for x in un] == ["chapter"]
+
+
+def test_quoted_law_in_item_does_not_hide_scope():
+    u = unit("제1조(시행일) 이 법은 다음 각 호의 구분에 따른 날부터 시행한다.",
+             "1. 제3장(「주택법」에 따른 임대주택에 관한 부분에 한정한다): 2027년 1월 1일")
+    assert [x["scope_kind"] for x in scan_bupchik_scopes([u], 12, 0, D)[1]] == ["chapter"]
+
+
+def test_staged_checks_exposes_and_flags_unresolved_scopes():
+    r = {"partial_effect": {"article_scan": {"scan_complete": False, "matches": [],
+                                              "unresolved_scopes": [{"scope_kind": "chapter"}]}}}
+    v = staged_checks(r)
+    assert v["unresolved_scopes"] == [{"scope_kind": "chapter"}] and v["law_level"] is False
+    assert staged_checks({"partial_effect": {}})["unresolved_scopes"] == []
+
+
+def test_verdict_adds_staged_reason_for_unresolved_scopes():
+    import lexlink.citation_verdicts as cv
+    src = open(cv.__file__, encoding="utf-8").read()
+    assert 'staged_view["unresolved_scopes"]' in src and "_add(reasons, \"staged\")" in src
+
+
+@pytest.mark.parametrize("line", [
+    "제2조(경과조치) 이 법 시행 당시 종전의 규정에 따라 등록한 자는 2027년 6월 30일까지 이 법에 따른 요건을 갖추어야 한다.",
+    "제2조(일반적 경과조치) 이 법 시행 전에 종전의 규정에 따라 행한 처분은 2027년 12월 31일까지는 이 법에 따른 처분으로 본다.",
+    "제2조(과태료에 관한 경과조치) 이 법 시행 전의 위반행위에 대한 과태료는 2027년 1월 1일까지 종전의 규정에 따른다.",
+    "제2조(종전 면허에 관한 경과조치) 이 법 시행 당시 면허의 유효기간은 2027년 12월 31일까지로 한다.",
+    "제2조(시행일에 관한 특례) 시행령의 개정은 2027년 1월 1일까지 하여야 한다.",
+])
+def test_ordinary_transitional_sentences_not_flagged(line):
+    u = unit("제1조(시행일) 이 법은 공포한 날부터 시행한다.", line)
+    assert scan_bupchik_scopes([u], 12, 0, D)[1] == []
+
+
+@pytest.mark.parametrize("name", ["이 법률", "본법", "개정법", "이 영", "이 규칙"])
+def test_this_law_aliases_are_this_law(name):
+    un = scan_bupchik_scopes([head(f"{name} 제3장은 2027년 1월 1일부터 시행한다.")], 12, 0, D)[1]
+    assert [x["scope_kind"] for x in un] == ["chapter"]
+
+
+@pytest.mark.parametrize("text", [
+    "제1조(시행일) 이 법은 공포한 날부터 시행하나, 제3장은 2027년 1월 1일부터 시행한다.",
+    "제1조(시행일) 이 법은 공포한 날부터 시행하지만, 제3장은 2027년 1월 1일부터 시행한다.",
+    "제1조(시행일) 이 법은 공포한 날부터 시행한다.다만, 제3장은 2027년 1월 1일부터 시행한다.",
+    "제1조(시행일) 이 법은 공포한 날부터 시행하되 제3장은 2027년 1월 1일부터 시행한다.",
+])
+def test_whole_law_sentence_does_not_swallow_proviso(text):
+    un = scan_bupchik_scopes([unit(text)], 12, 0, D)[1]
+    assert [x["scope_kind"] for x in un] == ["chapter"]
+
+
+def test_each_ho_head_naming_article_and_items_still_evaluates_items():
+    u = unit("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제10조 및 다음 각 호의 개정규정은 각 호의 구분에 따른 날부터 시행한다.",
+             "1. 제3장의 개정규정: 2027년 1월 1일")
+    assert [x["scope_kind"] for x in scan_bupchik_scopes([u], 12, 0, D)[1]] == ["chapter"]
+
+
+def test_law_as_of_scope_scan_failure_keeps_article_hits(as_of, monkeypatch):
+    patched = [{"부칙공포일자": "20171201", "부칙공포번호": "3000",
+                "부칙내용": [["부칙 <제3000호,2017.12.1>",
+                            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조는 2030년 1월 1일부터 시행한다."]]}]
+    monkeypatch.setitem(BUPCHIK, ("300", "20180901"), patched)
+    import lexlink.article_text as at
+    real = at.find_article_units
+
+    def boom(data):
+        if isinstance(data, dict) and "부칙" in (data.get("법령") or {}):
+            raise RuntimeError("boom")
+        return real(data)
+    monkeypatch.setattr(at, "find_article_units", boom)
+    out = as_of(law_name="테스트법", as_of="20181001", article=2)
+    scan = out["partial_effect"]["article_scan"]
+    assert scan["checked"] is True and scan["article_staged_enforcement_found"] is True
+    assert scan["scan_complete"] is False and scan["unresolved_scopes"] == []
+    assert any("범위 검사에 실패" in c for c in out["caveats"])

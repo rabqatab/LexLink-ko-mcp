@@ -7399,7 +7399,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 else:
                     # article-level staged enforcement lives in 부칙 only (no separate eflaw row)
                     staged_checked, staged, settled = False, [], []
-                    own_units, scan_complete, unresolved_scopes = None, False, []
+                    own_units, scan_complete, unresolved_scopes, scope_scan_failed = None, False, [], False
                     try:
                         full = run_service(
                             get_client=_get_client, target="eflaw", response_type=fmt,
@@ -7410,15 +7410,23 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             own_units = bupchik_units(full_data)
                             own_key = (chosen["row"].get("공포일자", ""), chosen["row"].get("공포번호", ""))
                             staged_all = scan_bupchik(own_units, wanted[0], wanted[1], d, own=own_key)
-                            # 장/편/절/관·"관한 부분" scopes (issue #90): mapped to this article via the chosen
-                            # version's 편/장 structure when reliable, else listed as unresolved_scopes
-                            scope_hits, unresolved_scopes = scan_bupchik_scopes(
-                                own_units, wanted[0], wanted[1], d, own=own_key, structure=law_structure(full_data))
-                            staged_all = staged_all + scope_hits
                             staged = [m_ for m_ in staged_all if not m_.get("settled_unresolved")]
                             settled = [m_ for m_ in staged_all if m_.get("settled_unresolved")]
                             staged_checked = True
-                            scan_complete = scan_is_complete(own_units, staged_all, unresolved_scopes=unresolved_scopes)
+                            scan_complete = scan_is_complete(own_units, staged_all)
+                            # 장/편/절/관·"관한 부분" scopes (issue #90): mapped to this article via the chosen
+                            # version's 편/장 structure when reliable, else listed as unresolved_scopes.
+                            # A failure here keeps the article hits above and only marks the scan incomplete.
+                            try:
+                                scope_hits, unresolved_scopes = scan_bupchik_scopes(
+                                    own_units, wanted[0], wanted[1], d, own=own_key,
+                                    structure=law_structure(full_data))
+                                staged_all = staged_all + scope_hits
+                                staged = [m_ for m_ in staged_all if not m_.get("settled_unresolved")]
+                                settled = [m_ for m_ in staged_all if m_.get("settled_unresolved")]
+                                scan_complete = scan_is_complete(own_units, staged_all, unresolved_scopes=unresolved_scopes)
+                            except Exception:
+                                scope_scan_failed, scan_complete = True, False
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
                     # opt-in, additive: 적용례·경과조치 of later amendments that name this article
@@ -7499,10 +7507,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         "matches": staged[:2] if slim else staged,
                         "unresolved_scopes": unresolved_scopes[:2] if slim else unresolved_scopes,
                     }
+                    if scope_scan_failed:
+                        caveats.append(f"{label}: 부칙의 장·편·절·관·'관한 부분' 범위 검사에 실패해 조문별 단계적 시행 검사가 "
+                                       "완전하지 않습니다(partial_effect.article_scan.scan_complete=false).")
                     if unresolved_scopes:
+                        n_scopes = f"{len(unresolved_scopes)}건" + (" 이상" if len(unresolved_scopes) >= 10 else "")
                         caveats.append(
                             f"{label}: 부칙에 장·편·절·관 또는 '~에 관한 부분' 등 조 번호가 아닌 범위로 기준일({d}) 이후 시행일을 "
-                            f"정한 규정이 {len(unresolved_scopes)}건 있으나 이 조문에 해당하는지 판단하지 못했습니다"
+                            f"정한 규정이 {n_scopes} 있으나 이 조문에 해당하는지 판단하지 못했습니다"
                             "(partial_effect.article_scan.unresolved_scopes, scan_complete=false). 부칙 원문과 해당 장·편의 조문 범위를 "
                             "직접 확인하세요.")
                     if not staged_checked:

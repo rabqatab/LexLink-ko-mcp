@@ -955,7 +955,8 @@ def _judge_statute(si, d, ctx) -> dict:
     # article scan is not complete. A complete scan that never names the article is law-level only.
     staged_view = staged_checks(r)
     checks["staged"] = staged_view
-    if staged_view["article"] or (staged_view["law_level"] and not staged_view["scan_complete"]):
+    if (staged_view["article"] or staged_view["unresolved_scopes"]
+            or (staged_view["law_level"] and not staged_view["scan_complete"])):
         _add(reasons, "staged")
     elif staged_view["law_level"]:
         _add(reasons, "staged_law_level_only")
@@ -1095,6 +1096,7 @@ def staged_checks(r: dict) -> dict:
     return {
         "article": bool(scan.get("article_staged_enforcement_found") or date_unresolved),
         "law_level": len(pe.get("mst_effective_dates") or []) > 1,
+        "unresolved_scopes": scan.get("unresolved_scopes") or [],
         "scan_complete": (not truncated) and scan.get("scan_complete") is True,
         "date_unresolved": date_unresolved,
         "mst_effective_dates": pe.get("mst_effective_dates") or [],

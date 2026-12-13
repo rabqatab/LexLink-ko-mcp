@@ -183,8 +183,9 @@ _DATE_PATTERNS = (
 # "제A조[의B]부터 제C조[의D]까지" (groups 1-4) and the older "제A조[의B] 내지 제C조[의D]" (groups 1-2, 5-6)
 _RANGE_RE = re.compile(
     r"제(\d+)조(?:의(\d+))?\s*(?:부터\s*제(\d+)조(?:의(\d+))?\s*까지|내지\s*제(\d+)조(?:의(\d+))?)")
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=시행하고,)\s*|(?<=시행하며,)\s*|(?<=시행하되,)\s*")
-_SENT_SPLIT_RE =re.compile(r"(?<=다)\.\s+|(?:^|\s)다만,?\s*")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=시행하고,)\s*|(?<=시행하며,)\s*|(?<=시행하되,)\s*|(?<=시행하나,)\s*|(?<=시행하지만,)\s*")
+_SENT_SPLIT_RE = re.compile(r"(?<=다)\.(?:\s+|(?=다만))|(?:^|\s)다만,?\s*")
 
 
 def _dates_in(text: str) -> set[str]:
@@ -306,7 +307,9 @@ def _is_other_law_prefix(prefix: str) -> bool:
     prefix = prefix.rstrip()
     if prefix.endswith(("」", "』", "부칙")):
         return True
-    return prefix.endswith(("법", "법률", "령", "규칙")) and not prefix.endswith("이 법")
+    if prefix.endswith(("이 법", "이 법률", "본법", "개정법", "이 영", "이 규칙")):
+        return False  # this law
+    return prefix.endswith(("법", "법률", "령", "규칙"))
 
 
 def _names_article(sentence: str, article: int, branch: int, at_chunk_start: bool) -> bool:
@@ -425,6 +428,17 @@ _LEVEL_NAME = {v: k for k, v in _SCOPE_LEVEL.items()}
 _SCOPE_KIND = {"편": "part", "장": "chapter", "절": "section", "관": "subsection"}
 
 
+_QUOTED_LAW_RE = re.compile(
+    r"[「『][^」』]*[」』](?:\s*중)?(?:\s*제\d+(?:조|장|편|절|관|항|호|목)(?:의\d+)?)*")
+_ENFORCING_RE = re.compile(r"(?:부터|에|로)\s*시행\s*(?:한다|하고|하며|하되|하나|하지만|함)|시행일(?:은|을)")
+_ENFORCE_NOISE_RE = re.compile(r"이\s*(?:법|영|규칙)\s*시행\s*(?:당시|전|후|이후|일)")
+
+
+def _mask_quoted_laws(text: str) -> str:
+    """Replace 「…」/『…』 (with the 제N조/장 references attached to it) by '§'; what remains concerns this law."""
+    return _QUOTED_LAW_RE.sub("§", text)
+
+
 def _sentences(line: str) -> list[str]:
     return [seg for sent_ in _SENT_SPLIT_RE.split(line.strip()) for seg in _CLAUSE_SPLIT_RE.split(sent_)]
 
@@ -479,6 +493,8 @@ def _scope_chains(sentence: str) -> list[list[tuple]]:
     last_end = -1
     for m in _SCOPE_TOKEN_RE.finditer(sentence):
         if _is_other_law_prefix(sentence[:m.start()]):
+            # "민법 제3장" without 「」: cannot tell another law from an abbreviation of this one -> unresolved
+            chains.append([None, (_SCOPE_LEVEL[m.group(2)], m.group(1))])
             last_end = -1
             continue
         tok = (_SCOPE_LEVEL[m.group(2)], m.group(1) + (f"의{m.group(3)}" if m.group(3) else ""))
@@ -517,12 +533,20 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
 
     A sentence qualifies when it has '시행' (an item line under a "각 호" head needs none) and a date later
     than ``d`` (absolute, or computed from the 부칙's 공포일) or a date that cannot be computed (대통령령으로
-    정하는 날 ...; only in the chosen version's own 부칙, like ``scan_bupchik``'s ``unresolved``; a date <= d
-    in an older unit is irrelevant, and an uncomputable one there is settled by the later revision), and it
-    names a scope: 편/장/절/관 of this law, "~에 관한 부분/규정/사항", or any other wording that is not a
-    reference to this law's 제N조 (kind "other"). Left out: sentences that name this article (the article scan
-    owns them) or other articles only, the law-level "이 법은 … 시행한다", other laws' references
-    (「…」, "…법 제3장"), "다음과 같이 개정한다" chunks, dates <= d.
+    정하는 날 ...). An uncomputable date in the chosen version's own 부칙 is ``unresolved_dates``; in an
+    older unit it is ``settled_unresolved_dates`` (a later revision has taken effect since, so it cannot
+    decide in_force, but like ``scan_bupchik``'s ``settled_unresolved`` hit it still makes the scan
+    incomplete); a date <= d is irrelevant), and it names a scope: 편/장/절/관 of this law,
+    "~에 관한 부분/규정/사항", or (kind "other") any wording with no 제N조 that has an enforcing predicate
+    ("…부터 시행한다", "시행일은 …"; "이 법 시행 당시/전/후" is ignored, so 경과조치 deadlines are not flagged).
+    Left out: sentences that name this article (the article scan owns them) or other articles only, the
+    law-level "이 법은 … 시행한다" (kept when it also holds a scope token, a "관한 부분" phrase or 다만),
+    "다음과 같이 개정한다" chunks, dates <= d. 「…」/『…』 spans and the 제N조/장 attached to them are masked
+    first, so another law's reference inside a sentence does not hide this law's scope and a sentence naming
+    only another law's scope is excluded. "민법 제3장" without 「」 is ambiguous and stays unresolved;
+    "이 법률/본법/개정법/이 영/이 규칙 제N장" is this law. Under a "다음 각 호" head the items are
+    evaluated together with the head. Not covered by either scan: "…부터 적용한다" and "효력을
+    발생한다" wording. At most ``limit`` unresolved items are returned (reaching it means "or more").
 
     Chapter mapping: with ``structure`` (``law_structure`` of the chosen version's body; "개정규정" means the
     post-amendment numbering, which is that body) a 편/장/절/관 scope of the chosen version's own 부칙 is
@@ -556,33 +580,38 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                         head_kind = ""
                     if is_head:
                         head_sent = sent
-                        head_kind = ("whole" if _WHOLE_LAW_RE.match(body.strip())
-                                     else "article" if _ANY_ARTICLE_RE.search(body)
-                                     and not _SCOPE_TOKEN_RE.search(body) and not _SUBJECT_RE.search(body) else "scope")
+                        head_kind = "whole" if _WHOLE_LAW_RE.match(body.strip()) else "scope"
                     if is_item:
-                        if head_kind == "article":
-                            continue  # the items belong to the article named by the head (scan_bupchik)
                         if head_kind == "scope":
                             sent = head_sent + " " + sent  # the items give the dates of the head's scope
                             body = sent[_SENTENCE_HEAD_RE.match(sent).end():]
-                    if not (is_item or _ENFORCE_RE.search(sent)) or "「" in sent or "『" in sent:
+                    if not (is_item or _ENFORCE_RE.search(sent)):
                         continue
-                    if (is_head and head_kind != "scope") or (_WHOLE_LAW_RE.match(body.strip()) and not is_item) \
-                            or _names_article(sent, article, branch, at_chunk_start=(li == 0)):
+                    if _names_article(sent, article, branch, at_chunk_start=(li == 0)):
                         continue
-                    chains = _scope_chains(body)
-                    if not chains and _SCOPE_TOKEN_RE.search(body):
-                        continue  # only another law's 편/장/절/관 is named
-                    subject = bool(_SUBJECT_RE.search(body))
-                    own_article_refs = [m for m in _ANY_ARTICLE_RE.finditer(body)
-                                        if not _is_other_law_prefix(body[:m.start()])]
-                    if not (chains or subject) and (own_article_refs or _ANY_ARTICLE_RE.search(body) or is_item):
-                        continue  # ties articles (of this or another law) / an item without a scope: not a scope sentence
+                    mbody = _mask_quoted_laws(body)
+                    chains = _scope_chains(mbody)
+                    subject_m = _SUBJECT_RE.search(mbody)
+                    subject = bool(subject_m) and "§" not in mbody[:subject_m.start()]
+                    if is_head and head_kind != "scope":
+                        continue
+                    if (_WHOLE_LAW_RE.match(body.strip()) and not is_item
+                            and not (chains or subject or "다만" in sent)):
+                        continue
+                    if not chains and _SCOPE_TOKEN_RE.search(mbody):
+                        continue
+                    own_article_refs = [m for m in _ANY_ARTICLE_RE.finditer(mbody)
+                                        if not _is_other_law_prefix(mbody[:m.start()])]
+                    if not (chains or subject) and (_ANY_ARTICLE_RE.search(mbody) or is_item or "§" in mbody):
+                        continue  # ties articles / an item without a scope / only another law: not a scope sentence
                     if own_article_refs and not chains:
                         continue
+                    if not chains:  # subject / other: only an enforcing predicate makes it a 시행일 clause
+                        if not _ENFORCING_RE.search(_ENFORCE_NOISE_RE.sub(" ", mbody)):
+                            continue
                     rel_dates, unresolved = _relative_dates(sent, announced)
                     later = sorted(x for x in _dates_in(sent) | rel_dates if x > d)
-                    unresolved_dates = unresolved if (unresolved and is_own and not later) else []
+                    unresolved_dates = unresolved if (unresolved and not later) else []
                     if not later and not unresolved_dates:
                         continue
                     ranged = any(None in c for c in chains)  # "제2장부터 제3장까지": the members are not mapped
@@ -598,7 +627,7 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                         if rel_dates:
                             hit["computed_from_announcement"] = sorted(rel_dates)
                         if unresolved_dates:
-                            hit["unresolved"] = unresolved_dates
+                            hit["unresolved" if is_own else "settled_unresolved"] = unresolved_dates
                         hits.append(hit)
                         continue
                     if len(unresolved_scopes) >= limit:
@@ -611,7 +640,7 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                         kind = "other"
                     item = dict(base, text=sent.strip()[:300], later_dates=later, scope_kind=kind)
                     if unresolved_dates:
-                        item["unresolved_dates"] = unresolved_dates
+                        item["unresolved_dates" if is_own else "settled_unresolved_dates"] = unresolved_dates
                     unresolved_scopes.append(item)
     return hits, unresolved_scopes
 
