@@ -182,7 +182,7 @@ def test_legacy_session_flow_unchanged(env):
     with TestClient(http_server.create_app()) as c:
         h = legacy_session(c)
         tools = _result(legacy(c, h, "tools/list", rid=2), 2)["tools"]
-        assert len(tools) == 72
+        assert len(tools) == 73
         res = _result(legacy(c, h, "tools/call", {"name": "law_search", "arguments": {"query": "민법"}},
                              rid=3), 3)
         assert res["_meta"]["lexlink/upstream_calls"] == len(seen) >= 1
@@ -269,7 +269,7 @@ def test_modern_stateless_flow(env):
         r = modern(c, "tools/list", rid=2)
         assert r.status_code == 200 and "mcp-session-id" not in r.headers
         tools = _result(r, 2)["tools"]
-        assert len(tools) == 72 and all("lexlink/policy" in t["_meta"] for t in tools)
+        assert len(tools) == 73 and all("lexlink/policy" in t["_meta"] for t in tools)
         r = modern_call(c, "law_search", {"query": "민법"}, rid=3)
         assert r.status_code == 200 and "mcp-session-id" not in r.headers
         res = _result(r, 3)
@@ -637,7 +637,7 @@ def test_in_process_both_eras_count_and_policy(env, mode):
 
     res, tools = asyncio.run(run())
     assert res.meta["lexlink/upstream_calls"] == len(seen) >= 1
-    assert len(tools) == 72 and all("lexlink/policy" in (t.meta or {}) for t in tools)
+    assert len(tools) == 73 and all("lexlink/policy" in (t.meta or {}) for t in tools)
 
 
 @pytest.mark.parametrize("mode,version", [("legacy", LEGACY), ("auto", MODERN)])
@@ -657,4 +657,4 @@ def test_stdio_both_eras(mode, version):
     negotiated, res, tools = asyncio.run(asyncio.wait_for(run(), timeout=60))
     assert negotiated == version
     assert not res.is_error and res.meta["lexlink/upstream_calls"] == 0
-    assert len(tools) == 72
+    assert len(tools) == 73

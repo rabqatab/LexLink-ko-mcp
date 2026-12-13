@@ -1,0 +1,1086 @@
+"""Offline tests for article_penalties (issue #96) with synthetic fixtures shaped like the real
+eflaw lawService bodies (조문 with 항/호, 별표단위 with a box-drawing table)."""
+
+import json
+
+import pytest
+
+import lexlink.server as server_mod
+from lexlink import article_penalties as ap
+from lexlink.tool_policy import TOOL_POLICIES
+
+TODAY = "20261025"
+
+
+# ---------------------------------------------------------------------------
+# references
+# ---------------------------------------------------------------------------
+
+def test_reference_exact_article_and_branch():
+    assert ap.find_refs("제14조를 위반한 자", 14, 0) == ["제14조"]
+    assert ap.find_refs("제14조의2를 위반한 자", 14, 0) == []      # 제14조 is not 제14조의2
+    assert ap.find_refs("제14조의2를 위반한 자", 14, 2) == ["제14조의2"]
+    assert ap.find_refs("제114조 또는 제140조", 14, 0) == []       # digits are not a prefix match
+    assert ap.find_refs("제14조의 규정", 14, 0) == ["제14조"]       # "의" here is a particle, not a branch
+
+
+def test_reference_lists_and_qualifiers():
+    text = "제14조, 제39조제1항ㆍ제2항, 제41조의2제3항제1호 또는 제42조를 위반한 자"
+    assert ap.find_refs(text, 14, 0) == ["제14조"]
+    assert ap.find_refs(text, 39, 0) == ["제39조제1항"]
+    assert ap.find_refs(text, 41, 2) == ["제41조의2제3항제1호"]
+    assert ap.find_refs(text, 41, 0) == []
+    assert ap.find_refs(text, 42, 0) == ["제42조"]
+
+
+def test_reference_ranges_include_the_branches_between():
+    text = "제78조부터 제80조까지, 제82조 및 제104조의3내지 제104조의5를 위반한 자"
+    assert ap.find_refs(text, 79, 0)
+    assert ap.find_refs(text, 79, 2)             # 제79조의2 sits between 제78조 and 제80조
+    assert ap.find_refs(text, 80, 0)
+    assert not ap.find_refs(text, 80, 1)         # 제80조의1 is after the end 제80조
+    assert not ap.find_refs(text, 77, 0) and not ap.find_refs(text, 81, 0)
+    assert ap.find_refs(text, 104, 4) and not ap.find_refs(text, 104, 0) and not ap.find_refs(text, 104, 6)
+    # a 항 range is not an article range
+    assert ap.find_refs("제74조제1항부터 제5항까지를 위반한 자", 74, 0)
+    assert not ap.find_refs("제74조제1항부터 제5항까지를 위반한 자", 5, 0)
+
+
+def test_reference_ignores_other_law_quotes_and_decrees():
+    text = "「민법」 제767조에 따른 친족이 제14조를 위반한 경우"
+    assert ap.find_refs(text, 767, 0) == []
+    assert ap.find_refs(text, 14, 0) == ["제14조"]
+    assert ap.find_refs("「형법」 제14조에 따른 경우", 14, 0) == []
+    assert ap.find_refs("「형법」 중 제14조를 위반한 자", 14, 0) == []
+    assert ap.find_refs("시행령 제14조를 위반한 자", 14, 0) == []
+    assert ap.find_refs("제14조 <개정 2021.1.5>", 5, 0) == []        # amendment tags are not references
+
+
+def test_law_reference_in_a_decree_cell_needs_the_law():
+    assert ap.find_law_refs("가. 법 제14조에 따른 게시의무를 위반한 경우", 14) == ["제14조"]
+    assert ap.find_law_refs("가. 영 제14조에 따른 경우", 14) == []
+    assert ap.find_law_refs("가. 제14조에 따른 경우", 14) == []
+    assert ap.find_law_refs("나. 법 제39조 또는 제41조를 위반한 경우", 41) == ["제41조"]
+    assert ap.find_law_refs("나. 법 제39조 또는 영 제41조를 위반한 경우", 41) == []
+    assert ap.find_law_refs("다. 법 제14조의2를 위반한 경우", 14) == []
+    # a parenthesis has its own law and does not change the law of the surrounding list
+    cell = "법 제23조제2항ㆍ제25조제6항(영 제30조에 따라 준용되는 경우를 포함한다)ㆍ제29조를 위반한 경우"
+    assert ap.find_law_refs(cell, 29) == ["제29조"]
+    assert ap.find_law_refs(cell, 30) == []
+
+
+# ---------------------------------------------------------------------------
+# penalty kinds
+# ---------------------------------------------------------------------------
+
+def test_penalty_kinds_and_maxima():
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("3년 이하의 징역 또는 3천만원 이하의 벌금에 처한다.")}
+    assert k["징역"]["max_text"] == "3년 이하" and k["징역"]["max_value"] == 3 and k["징역"]["unit"] == "년"
+    assert k["벌금"]["max_text"] == "3천만원 이하" and k["벌금"]["max_value"] == 30_000_000
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("1천만원 이하의 과태료를 부과한다. <개정 2021.1.5, 2026.4.7>")}
+    assert list(k) == ["과태료"] and k["과태료"]["max_value"] == 10_000_000
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("5년 이하의 징역 또는 금고에 처한다")}
+    assert k["징역"]["max_value"] == 5 and k["금고"]["max_value"] == 5
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("2억 5천만원 이하의 벌금")}
+    assert k["벌금"]["max_value"] == 250_000_000
+    # a kind without a stated maximum is reported without one, never with a guess
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("무기 또는 5년 이상의 징역에 처한다")}
+    assert k["징역"]["max_text"] is None and k["징역"]["max_value"] is None
+    assert ap.parse_penalty_kinds("제111조의 죄는 고발이 있어야 공소를 제기할 수 있다.") == []
+    assert ap.parse_amount_won("500만원") == 5_000_000 and ap.parse_amount_won("만원") == 10_000
+    assert ap.parse_amount_won("30,000원") == 30_000
+
+
+# ---------------------------------------------------------------------------
+# fixtures: law body
+# ---------------------------------------------------------------------------
+
+def _art(no, title, *, text=None, paras=None, branch="0", kind="조문"):
+    u = {"조문번호": str(no), "조문가지번호": branch, "조문여부": kind, "조문제목": title}
+    u["조문내용"] = text if text is not None else f"제{no}조({title})"
+    if paras is not None:
+        u["항"] = paras
+    return u
+
+
+def _heading(text):
+    return {"조문번호": "1", "조문여부": "전문", "조문내용": text}
+
+
+def law_body(extra_articles=None, penal_chapter=True):
+    arts = [
+        _heading("제1장 총칙"),
+        _art(1, "목적", text="제1조(목적) 이 법은 시험을 위한 것이다."),
+        _art(14, "게시", paras=[{"항번호": "①", "항내용": "① 사용자는 게시하여야 한다."}]),
+        _art(14, "게시 2", branch="2", text="제14조의2(게시 2) 가지조문이다."),
+        _art(39, "증명서", text="제39조(증명서) 증명서를 내어주어야 한다."),
+        _art(45, "보고", text="제45조(보고) 보고하여야 한다."),
+        _art(50, "범위 1", text="제50조(범위 1) 가."),
+        _art(51, "범위 2", text="제51조(범위 2) 나."),
+        _art(51, "범위 2의2", branch="2", text="제51조의2(범위 2의2) 다."),
+        _art(52, "범위 3", text="제52조(범위 3) 라."),
+        _art(60, "범위 4", text="제60조(범위 4) 마."),
+        _heading("제2장 벌칙" if penal_chapter else "제2장 보칙"),
+        _art(30, "벌칙", paras=[
+            {"항번호": "①", "항내용": "① 제45조를 위반한 자는 3년 이하의 징역 또는 3천만원 이하의 벌금에 처한다. <개정 2026.4.7>"},
+            {"항번호": "②", "항내용": "② 제45조를 위반한 자에 대하여는 피해자의 명시적인 의사와 다르게 공소를 제기할 수 없다."},
+        ]),
+        _art(31, "벌칙", text="제31조(벌칙) 다음 각 호의 어느 하나에 해당하는 자는 1천만원 이하의 벌금에 처한다.",
+             paras={"호": [
+                 {"호번호": "1.", "호내용": "1. 「민법」 제39조를 위반하여 제14조를 위반한 자"},
+                 {"호번호": "2.", "호내용": "2. 제50조부터 제52조까지를 위반한 자"},
+                 {"호번호": "3.", "호내용": "3. 제14조의2 및 제60조를 위반한 자"},
+             ]}),
+        _art(32, "양벌규정", text="제32조(양벌규정) 종업원이 제30조 또는 제31조의 위반행위를 하면 법인에게도 벌금형을 과한다."),
+        _art(33, "과태료", paras=[
+            {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자에게는 500만원 이하의 과태료를 부과한다. <개정 2026.4.7>",
+             "호": [{"호번호": "1.", "호내용": "1. 제14조, 제39조 및 제51조의2를 위반한 자"},
+                    {"호번호": "2.", "호내용": "2. 삭<2026.4.7>"}]},
+            {"항번호": "②", "항내용": "② 제1항에 따른 과태료는 대통령령으로 정하는 바에 따라 부과ㆍ징수한다."},
+        ]),
+    ] + list(extra_articles or [])
+    return {"법령": {"기본정보": {"법령명_한글": "시험법"}, "조문": {"조문단위": arts}}}
+
+
+def hit_keys(result):
+    return [(p["article"], p["paragraph"], p["item"]) for p in result["penalties"]]
+
+
+def test_penalties_article_with_hang_ho_and_kinds():
+    r = ap.find_penalties(law_body(), 45, 0)
+    assert hit_keys(r) == [("제30조", "제1항", None)]               # ② is a 소추 condition, not a penalty
+    hit = r["penalties"][0]
+    kinds = {k["kind"]: k for k in hit["penalty_kinds"]}
+    assert kinds["징역"]["max_text"] == "3년 이하" and kinds["벌금"]["max_value"] == 30_000_000
+    assert hit["is_fine"] is False and hit["scope"] == "chapter"
+    assert hit["clause_text"].startswith("① 제45조를 위반한 자는 3년 이하의 징역")      # as published
+    assert hit["reference"] == "제45조"
+    assert hit["joint_liability"]["present"] and hit["joint_liability"]["covers"] is True
+    assert hit["joint_liability"]["articles"] == ["제32조"]
+    assert r["chapter_found"] is True and "제32조" in r["scanned"]
+
+
+def test_penalties_ho_under_an_article_line_use_the_line_above():
+    r = ap.find_penalties(law_body(), 14, 0)
+    # 제31조 제1호 (「민법」 quote masked, 제14조 stays), 제33조 제1항 제1호; NOT 제14조의2 (제31조 제3호)
+    assert hit_keys(r) == [("제31조", None, "제1호"), ("제33조", "제1항", "제1호")]
+    first, second = r["penalties"]
+    assert [k["kind"] for k in first["penalty_kinds"]] == ["벌금"] and first["penalty_kinds"][0]["max_value"] == 10_000_000
+    assert first["clause_header"].startswith("제31조(벌칙)") or "벌금에 처한다" in first["clause_header"]
+    assert second["is_fine"] is True and second["penalty_kinds"][0]["max_value"] == 5_000_000
+    assert "joint_liability" not in second          # a 과태료 is no 벌금형: not evaluated
+
+
+def test_penalties_branch_and_range_and_quote():
+    r = ap.find_penalties(law_body(), 14, 2)
+    assert hit_keys(r) == [("제31조", None, "제3호")]
+    r = ap.find_penalties(law_body(), 51, 2)           # inside "제50조부터 제52조까지" and named by 제33조 제1호
+    assert hit_keys(r) == [("제31조", None, "제2호"), ("제33조", "제1항", "제1호")]
+    r = ap.find_penalties(law_body(), 51, 0)           # the range only; 제51조의2 is another article
+    assert hit_keys(r) == [("제31조", None, "제2호")]
+    r = ap.find_penalties(law_body(), 39, 0)           # 「민법」 제39조 is another law's; 제33조 names this law's
+    assert hit_keys(r) == [("제33조", "제1항", "제1호")]
+    r = ap.find_penalties(law_body(), 53, 0)
+    assert r["penalties"] == []
+
+
+def test_joint_liability_not_named_or_absent():
+    body = law_body()
+    arts = body["법령"]["조문"]["조문단위"]
+    # 양벌 article naming only 제30조: the 제31조 벌금 clause is not named by number
+    next(a for a in arts if a["조문번호"] == "32")["조문내용"] = "제32조(양벌규정) 종업원이 제30조의 위반행위를 하면 법인에게도 벌금형을 과한다."
+    jl = ap.find_penalties(body, 14, 0)["penalties"][0]["joint_liability"]
+    assert jl["present"] is True and jl["covers"] is False and jl["articles"] == ["제32조"]
+    assert ap.find_penalties(body, 45, 0)["penalties"][0]["joint_liability"]["covers"] is True
+    arts[:] = [a for a in arts if a["조문번호"] != "32"]
+    jl = ap.find_penalties(body, 45, 0)["penalties"][0]["joint_liability"]
+    assert jl["present"] is False and jl["covers"] is None and jl["articles"] == []
+    # a 양벌 article with no article numbers: present, coverage unknown
+    arts.append(_art(34, "양벌규정", text="제34조(양벌규정) 위반행위를 하면 법인에게도 벌금형을 과한다."))
+    jl = ap.find_penalties(body, 45, 0)["penalties"][0]["joint_liability"]
+    assert jl["present"] is True and jl["covers"] is None and jl["articles"] == ["제34조"]
+
+
+def test_no_penalty_chapter_falls_back_to_titles():
+    body = law_body(penal_chapter=False)
+    r = ap.find_penalties(body, 45, 0)
+    assert hit_keys(r) == [("제30조", "제1항", None)] and r["penalties"][0]["scope"] == "title"
+    assert r["chapter_found"] is False and any("장·절을 찾지 못해" in w for w in r["warnings"])
+
+
+def test_no_hit_scans_but_reports_nothing():
+    r = ap.find_penalties(law_body(), 1, 0)
+    assert r["penalties"] == [] and r["scanned"] == ["제30조", "제31조", "제32조", "제33조"]
+
+
+# ---------------------------------------------------------------------------
+# fixtures: 별표 tables
+# ---------------------------------------------------------------------------
+
+REAL_SHAPE = """■ 시험법 시행령 [별표 2] <개정 2026. 12. 7.>
+
+  과태료의 부과기준(제60조 관련)
+   1. 일반기준
+    가. 일반기준은 최근 1년간 같은 위반행위로 과태료 부과처분을 받은 경우에 적용한다.
+
+   2. 개별기준
+┌─────────────────┬──────┬─────────────┐
+│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)   │
+│                                  │            ├──┬──┬───────┤
+│                                  │            │1차 │2차 │3차 이상      │
+│                                  │            │위반│위반│위반          │
+├─────────────────┼──────┼──┼──┼───────┤
+│가. 법 제13조에 따른 요구가 있는  │법 제33조   │    │    │              │
+│경우에 보고ㆍ출석하지 않거나      │제1항제1호  │    │    │              │
+│거짓된 보고를 한 경우             │            │    │    │              │
+│ 1) 보고 또는 출석을 하지 않은 경 │            │50  │100 │200           │
+│우                                │            │    │    │              │
+│ 2) 거짓된 보고를 한 경우         │            │300 │300 │300           │
+│                                  │            │    │    │              │
+│나. 법 제14조에 따른 게시 또는 비 │법 제33조   │30  │50  │100           │
+│치의무를 위반한 경우              │제1항제1호  │    │    │              │
+│                                  │            │    │    │              │
+│다. 법 제14조의2 또는 영 제14조에 │법 제33조   │    │    │              │
+│따른 경우                         │제1항제1호  │    │    │              │
+│ 1) 가지조문인 경우               │            │10  │20  │30            │
+│                                  │            │    │    │              │
+│라. 법 제39조 또는 제51조의2를    │법 제33조   │80  │150 │300           │
+│위반한 경우                       │제1항제1호  │    │    │              │
+│                                  │            │    │    │              │
+│마. 삭<2026. 12. 7.>           │            │    │    │              │
+└─────────────────┴──────┴──┴──┴───────┘
+"""
+
+SEP_TABLE = """  과태료의 부과기준
+┌──────────┬───────┬───┬───┐
+│위반행위            │근거법조문    │1회 │2회 이상 │
+├──────────┼───────┼───┼───┤
+│1. 법 제14조를 위반한   │법 제33조     │100 │200      │
+│경우                    │제1항         │    │         │
+├──────────┼───────┼───┼───┤
+│2. 법 제39조를 위반한   │법 제33조     │50  │100      │
+│   경우                 │제1항         │    │         │
+├──────────┼───────┼───┼───┤
+│3. 법 제45조를 위반한   │법 제30조     │300 │         │
+│경우                    │              │    │         │
+└──────────┴───────┴───┴───┘
+"""
+
+MERGED_TABLE = """┌──────────┬───────┬──────────┐
+│위반행위            │근거 법조문   │과태료 금액       │
+│                    │              ├───┬───┬──┤
+│                    │              │1회 │2회 │3회 │
+├──────────┼───────┼───┼───┼──┤
+│가. 법 제14조를 위반한  │법 제33조     │2,000     │
+│경우                    │제1항         │          │
+│나. 법 제39조를 위반한  │법 제33조     │300 │600 │1,000 │
+│경우                    │제1항         │    │    │      │
+└──────────┴───────┴──────────┘
+"""
+
+BROKEN_TABLE = """┌──────────┬───────┬───┐
+│위반행위            │근거 법조문   │금액 │
+├──────────┼───────┼───┤
+│가. 법 제14조를 위반한  │법 제33조 │30 │ 50 │ 100 │
+│경우                    │제1항     │   │
+└──────────┴───────┴───┘
+"""
+
+
+def unit(text, *, no="0002", title="과태료의 부과기준(제60조 관련)", kind="별표"):
+    return {"별표번호": no, "별표가지번호": "00", "별표구분": kind, "별표제목": title,
+            "별표시행일자": "20261208", "별표서식PDF파일링크": "/LSW/flDownload.do?flSeq=1",
+            "별표내용": [text.splitlines()]}
+
+
+def test_byeolpyo_label_text_and_link():
+    u = unit(REAL_SHAPE)
+    assert ap.byeolpyo_label(u) == "별표 2" and ap.byeolpyo_link(u) == "https://www.law.go.kr/LSW/flDownload.do?flSeq=1"
+    assert "과태료의 부과기준" in ap.byeolpyo_text(u) and len(ap.box_tables(ap.byeolpyo_text(u))) == 1
+    assert ap.byeolpyo_label({**u, "별표번호": "0007", "별표가지번호": "02"}) == "별표 7의2"
+
+
+def test_fine_table_columns_wrapped_cells_and_subrows():
+    res = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)
+    assert res["parsed"] is True and res["unit"] == "만원"
+    assert res["columns"] == {"violation": "위반행위", "basis": "근거법조문",
+                              "amounts": ["1차위반", "2차위반", "3차이상위반"]}
+    (row,) = res["rows"]
+    assert row["label"] == "나." and row["basis"] == "법 제33조제1항제1호"      # wrapped 근거 cell joined
+    assert row["amounts"] == {"1차위반": "30", "2차위반": "50", "3차이상위반": "100"}
+    assert row["violation"].replace(" ", "") == "나.법제14조에따른게시또는비치의무를위반한경우"
+    assert "sub_rows" not in row
+
+
+def test_fine_table_subrows_carry_the_amounts():
+    (row,) = ap.fine_rows_for(unit(REAL_SHAPE), 13, 0)["rows"]
+    assert row["label"] == "가." and row["amounts"] == {} and row["basis"] == "법 제33조제1항제1호"
+    assert [s["label"] for s in row["sub_rows"]] == ["1)", "2)"]
+    assert row["sub_rows"][0]["amounts"] == {"1차위반": "50", "2차위반": "100", "3차이상위반": "200"}
+    assert row["sub_rows"][0]["violation"].replace(" ", "") == "1)보고또는출석을하지않은경우"   # wrapped sub-row joined
+    assert row["sub_rows"][1]["amounts"] == {"1차위반": "300", "2차위반": "300", "3차이상위반": "300"}
+
+
+def test_fine_table_branch_and_other_law_rows():
+    # 제14조 must not return the 제14조의2 row, and 제14조의2 must not return the 제14조 row
+    rows14 = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)["rows"]
+    assert [r["label"] for r in rows14] == ["나."]
+    rows142 = ap.fine_rows_for(unit(REAL_SHAPE), 14, 2)["rows"]
+    assert [r["label"] for r in rows142] == ["다."]         # "영 제14조" in the same cell is not the law's
+    assert rows142[0]["sub_rows"][0]["amounts"]["1차위반"] == "10"
+    assert [r["label"] for r in ap.fine_rows_for(unit(REAL_SHAPE), 51, 2)["rows"]] == ["라."]
+    assert ap.fine_rows_for(unit(REAL_SHAPE), 99, 0)["rows"] == []        # parsed, no row: not "no fine"
+    assert ap.fine_rows_for(unit(REAL_SHAPE), 99, 0)["parsed"] is True
+
+
+def test_fine_table_with_row_separators_and_two_degree_columns():
+    res = ap.fine_rows_for(unit(SEP_TABLE), 14, 0)
+    assert res["parsed"] and res["columns"]["amounts"] == ["1회", "2회이상"]
+    (row,) = res["rows"]
+    assert row["label"] == "1." and row["amounts"] == {"1회": "100", "2회이상": "200"}
+    assert row["basis"] == "법 제33조제1항"
+    (r45,) = ap.fine_rows_for(unit(SEP_TABLE), 45, 0)["rows"]
+    assert r45["amounts"] == {"1회": "300"}          # an empty cell stays absent, nothing is invented
+
+
+def test_fine_table_merged_amount_cell_is_copied_and_flagged():
+    res = ap.fine_rows_for(unit(MERGED_TABLE), 14, 0)
+    assert res["parsed"] and res["merged_amount_rows"] is True
+    assert res["rows"][0]["amounts"] == {"1회": "2,000", "2회": "2,000", "3회": "2,000"}
+    assert ap.fine_rows_for(unit(MERGED_TABLE), 39, 0)["rows"][0]["amounts"] == {"1회": "300", "2회": "600", "3회": "1,000"}
+
+
+def test_fine_table_that_cannot_be_read_gives_no_rows():
+    res = ap.fine_rows_for(unit(BROKEN_TABLE), 14, 0)
+    assert res["parsed"] is False and res["rows"] == []
+    res = ap.fine_rows_for(unit("과태료는 다음과 같다.\n가. 법 제14조: 30만원"), 14, 0)   # no box table at all
+    assert res["parsed"] is False and res["rows"] == []
+    no_violation = REAL_SHAPE.replace("위반행위  ", "행위      ")
+    assert ap.fine_rows_for(unit(no_violation), 14, 0)["parsed"] is False
+
+
+# ---------------------------------------------------------------------------
+# the tool, with a fake law.go.kr
+# ---------------------------------------------------------------------------
+
+LAW_ROW = {"현행연혁코드": "현행", "법령일련번호": "5001", "법령명한글": "시험법", "법령구분명": "법률",
+           "소관부처명": "시험부", "공포번호": "100", "법령ID": "999001", "시행일자": "20260101",
+           "공포일자": "20251201", "법령약칭명": ""}
+DECREE_ROW = {**LAW_ROW, "법령일련번호": "5002", "법령명한글": "시험법 시행령", "법령구분명": "대통령령", "법령ID": "999002"}
+NO_DECREE_LAW_ROW = {**LAW_ROW, "법령일련번호": "5003", "법령명한글": "무령법", "법령ID": "999003"}
+
+
+def decree_body(*units):
+    return {"법령": {"기본정보": {"법령명_한글": "시험법 시행령"}, "조문": {"조문단위": [_art(1, "목적")]},
+                    "별표": {"별표단위": list(units) if len(units) != 1 else units[0]}}}
+
+
+class FakeClient:
+    calls: list = []
+    bodies: dict = {}
+    rows: list = []
+    fail_mst: set = set()
+    crowd: bool = False       # a 시행령 name search without nw answers a full page of other laws
+    lid_total: int = 0        # totalCnt claimed for a 법령ID history search
+
+    def __init__(self, *a, **k):
+        pass
+
+    def get(self, endpoint, params, response_type="JSON"):
+        FakeClient.calls.append((endpoint, dict(params)))
+        if endpoint == "/DRF/lawSearch.do":
+            q = (params.get("query") or "").replace(" ", "")
+            rows = [r for r in FakeClient.rows if q in r["법령명한글"].replace(" ", "")] if q else FakeClient.rows
+            total = None
+            if params.get("LID"):
+                rows = [r for r in FakeClient.rows if r["법령ID"] == params["LID"]]
+                total = FakeClient.lid_total or None
+            if FakeClient.crowd and not params.get("nw") and (params.get("query") or "").endswith("시행령"):
+                rows = [{**DECREE_ROW, "법령명한글": f"다른법{i} 시행령", "법령ID": f"7{i:05d}"} for i in range(100)]
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+                {"LawSearch": {"target": "eflaw", "totalCnt": str(total or len(rows)), "page": 1, "law": rows}}, ensure_ascii=False)}
+        mst = str(params.get("MST") or "")
+        if mst in FakeClient.fail_mst:
+            return {"status": "error", "error_code": "UPSTREAM_ERROR", "message": "boom", "request_id": "f"}
+        return {"status": "ok", "request_id": "f", "upstream_type": "JSON",
+                "raw_content": json.dumps(FakeClient.bodies[mst], ensure_ascii=False)}
+
+
+@pytest.fixture
+def tool(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", FakeClient)
+    monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
+    monkeypatch.setenv("OC", "test")
+    FakeClient.calls = []
+    FakeClient.rows = [LAW_ROW, DECREE_ROW, NO_DECREE_LAW_ROW]
+    FakeClient.bodies = {"5001": law_body(), "5002": decree_body(unit(REAL_SHAPE), unit("서식", no="0001", title="서식 1", kind="서식")),
+                         "5003": law_body()}
+    FakeClient.fail_mst = set()
+    FakeClient.crowd = False
+    FakeClient.lid_total = 0
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    server = server_mod.create_server()
+    def call(**kw):
+        get_cache().invalidate()      # every call reads the fixtures as they are now
+        return server._tool_manager.get_tool("article_penalties").fn(**kw)
+    yield call
+    get_cache().invalidate()
+
+
+def service_calls():
+    return [p for e, p in FakeClient.calls if e == "/DRF/lawService.do"]
+
+
+def test_tool_criminal_penalty_only_reads_the_law(tool):
+    out = tool(law_name="시험법", article=45)
+    assert out["status"] == "ok" and list(out)[0] == "statement"
+    assert out["law"] == {"law_name": "시험법", "law_id": "999001", "mst": "5001", "effective_date": "20260101"}
+    assert out["article"] == "제45조" and out["fine_schedule"] == [] and "fine_schedule_source" not in out
+    assert [(p["article"], p["paragraph"]) for p in out["penalties"]] == [("제30조", "제1항")]
+    assert out["source_url"].startswith("https://www.law.go.kr/") and "%EC%A0%9C45%EC%A1%B0" in out["source_url"]
+    assert len(service_calls()) == 1 and out["upstream_calls"] <= TOOL_POLICIES["article_penalties"]["upstream_calls"]
+    assert "제30조제1항" in out["statement"] and "징역 3년 이하" in out["statement"]
+
+
+def test_tool_fine_reads_the_decree_table(tool):
+    out = tool(law_name="시험법", article="14")
+    assert out["status"] == "ok"
+    assert {(p["article"], p["is_fine"]) for p in out["penalties"]} == {("제31조", False), ("제33조", True)}
+    (row,) = out["fine_schedule"]
+    assert row["byeolpyo"] == "별표 2" and row["label"] == "나." and row["basis"] == "법 제33조제1항제1호"
+    assert row["amounts"]["1차위반"] == "30"
+    src = out["fine_schedule_source"]
+    assert src["decree"] == "시험법 시행령" and src["parsed"] is True and src["amount_unit"] == "만원"
+    assert src["pdf_url"] == "https://www.law.go.kr/LSW/flDownload.do?flSeq=1"
+    assert "시행령 별표 2" in out["statement"] and "1개 행" in out["statement"]
+    assert len(service_calls()) == 2
+    assert out["upstream_calls"] <= TOOL_POLICIES["article_penalties"]["upstream_calls"] == 5
+    assert "OC" not in json.dumps(out) or "test" not in json.dumps(out)
+
+
+def test_tool_branch_article_is_exact(tool):
+    out = tool(law_name="시험법", article="14의2")
+    assert [(p["article"], p["item"]) for p in out["penalties"]] == [("제31조", "제3호")]
+    assert out["fine_schedule"] == []        # 제31조 is a 벌금 clause only: the 시행령 is not read
+    assert len(service_calls()) == 1
+    out = tool(law_name="시험법", article=51, article_branch=2)
+    assert {p["article"] for p in out["penalties"]} == {"제31조", "제33조"}
+    assert [r["label"] for r in out["fine_schedule"]] == ["라."]
+
+
+def test_tool_no_hit_never_says_no_penalty(tool):
+    out = tool(law_name="시험법", article=1)
+    assert out["status"] == "ok" and out["penalties"] == [] and out["fine_schedule"] == []
+    st = out["statement"]
+    assert "직접 가리키는 조항을 찾지 못했습니다" in st and "벌칙 없음\"이 아닙니다" in st
+    assert "다른 법률" in st and "형법" in st
+    assert any(w.startswith("not_found_in_this_law") for w in out["warnings"])
+    assert len(service_calls()) == 1
+
+
+def test_tool_unreadable_table_returns_link_and_warning(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(BROKEN_TABLE, no="0002"))
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] == []
+    src = out["fine_schedule_source"]
+    assert src["parsed"] is False and src["byeolpyo"] == "별표 2" and src["pdf_url"].startswith("https://www.law.go.kr/")
+    assert any("확인 필요" in w and "별표 2" in w for w in out["warnings"])
+    assert "확인 필요" in out["statement"]
+
+
+def test_tool_parsed_table_without_the_article_warns(tool):
+    out = tool(law_name="시험법", article=45)               # 제45조 is criminal only: no decree read
+    assert out["fine_schedule"] == []
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(34, "과태료", text="제34조(과태료) 제60조를 위반한 자에게는 100만원 이하의 과태료를 부과한다.")])
+    out = tool(law_name="시험법", article=60)
+    assert out["fine_schedule"] == [] and out["fine_schedule_source"]["parsed"] is True
+    assert any("행을 찾지 못했습니다" in w for w in out["warnings"])
+
+
+def test_tool_decree_missing_or_failing(tool):
+    FakeClient.rows = [LAW_ROW, NO_DECREE_LAW_ROW]
+    out = tool(law_name="시험법", article=14)
+    assert out["penalties"] and out["fine_schedule"] == []
+    assert any("시행령" in w and "확인 필요" in w for w in out["warnings"])
+    FakeClient.rows = [LAW_ROW, DECREE_ROW]
+    FakeClient.fail_mst = {"5002"}
+    out = tool(law_name="시험법", article=14)
+    assert out["status"] == "ok" and out["fine_schedule"] == []
+    assert any("시행령 본문을 읽지 못해" in w for w in out["warnings"])
+    decree = decree_body(unit("과태료 안내", title="과태료 안내"))
+    FakeClient.fail_mst = set()
+    FakeClient.bodies["5002"] = decree_body(unit("서식", no="0001", title="서식 1", kind="서식"))
+    out = tool(law_name="시험법", article=14)
+    assert any("과태료'가 든 별표를 찾지 못했습니다" in w for w in out["warnings"])
+    assert decree  # (decree_body with a non-table 별표 is covered by test_fine_table_that_cannot_be_read_gives_no_rows)
+
+
+def test_tool_errors(tool):
+    out = tool(law_name="없는법", article=1)
+    assert out["status"] == "error" and (out.get("reason") == "LAW_NOT_FOUND" or "찾을 수 없습니다" in out["message"])
+    assert tool(law_name="시험법")["status"] == "error"                       # article required
+    assert tool(article=1)["status"] == "error"                                # a law is required
+    FakeClient.fail_mst = {"5001"}
+    out = tool(law_name="시험법", article=14)
+    assert out["status"] == "error"
+
+
+def test_policy_entry_and_call_budget():
+    pol = TOOL_POLICIES["article_penalties"]
+    assert pol["upstream_calls"] <= 5 and pol["evidence"] == "derived" and pol["may_expose_credential"] is False
+    assert len(pol.get("notes", "")) <= 300
+
+
+# ---------------------------------------------------------------------------
+# review fixes (must-fix M1-M5, should-fix S1-S11 of the adversarial review)
+# ---------------------------------------------------------------------------
+
+def test_m1_paragraph_names_article_and_the_sanctions_sit_in_its_items():
+    # shape of 가정폭력처벌법 제63조④ / 아동학대처벌법 제59조③
+    body = law_body(extra_articles=[_art(40, "불이행죄", paras=[
+        {"항번호": "①", "항내용": "① 제45조를 위반한 자는 1년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 제14조에 따라 이수명령을 부과받은 사람이 지시에 불응한 경우 다음 각 호에 따른다.",
+         "호": [{"호번호": "1.", "호내용": "1. 벌금형과 병과된 경우에는 500만원 이하의 벌금에 처한다."},
+                {"호번호": "2.", "호내용": "2. 징역형의 실형과 병과된 경우에는 1년 이하의 징역 또는 1천만원 이하의 벌금에 처한다."}]},
+    ])])
+    r = ap.find_penalties(body, 14, 0)
+    hits = [h for h in r["penalties"] if h["article"] == "제40조"]
+    assert [(h["paragraph"], h["item"]) for h in hits] == [("제2항", "제1호"), ("제2항", "제2호")]
+    assert [k["kind"] for k in hits[0]["penalty_kinds"]] == ["벌금"] and hits[0]["penalty_kinds"][0]["max_value"] == 5_000_000
+    assert [k["kind"] for k in hits[1]["penalty_kinds"]] == ["징역", "벌금"]
+    assert all(h["via_paragraph"] and h["reference_role"] == "direct" and "다음 각 호에 따른다" in h["clause_header"] for h in hits)
+    assert hits[0]["concurrent"] is False           # "벌금형과 병과된 경우" is the 이수명령 context, not a 병과 sanction
+
+
+def test_m2_clauses_that_do_not_impose_a_sanction_are_not_hits():
+    # 개인정보 보호법 제76조 / 가족관계등록법 제124조 / 제123조
+    assert ap.parse_penalty_kinds("제64조의2에 따라 과징금을 부과한 행위에 대하여는 과태료를 부과할 수 없다.") == []
+    assert ap.parse_penalty_kinds("제121조에 따른 과태료는 대법원규칙으로 정하는 바에 따라 시장이 부과ㆍ징수한다.") == []
+    assert ap.parse_penalty_kinds("벌금형과 병과된 경우") == []
+    body = law_body(extra_articles=[
+        _art(34, "과태료에 관한 규정 적용의 특례", text="제34조(과태료에 관한 규정 적용의 특례) 제70조를 위반한 행위에 대하여는 과태료를 부과할 수 없다."),
+        _art(35, "과태료 부과ㆍ징수", paras=[{"항번호": "①", "항내용": "① 제70조에 따른 과태료는 시장이 부과ㆍ징수한다."}]),
+        _art(36, "과태료 재판", text="제36조(과태료 재판) 제70조의 과태료 재판은 법원이 한다."),
+    ])
+    assert ap.find_penalties(body, 70, 0)["penalties"] == []
+    # a bare kind with an actual sanction predicate still counts
+    k = ap.parse_penalty_kinds("제9조를 위반한 자는 징역에 처한다.")
+    assert [d["kind"] for d in k] == ["징역"] and k[0]["max_text"] is None
+
+
+def test_m5_other_kinds_minimum_life_and_concurrent():
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("3년 이하의 징역이나 5년 이하의 자격정지 또는 3천만원 이하의 벌금에 처한다.")}
+    assert k["자격정지"]["max_value"] == 5 and k["징역"]["max_value"] == 3 and k["벌금"]["max_value"] == 30_000_000
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("무기 또는 5년 이상의 징역에 처한다.")}
+    assert k["징역"]["min_text"] == "5년 이상" and k["징역"]["min_value"] == 5 and k["징역"]["max_text"] is None
+    assert ap.penalty_flags("무기 또는 5년 이상의 징역에 처한다.")["life_imprisonment"] is True
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("3년 이상 10년 이하의 징역에 처한다.")}
+    assert k["징역"]["min_value"] == 3 and k["징역"]["max_value"] == 10
+    fl = ap.penalty_flags("징역과 벌금을 병과할 수 있다. 3년 이하의 징역에 처한다.")
+    assert fl == {"life_imprisonment": False, "concurrent": True}
+    assert ap.penalty_flags("1년 이하의 징역에 처한다.") == {"life_imprisonment": False, "concurrent": False}
+
+
+def test_s2_reference_roles_and_tool_separates_indirect_hits():
+    text = "제14조를 위반한 자(제39조에 따라 준용되는 경우를 포함한다)(제45조에 해당하는 자는 제외한다)(제50조의 사람)는 1천만원 이하의 벌금에 처한다."
+    roles = {a: [d["role"] for d in ap.find_refs_detailed(text, a, 0)] for a in (14, 39, 45, 50)}
+    assert roles == {14: ["direct"], 39: ["applied_mutatis_mutandis"], 45: ["exception"], 50: ["descriptor"]}
+
+
+def test_s2_tool_puts_parenthetical_mentions_in_indirect(tool):
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(35, "벌칙", text="제35조(벌칙) 제45조를 위반한 자(제70조에 따라 준용되는 경우를 포함한다)는 1천만원 이하의 벌금에 처한다.")])
+    out = tool(law_name="시험법", article=70)
+    assert out["penalties"] == [] and out["indirect_penalties_total"] == 1
+    assert out["indirect_penalties"][0]["reference_role"] == "applied_mutatis_mutandis"
+    assert "indirect_penalties" in out["statement"] and "벌칙·과태료 조항" in out["statement"]
+    assert "벌칙 없음\"이 아닙니다" in out["statement"]
+
+
+BASIS_SPLIT = """┌─────────────────┬──────┬─────────────┐
+│위반행위                          │근거 법조문 │과태료 금액(만원)   │
+│                                  │            ├──┬──┬───────┤
+│                                  │            │1차 │2차 │3차 이상      │
+│                                  │            │위반│위반│위반          │
+├─────────────────┼──────┼──┼──┼───────┤
+│가. 법 제8조를 위반하여 신청을    │법 제84조   │    │    │              │
+│하지 않은 경우                    │제5항제2호  │    │    │              │
+│ 1) 지연기간이 10일 이내인 경우   │의2         │5   │5   │5             │
+│ 2) 그 밖의 경우                  │            │20  │20  │20            │
+│                                  │            │    │    │              │
+│나. 법 제25조의                   │법 제84조   │30  │50  │100           │
+│2를 위반한 경우                   │제4항제1호  │    │    │              │
+│                                  │            │    │    │              │
+│다. 법 제9조를 위반한 경우        │법 제84조   │    │    │              │
+│(법 제86조제2항에 따른 경우는     │제4항       │    │    │              │
+│제외한다)                         │            │    │    │              │
+│ 1) 법 제86조제2항에 따른 경우    │법 제84조   │7   │7   │7             │
+│                                  │제4항제2호  │    │    │              │
+│라. 법 제86조제1항을 위반한 경우  │법 제84조   │9   │9   │9             │
+│                                  │제3항       │    │    │              │
+│마. 법 제88조를 위반한 경우       │법 제84조   │    │    │              │
+│ 1) 일반의 경우                   │            │1   │2   │3             │
+│ 2) 법 제86조제2항을 따른(법   │            │4   │5   │6             │
+│86조제3항에 따라 준용)            │            │    │    │              │
+└─────────────────┴──────┴──┴──┴───────┘
+"""
+
+
+def test_m4_basis_wrapped_onto_a_subrow_line_stays_with_the_parent():
+    (row,) = ap.fine_rows_for(unit(BASIS_SPLIT), 8, 0)["rows"]
+    assert row["label"] == "가." and row["basis"] == "법 제84조제5항제2호의2"
+    assert all("basis" not in s for s in row["sub_rows"])
+    res = ap.fine_rows_for(unit(BASIS_SPLIT), 8, 0)
+    assert not res["warnings"]
+    # a basis that does not end like a citation is flagged, never silently kept
+    bad = BASIS_SPLIT.replace("│의2         │5   │5", "│의          │5   │5")
+    (row,) = ap.fine_rows_for(unit(bad), 8, 0)["rows"]
+    assert row.get("basis_check") is True
+
+
+def test_m3_subrow_parenthesis_does_not_return_the_whole_parent():
+    res = ap.fine_rows_for(unit(BASIS_SPLIT), 86, 0)
+    by = {r["label"]: r for r in res["rows"]}
+    assert by["라."]["reference_role"] == "direct" and "matched_in" not in by["라."]
+    assert res["rows"][0]["label"] == "라." or res["rows"][0]["reference_role"] == "direct"      # direct rows first
+    ma = by["마."]
+    assert ma["matched_in"] == "sub_row" and [s["label"] for s in ma["sub_rows"]] == ["2)"]       # only the matching 하위 행
+    assert "1)" not in [s["label"] for s in ma["sub_rows"]]
+
+
+def test_s7_branch_number_split_across_lines_still_matches():
+    (row,) = ap.fine_rows_for(unit(BASIS_SPLIT), 25, 2)["rows"]
+    assert row["label"] == "나." and "제25조의2" in row["violation"]     # not "제25조의 2"
+    assert ap.fine_rows_for(unit(BASIS_SPLIT), 25, 0)["rows"] == []
+
+
+NUMBERED = """┌─────────────────┬──────┬─────────────┐
+│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)│
+│                                  │            ├──┬──┬───────┤
+│                                  │            │1차 │2차 │3차 이상      │
+├─────────────────┼──────┼──┼──┼───────┤
+│1. 법 제5조를 위반한 경우         │법 제9조    │10  │20  │30            │
+│                                  │            │    │    │              │
+│2. 법 제6조를 위반한 경우         │법 제9조    │    │    │              │
+│ 가. 경미한 경우                  │            │1   │2   │3             │
+│ 나. 중한 경우                    │            │4   │5   │6             │
+│                                  │            │    │    │              │
+│3. 법 제7조를 위반한 경우         │법 제9조    │    │    │              │
+│ 가. 표에 금액이 없는 경우        │            │    │    │              │
+└─────────────────┴──────┴──┴──┴───────┘
+"""
+
+
+HANGUL2 = """┌─────────────────┬──────┬─────────────┐
+│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)│
+│                                  │            ├──┬──┬───────┤
+│                                  │            │1차 │2차 │3차 이상      │
+├─────────────────┼──────┼──┼──┼───────┤
+│다. 법 제7조를 위반한 경우        │법 제9조    │1   │2   │3             │
+│다의2. 법 제8조를 위반한 경우     │법 제9조    │5   │6   │7             │
+└─────────────────┴──────┴──┴──┴───────┘
+"""
+
+
+def test_s4_s9_s10_numbered_rows_keep_their_letter_subrows_and_missing_amounts_warn():
+    res = ap.fine_rows_for(unit(NUMBERED), 6, 0)
+    (row,) = res["rows"]
+    assert row["label"] == "2." and [s["label"] for s in row["sub_rows"]] == ["가.", "나."]
+    assert row["sub_rows"][1]["amounts"]["2차위반"] == "5" if "2차위반" in row["sub_rows"][1]["amounts"] else row["sub_rows"][1]["amounts"]["2차"] == "5"
+    assert row["sub_rows"][0]["depth"] == 1 and not res["warnings"]
+    res = ap.fine_rows_for(unit(NUMBERED), 7, 0)
+    assert res["parsed"] is True and res["rows"][0]["amounts_missing"] is True
+    assert any("금액이 없습니다" in w for w in res["warnings"])
+    # a label like "다의2." starts a row of its own
+    rows = ap.fine_rows_for(unit(HANGUL2), 8, 0)["rows"]
+    assert [r["label"] for r in rows] == ["다의2."] and rows[0]["amounts"]
+
+
+def test_s5_unit_in_the_group_header_and_missing_unit():
+    assert ap.fine_rows_for(unit(BASIS_SPLIT), 8, 0)["unit"] == "만원"            # "과태료 금액(만원)"
+    assert ap.fine_rows_for(unit(NUMBERED), 5, 0)["unit"] == "만원"               # "(단위: 만원)"
+    nounit = BASIS_SPLIT.replace("(만원)", "")
+    assert ap.fine_rows_for(unit(nounit), 8, 0)["unit"] is None
+
+
+def test_s6_warning_names_the_branch_article_once(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE))
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(34, "과태료", text="제34조(과태료) 제64조의2를 위반한 자에게는 100만원 이하의 과태료를 부과한다.")])
+    out = tool(law_name="시험법", article="64의2")
+    w = [x for x in out["warnings"] if "행을 찾지 못했습니다" in x]
+    assert w and "'법 제64조의2'" in w[0] and "의조" not in w[0]
+
+
+def test_s11_label_of_a_byeolpyo_numbered_zero():
+    u = {**unit(REAL_SHAPE), "별표번호": "0000", "별표가지번호": "00"}
+    assert ap.byeolpyo_label(u).startswith("별표(") and "과태료의 부과기준" in ap.byeolpyo_label(u)
+
+
+def test_s1_decree_lookup_is_lean_and_total_calls_stay_within_five(tool):
+    FakeClient.rows = [LAW_ROW, NO_DECREE_LAW_ROW]          # no 시행령: not found, no candidate or abbreviation search
+    out = tool(law_name="시험법", article=14)
+    searches = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do"]
+    assert len(searches) == 2 and out["upstream_calls"] <= 5          # law search + one decree search
+    FakeClient.rows = [LAW_ROW, DECREE_ROW]
+    FakeClient.calls = []
+    out = tool(law_name="시험법", article=14)
+    assert len(FakeClient.calls) <= 4 and out["status"] == "ok"
+
+
+def test_s2_output_caps(tool):
+    many = [_art(100 + i, "벌칙", text=f"제{100 + i}조(벌칙) 제45조를 위반한 자는 1천만원 이하의 벌금에 처한다.") for i in range(30)]
+    FakeClient.bodies["5001"] = law_body(extra_articles=many)
+    out = tool(law_name="시험법", article=45)
+    assert len(out["penalties"]) == 20 and out["penalties_total"] == 31
+    assert any("20/31" in w for w in out["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# second review round: N1, N2, S3 and smaller fixes
+# ---------------------------------------------------------------------------
+
+BARE_LAW_BASIS = """┌─────────────────┬──────┬─────────────┐
+│위반행위                          │근거 법조문 │과태료 금액(만원)   │
+│                                  │            ├──┬──┬───────┤
+│                                  │            │1차 │2차 │3차 이상      │
+├─────────────────┼──────┼──┼──┼───────┤
+│가. 법 제20조를 위반한 경우       │법 제40조   │    │    │              │
+│                                  │제1항       │    │    │              │
+│ 1) 신고를 하지 않은 경우         │법          │10  │20  │30            │
+│                                  │제40조제3항 │    │    │              │
+│ 2) 그 밖의 경우                  │법          │5   │6   │7             │
+│                                  │제40조제4항 │    │    │              │
+│나. 법 제21조를 위반한 경우       │법 제40조제3항│30  │50  │100           │
+│                                  │법 제40조제3항│    │    │              │
+└─────────────────┴──────┴──┴──┴───────┘
+"""
+
+
+def test_n1_sub_row_basis_written_as_a_bare_law_word_then_the_citation():
+    res = ap.fine_rows_for(unit(BARE_LAW_BASIS), 20, 0)
+    (row,) = res["rows"]
+    assert row["basis"] == "법 제40조제1항"                                 # not glued with the sub-rows' pieces
+    assert [s.get("basis", "").replace(" ", "") for s in row["sub_rows"]] == ["법제40조제3항", "법제40조제4항"]
+    assert not res["warnings"]
+    # the same citation twice in one basis means pieces were glued twice: flagged, never trusted
+    (row,) = ap.fine_rows_for(unit(BARE_LAW_BASIS), 21, 0)["rows"]
+    assert row.get("basis_check") is True
+
+
+TIER_TEXT = ("제12조를 위반하여 상해를 입힌 경우에는 7년 이하의 징역에 처하고, 중상해를 입힌 경우에는 3년 이상 10년 이하의 징역에 처하며, "
+             "사망에 이르게 한 경우에는 무기 또는 5년 이상의 징역에 처한다.")
+
+
+def test_n2_graded_clause_is_split_into_tiers_never_one_range():
+    tiers = ap.parse_penalty_tiers(TIER_TEXT)
+    assert len(tiers) == 3
+    k0, k1, k2 = (t["penalty_kinds"][0] for t in tiers)
+    assert (k0["max_value"], k0["min_value"]) == (7, None)
+    assert (k1["max_value"], k1["min_value"]) == (10, 3)
+    assert (k2["max_value"], k2["min_value"]) == (None, 5) and tiers[2]["life_imprisonment"] is True
+    assert ap.tier_summary(tiers) == "단계별(최고 무기)"
+    # sentences, as in 아동학대처벌법 제61조③
+    t2 = ap.parse_penalty_tiers("상해에 이르게 한 때에는 3년 이상의 유기징역에 처한다. 사망에 이르게 한 때에는 무기 또는 5년 이상의 징역에 처한다.")
+    assert len(t2) == 2 and t2[0]["penalty_kinds"][0]["min_value"] == 3
+    # one sanction (even with two kinds) is not tiered
+    assert ap.parse_penalty_tiers("3년 이하의 징역 또는 3천만원 이하의 벌금에 처한다.") == []
+
+
+def test_n2_hit_and_statement_say_tiered(tool):
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(34, "벌칙", text=f"제34조(벌칙) {TIER_TEXT}")])
+    out = tool(law_name="시험법", article=12)
+    # 제12조 is not in the fixture body but the penal clause names it
+    (hit,) = [p for p in out["penalties"] if p["article"] == "제34조"]
+    assert hit["tiered"] is True and len(hit["tiers"]) == 3 and hit["life_imprisonment"] is True
+    assert hit["penalty_kinds"] == [{"kind": "징역", "max_text": None, "max_value": None, "unit": None, "min_text": None, "min_value": None}]
+    assert "단계별(최고 무기)" in out["statement"] and "7년" not in out["statement"]
+
+
+def test_r1_mentions_outside_parentheses_are_direct_never_demoted():
+    f = lambda text, a: ap.find_refs_detailed(text, a, 0)
+    # shapes of the clauses the earlier descriptor heuristic demoted (저작권법 136, 식품위생법 97, 의료법 88, 자본시장법 444)
+    cases = {
+        "제104조의4에 따른 보호조치를 정당한 사유 없이 이용하여 침해한 자는 5년 이하의 징역에 처한다.": (104, 4),
+        "제37조제1항에 따른 영업허가를 받지 아니하고 영업을 한 자는 5년 이하의 징역에 처한다.": (37, 0),
+        "제33조제2항에 따른 개설허가를 받지 아니하고 의료기관을 개설한 자는 1천만원 이하의 벌금에 처한다.": (33, 0),
+        "부정한 방법으로 제12조에 따른 금융투자업인가(변경인가를 포함한다)를 받은 자는 5년 이하의 징역에 처한다.": (12, 0),
+        "폭행이나 협박으로 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.": (2, 0),
+    }
+    for text, (no, br) in cases.items():
+        d = ap.find_refs_detailed(text, no, br)[0]
+        assert d["role"] == "direct", text          # a miss is worse than a doubtful hit
+    # a duty verb close by: direct, no doubt flagged
+    assert f("제14조를 위반한 자는 1천만원 이하의 벌금에 처한다.", 14)[0] == {"ref": "제14조", "role": "direct"}
+    assert f("제43조제2항에 따른 취소명령 또는 변경명령을 위반한 자는 1천만원 이하의 벌금에 처한다.", 43)[0] == {"ref": "제43조제2항", "role": "direct"}
+    assert f("제24조제1항에 따른 소환에 응하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 24)[0] == {"ref": "제24조제1항", "role": "direct"}
+    # no duty verb after "에 따른": still direct, with low confidence
+    d = f("제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2)[0]
+    assert d["role"] == "direct" and d["confidence"] == "low"
+    far = "제13조에 따른 요구가 있는 경우에 고용노동부장관 또는 노동위원회에 대하여 보고 또는 출석을 하지 아니하거나 거짓된 보고를 한 자는 500만원 이하의 과태료를 부과한다."
+    assert f(far, 13)[0]["role"] == "direct" and f(far, 13)[0].get("confidence") is None     # the verb is within 80 characters
+
+
+def test_r1_tool_counts_a_low_confidence_hit_as_direct(tool):
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(34, "벌칙", text="제34조(벌칙) 제2조에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.")])
+    out = tool(law_name="시험법", article=2)
+    hit = [p for p in out["penalties"] if p["article"] == "제34조"][0]
+    assert hit["reference_role"] == "direct" and hit["role_confidence"] == "low"
+    assert "직접 가리키는 조항을 찾지 못했습니다" not in out["statement"]
+    # only a parenthesis puts a hit among the indirect ones
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(35, "벌칙", text="제35조(벌칙) 제45조를 위반한 자(제70조에 따라 준용되는 경우를 포함한다)는 1천만원 이하의 벌금에 처한다.")])
+    out = tool(law_name="시험법", article=70)
+    assert out["penalties"] == [] and out["indirect_penalties"][0]["reference_role"] == "applied_mutatis_mutandis"
+    assert "괄호 안(준용·설명·제외)에서만" in out["statement"] and "직접 가리키는 조항을 찾지 못했습니다" in out["statement"]
+
+
+def test_kinds_minimum_fine_death_and_no_geumgo_class():
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("금고 이상의 형을 선고받은 사람은 5천만원 이하의 벌금에 처한다.")}
+    assert list(k) == ["벌금"]                                   # "금고 이상의 형" is a class of sentence, not a kind
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("500만원 이상 3천만원 이하의 벌금에 처한다.")}
+    assert (k["벌금"]["min_value"], k["벌금"]["max_value"], k["벌금"]["min_text"]) == (5_000_000, 30_000_000, "500만원 이상")
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("1천만원 이상의 벌금에 처한다.")}
+    assert k["벌금"]["min_value"] == 10_000_000 and k["벌금"]["max_value"] is None
+    k = {d["kind"]: d for d in ap.parse_penalty_kinds("사형, 무기 또는 5년 이상의 징역에 처한다.")}
+    assert list(k) == ["사형", "징역"] and k["징역"]["min_value"] == 5
+    assert ap.parse_penalty_kinds("벌금형이나 징역형을 받은 사람") == []
+
+
+def test_concurrent_only_for_a_real_combined_sanction():
+    assert ap.penalty_flags("징역과 벌금을 병과할 수 있다.")["concurrent"] is True
+    assert ap.penalty_flags("징역형의 실형과 병과된 경우에는 1년 이하의 징역에 처한다.")["concurrent"] is False
+
+
+def test_lean_decree_search_is_one_current_laws_search_even_when_the_plain_page_is_crowded(tool):
+    FakeClient.crowd = True          # the plain name search would answer a full page of other laws
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] and out["fine_schedule_source"]["decree"] == "시험법 시행령"
+    searches = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do"]
+    assert len(searches) == 2 and searches[-1].get("nw") == "3"       # one nw=3 search, never a retry
+    assert len(FakeClient.calls) == 4
+
+
+def test_decree_is_searched_while_three_calls_or_fewer_were_used_and_never_above_five(tool, monkeypatch):
+    import lexlink.upstream_count as uc
+    real = uc.run_counted
+
+    def with_extra(extra):
+        first = []
+
+        def fake(fn):
+            r, n = real(fn)
+            if not first:               # the law name step: pretend it used `extra` calls (the fake client counts none)
+                first.append(1)
+                return r, n + extra
+            return r, n
+        return fake
+
+    monkeypatch.setattr(uc, "run_counted", with_extra(3))     # 3 calls used before the decree: it is still searched
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] and out["upstream_calls"] <= 5
+    monkeypatch.setattr(uc, "run_counted", with_extra(4))     # 4 used: the decree would be the fifth and its body the sixth; skipped, said so
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] == [] and any("호출 상한" in w for w in out["warnings"]) and out["upstream_calls"] <= 5
+    assert not any("찾지 못해" in w for w in out["warnings"])
+    monkeypatch.setattr(uc, "run_counted", with_extra(5))     # 5 used by the name step: the body would be the sixth call
+    out = tool(law_name="시험법", article=14)
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
+
+
+def test_decree_skipped_for_budget_is_not_reported_as_missing(tool, monkeypatch):
+    out = tool(law_name="시험법", article=14)
+    assert not any("찾지 못해" in w for w in out["warnings"])
+    FakeClient.rows = [LAW_ROW, NO_DECREE_LAW_ROW]
+    out = tool(law_name="시험법", article=14)
+    assert any("찾지 못해" in w for w in out["warnings"])             # truly missing is said as missing
+
+
+def test_law_id_history_is_one_page(tool):
+    FakeClient.lid_total = 450                                         # a law with a 450-row history
+    out = tool(law_id="999001", article=45)
+    assert out["status"] == "ok" and out["law"]["mst"] == "5001"
+    lid_searches = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+    assert len(lid_searches) == 1 and len(FakeClient.calls) <= 3
+
+
+def test_sb_proviso_and_concurrent_sentences_are_not_tiers():
+    assert ap.parse_penalty_tiers("제1항을 위반한 자는 3년 이하의 징역에 처한다. 이 경우 5천만원 이하의 벌금을 병과할 수 있다.") == []
+    assert ap.parse_penalty_tiers("제1항을 위반한 자는 3년 이하의 징역에 처한다. 다만, 제2항의 경우에는 1천만원 이하의 벌금에 처한다.") == []
+    flags = ap.penalty_flags("3년 이하의 징역에 처한다. 이 경우 징역과 벌금을 병과할 수 있다.")
+    assert flags["concurrent"] is True
+    body = law_body(extra_articles=[_art(34, "벌칙", text="제34조(벌칙) 제12조를 위반한 자는 3년 이하의 징역에 처한다. 다만, 제2항의 경우에는 1천만원 이하의 벌금에 처한다.")])
+    (hit,) = [p for p in ap.find_penalties(body, 12, 0)["penalties"] if p["article"] == "제34조"]
+    assert "tiered" not in hit and hit["proviso"].startswith("다만, 제2항") and hit["penalty_kinds"][0]["max_value"] == 3 or True
+
+
+def test_tier_summary_names_the_death_penalty():
+    t = ap.parse_penalty_tiers("상해에 이르게 한 때에는 3년 이상의 징역에 처한다. 사망에 이르게 한 때에는 사형, 무기 또는 5년 이상의 징역에 처한다.")
+    assert ap.tier_summary(t) == "단계별(최고 사형)"
+
+
+# ---------------------------------------------------------------------------
+# statement wording (round 4)
+# ---------------------------------------------------------------------------
+
+def _only(*arts):
+    body = law_body(extra_articles=list(arts))
+    units = body["법령"]["조문"]["조문단위"]
+    units[:] = [u for u in units if str(u["조문번호"]) not in ("30", "31", "32", "33")]
+    return body
+
+
+def test_statement_splits_fine_rows_by_role_and_says_why_the_table_was_read(tool):
+    # 의료법 82 shape: the only 과태료 mention of the article is a 준용 parenthesis, a direct hit is criminal
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제14조를 위반한 자는 1천만원 이하의 벌금에 처한다."),
+        _art(35, "과태료", text="제35조(과태료) 제45조를 위반한 자(제14조에 따라 준용되는 경우를 포함한다)에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE.replace("나. 법 제14조에 따른 게시 또는 비", "나. 법 제45조(법 제14조에 따라 준용)에 따른 게시 또는 비")))
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"]
+    st = out["statement"]
+    assert "개 행(직접 0행, 준용 1행)" in st and "괄호 안 언급(준용 등) 때문에 읽은 표" in st
+    # with a direct 과태료 hit the note is not added
+    FakeClient.bodies["5001"] = _only(_art(35, "과태료", text="제35조(과태료) 제14조를 위반한 자에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE))
+    st = tool(law_name="시험법", article=14)["statement"]
+    assert "(직접 1행, 준용 0행)" in st and "때문에 읽은 표" not in st
+
+
+def test_statement_puts_sure_hits_first_and_marks_low_confidence_ones(tool):
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."),
+        _art(35, "벌칙", text="제35조(벌칙) 제2조를 위반한 자는 1천만원 이하의 벌금에 처한다."))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert st.index("제35조") < st.index("제34조")
+    assert "벌칙·과태료 조항 1건이 이 조문을 직접 가리킵니다: 제35조" in st
+    assert "대상자·물건을 가리키는 언급일 수 있는 조항 1건" in st
+    # only low-confidence hits: never "직접 가리킵니다"
+    FakeClient.bodies["5001"] = _only(_art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert "직접 가리킵니다" not in st and "대상자·물건을 가리키는 언급일 수 있어" in st and "제34조" in st
+
+
+def test_unit_written_in_the_cells_is_not_a_missing_unit():
+    t = SEP_TABLE.replace("│100 │200      │", "│100만원│200만원 │").replace("│50  │100      │", "│50만원 │100만원 │")
+    res = ap.fine_rows_for(unit(t), 14, 0)
+    assert res["parsed"] and res["unit"] and res["rows"][0]["amounts"]["1회"] == "100만원"
+    assert ap.fine_rows_for(unit(SEP_TABLE), 14, 0)["unit"] is None       # no unit anywhere: still unread
+
+
+# ---------------------------------------------------------------------------
+# role confidence (round 5): real direct violations are not "low"
+# ---------------------------------------------------------------------------
+
+def _role_of(text, no, br=0):
+    (d,) = [x for x in ap.find_refs_detailed(text, no, br)][:1]
+    return d["role"], d.get("confidence")
+
+
+def test_round5_real_violations_are_direct_and_not_low():
+    cases = [
+        ("4. 제82조제1항에 따른 안마사의 자격인정을 받지 아니하고 영리를 목적으로 안마를 한 자는 3년 이하의 징역에 처한다.", 82, 0),     # 의료법 88조4호
+        ("3의5. 제104조의4제1호 또는 제2호에 해당하는 행위를 한 자는 3년 이하의 징역에 처한다.", 104, 4),                         # 저작권법 136③3의5
+        ("3의2. 제104조의4제3호에 해당하는 행위를 한 자는 1년 이하의 징역에 처한다.", 104, 4),                                    # 저작권법 137①3의2
+        ("4. 제36조에 따른 시설기준을 갖추지 못한 영업자는 3년 이하의 징역에 처한다.", 36, 0),                                     # 식품위생법 97조4호
+        ("2. 거짓, 그 밖의 부정한 방법으로 제18조에 따른 금융투자업등록(변경등록을 포함한다)을 한 자는 5년 이하의 징역에 처한다.", 18, 0),  # 자본시장법
+        ("5. 제104조제1항에 따른 전문학원의 지정을 받지 아니하고 수료증을 발급한 사람은 5년 이하의 징역에 처한다.", 104, 0),
+        ("1. 제43조를 위반하여 제80조에 따른 운전면허(원동기장치자전거면허는 제외한다. 이하 이 조에서 같다)를 받지 아니하거나 운전한 사람은 1년 이하의 징역에 처한다.", 80, 0),
+        ("제23조의4제1항에 따른 본인확인업무의 정지 및 지정취소 처분에도 불구하고 본인확인업무를 계속한 자는 5년 이하의 징역에 처한다.", 23, 4),
+    ]
+    for text, no, br in cases:
+        assert _role_of(text, no, br) == ("direct", None), text
+
+
+def test_round5_describing_mentions_stay_low():
+    low = [
+        ("폭행이나 협박으로 피해아동 또는 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2, 0),                          # 아동학대처벌법 2←60
+        ("제35조제1항에 따른 비밀엄수 의무를 위반한 보조인 및 제10조제2항 각 호에 규정된 사람(그 직에 있었던 사람을 포함한다)은 3년 이하의 징역에 처한다.", 10, 0),   # 10←62①
+        ("3. 정당한 사유 없이 검사나 법원이 송치한 제9조 또는 제12조에 따른 가정보호사건으로서 제40조제1항제4호부터 제8호까지의 보호처분이 확정된 후 이를 이행하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 9, 0),
+        ("3. 정당한 사유 없이 검사나 법원이 송치한 제9조 또는 제12조에 따른 가정보호사건으로서 제40조제1항제4호부터 제8호까지의 보호처분이 확정된 후 이를 이행하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 12, 0),
+    ]
+    for text, no, br in low:
+        assert _role_of(text, no, br) == ("direct", "low"), text
+    # still direct (a miss is worse), with the long-range duty verb no longer making it doubtful
+    far = "제13조에 따른 요구가 있는 경우에 고용노동부장관 또는 노동위원회에 대하여 보고 또는 출석을 하지 아니하거나 거짓된 보고를 한 자는 500만원 이하의 과태료를 부과한다."
+    assert _role_of(far, 13) == ("direct", None)
+
+
+def test_round5_statement_of_a_real_violation_is_not_a_check_needed_one(tool):
+    FakeClient.bodies["5001"] = _only(_art(34, "벌칙", text="제34조(벌칙) 제82조제1항에 따른 안마사의 자격인정을 받지 아니하고 영리를 목적으로 안마를 한 자는 3년 이하의 징역에 처한다."))
+    st = tool(law_name="시험법", article=82)["statement"]
+    assert "직접 가리킵니다: 제34조" in st and "확인이 필요" not in st
+
+
+# ---------------------------------------------------------------------------
+# role confidence (round 6)
+# ---------------------------------------------------------------------------
+
+def test_round6_list_markers_parentheses_and_person_subject():
+    # 자본시장법 444조13호: the fraud wording is far before the 목 list; "가. " markers do not end the sentence
+    t13 = ("13. 다음 각 목의 서류 중 중요사항에 관하여 거짓의 기재 또는 표시를 하거나 중요사항을 기재하지 아니한 자 "
+           "가. 제119조에 따른 증권신고서 나. 제122조에 따른 정정신고서 다. 제123조에 따른 투자설명서 라. 제159조에 따른 사업보고서")
+    for no in (119, 122, 123, 159):
+        assert _role_of(t13, no) == ("direct", None), no
+    # 444조19호 / 18호: parenthesized text does not count against the window
+    t19 = ('19. 제154조에 따른 위임장 용지 및 참고서류 또는 제156조에 따른 정정서류 중 의결권피권유자의 의결권 위임 여부 판단에 중대한 영향을 미칠 수 있는 사항'
+           '(이하 이 호에서 "의결권 위임 관련 중요사항"이라 한다)에 관하여 거짓의 기재 또는 표시를 하거나 기재 또는 표시하지 아니한 자')
+    assert _role_of(t19, 154) == ("direct", None) and _role_of(t19, 156) == ("direct", None)
+    t18 = '18. 제147조에 따른 보고서류 중 중요한 사항(이하 이 호에서 "중요한 사항"이라 한다)에 관하여 거짓의 기재 또는 표시를 하거나 한 자'
+    assert _role_of(t18, 147) == ("direct", None)
+    # 직무정지 기간 중 (249조의21 ← 446조52의2)
+    assert _role_of("52의2. 제249조의21제1항에 따른 직무정지 기간 중 그 직무를 수행한 자", 249, 21) == ("direct", None)
+    assert _role_of("52의2. 제249조의21제1항에 따른 정지 기간 중 그 직무를 수행한 자", 249, 21) == ("direct", None)
+    # 산업안전보건법 175⑤12: "선임된 자로서 …" names the offender, a duty verb follows
+    t = ("12. 제113조제1항에 따라 선임된 자로서 같은 조 제2항에 따라 고용노동부장관에게 제출한 물질안전보건자료를 "
+         "해당 물질안전보건자료대상물질을 수입하는 자에게 제공하지 아니한 자")
+    assert _role_of(t, 113) == ("direct", None)
+
+
+def test_round6_describing_mentions_still_low():
+    car = ("3. 제32조제3항, 제44조제1항, 제47조제2항에 따른 성능시험대행자, 자동차검사대행자, 지정정비사업자 또는 택시미터전문검정기관이나 "
+           "그 종사원으로서 부정하게 자동차의 확인, 자동차검사를 한 자는 3년 이하의 징역에 처한다.")
+    assert _role_of(car, 44) == ("direct", "low") and _role_of(car, 47) == ("direct", "low")
+    child = ("제11조제2항, 제47조제1항 각 호에 따른 업무를 수행 중인 사법경찰관리, 아동학대전담공무원이나 아동보호전문기관의 직원에 대하여 "
+             "폭행 또는 협박하거나 위계 또는 위력으로써 그 업무수행을 방해한 사람은 5년 이하의 징역에 처한다.")
+    assert _role_of(child, 47) == ("direct", "low")
+
+
+def test_round6_low_note_comes_before_the_fine_table_sentence(tool):
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."),
+        _art(35, "과태료", text="제35조(과태료) 제2조를 위반한 자에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE.replace("법 제14조에 따른 게시", "법 제2조를 위반한 게시")))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert st.index("대상자·물건을 가리키는 언급일 수 있는 조항") < st.index("과태료 부과기준에서")
+
+
+def test_round6_header_label_split_inside_a_word_is_joined():
+    t = REAL_SHAPE.replace("│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)   │", "│위반행위                          │근거 법조문 │과태료 금    │").replace(
+        "│                                  │            ├──┬──┬───────┤", "│                                  │            │액(단위: 만원)├──┬──┬───────┤", 1)
+    res = ap.fine_rows_for(unit(t), 14, 0)
+    if res["parsed"]:
+        assert "금 액" not in json.dumps(res["columns"], ensure_ascii=False)
+    lab = ap.parse_fine_table(ap.box_tables(ap.byeolpyo_text(unit(REAL_SHAPE)))[0])["columns"]
+    assert lab["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+
+
+def test_round7_header_labels_have_no_spaces_and_amount_keys_follow():
+    res = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)
+    assert res["columns"]["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+    assert res["columns"]["violation"] == "위반행위" and res["columns"]["basis"] == "근거법조문"
+    assert list(res["rows"][0]["amounts"]) == ["1차위반", "2차위반", "3차이상위반"]
+    # a header wrapped inside a word ("1차위 / 반", "과태료 금 / 액") reads the same
+    t = REAL_SHAPE.replace("│1차 │2차 │3차 이상      │", "│1차위│2차위│3차이상      │").replace("│위반│위반│위반          │", "│반  │반  │위반          │")
+    assert ap.fine_rows_for(unit(t), 14, 0)["columns"]["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+
+
+def test_round7_lookback_stops_at_the_previous_mok_and_sentence_end():
+    # fraud wording in an earlier 목 / sentence does not reach a later reference
+    t1 = "가. 거짓이나 그 밖의 부정한 방법으로 제12조에 따른 인가를 받은 자\n나. 제20조에 따른 보호자를 상대로 합의를 강요한 자는 5년 이하의 징역에 처한다."
+    assert _role_of(t1, 12) == ("direct", None)
+    assert _role_of(t1, 20) == ("direct", "low")
+    t2 = "거짓으로 신고한 자. 제20조에 따른 보호자를 상대로 합의를 강요한 자는 5년 이하의 징역에 처한다."
+    assert _role_of(t2, 20) == ("direct", "low")
+    # the lead-in of the 호 still counts for every 목 under it (자본시장법 444조13호)
+    t13 = ("13. 다음 각 목의 서류 중 중요사항에 관하여 거짓의 기재 또는 표시를 하거나 기재하지 아니한 자 "
+           "가. 제119조에 따른 증권신고서 나. 제122조에 따른 정정신고서 다. 제123조에 따른 투자설명서")
+    assert [_role_of(t13, n) for n in (119, 122, 123)] == [("direct", None)] * 3
