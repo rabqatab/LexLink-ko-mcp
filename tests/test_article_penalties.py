@@ -303,11 +303,11 @@ def test_byeolpyo_label_text_and_link():
 def test_fine_table_columns_wrapped_cells_and_subrows():
     res = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)
     assert res["parsed"] is True and res["unit"] == "만원"
-    assert res["columns"] == {"violation": "위반행위", "basis": "근거 법조문",
-                              "amounts": ["1차 위반", "2차 위반", "3차 이상 위반"]}
+    assert res["columns"] == {"violation": "위반행위", "basis": "근거법조문",
+                              "amounts": ["1차위반", "2차위반", "3차이상위반"]}
     (row,) = res["rows"]
     assert row["label"] == "나." and row["basis"] == "법 제33조제1항제1호"      # wrapped 근거 cell joined
-    assert row["amounts"] == {"1차 위반": "30", "2차 위반": "50", "3차 이상 위반": "100"}
+    assert row["amounts"] == {"1차위반": "30", "2차위반": "50", "3차이상위반": "100"}
     assert row["violation"].replace(" ", "") == "나.법제14조에따른게시또는비치의무를위반한경우"
     assert "sub_rows" not in row
 
@@ -316,9 +316,9 @@ def test_fine_table_subrows_carry_the_amounts():
     (row,) = ap.fine_rows_for(unit(REAL_SHAPE), 13, 0)["rows"]
     assert row["label"] == "가." and row["amounts"] == {} and row["basis"] == "법 제33조제1항제1호"
     assert [s["label"] for s in row["sub_rows"]] == ["1)", "2)"]
-    assert row["sub_rows"][0]["amounts"] == {"1차 위반": "50", "2차 위반": "100", "3차 이상 위반": "200"}
+    assert row["sub_rows"][0]["amounts"] == {"1차위반": "50", "2차위반": "100", "3차이상위반": "200"}
     assert row["sub_rows"][0]["violation"].replace(" ", "") == "1)보고또는출석을하지않은경우"   # wrapped sub-row joined
-    assert row["sub_rows"][1]["amounts"] == {"1차 위반": "300", "2차 위반": "300", "3차 이상 위반": "300"}
+    assert row["sub_rows"][1]["amounts"] == {"1차위반": "300", "2차위반": "300", "3차이상위반": "300"}
 
 
 def test_fine_table_branch_and_other_law_rows():
@@ -327,7 +327,7 @@ def test_fine_table_branch_and_other_law_rows():
     assert [r["label"] for r in rows14] == ["나."]
     rows142 = ap.fine_rows_for(unit(REAL_SHAPE), 14, 2)["rows"]
     assert [r["label"] for r in rows142] == ["다."]         # "영 제14조" in the same cell is not the law's
-    assert rows142[0]["sub_rows"][0]["amounts"]["1차 위반"] == "10"
+    assert rows142[0]["sub_rows"][0]["amounts"]["1차위반"] == "10"
     assert [r["label"] for r in ap.fine_rows_for(unit(REAL_SHAPE), 51, 2)["rows"]] == ["라."]
     assert ap.fine_rows_for(unit(REAL_SHAPE), 99, 0)["rows"] == []        # parsed, no row: not "no fine"
     assert ap.fine_rows_for(unit(REAL_SHAPE), 99, 0)["parsed"] is True
@@ -335,9 +335,9 @@ def test_fine_table_branch_and_other_law_rows():
 
 def test_fine_table_with_row_separators_and_two_degree_columns():
     res = ap.fine_rows_for(unit(SEP_TABLE), 14, 0)
-    assert res["parsed"] and res["columns"]["amounts"] == ["1회", "2회 이상"]
+    assert res["parsed"] and res["columns"]["amounts"] == ["1회", "2회이상"]
     (row,) = res["rows"]
-    assert row["label"] == "1." and row["amounts"] == {"1회": "100", "2회 이상": "200"}
+    assert row["label"] == "1." and row["amounts"] == {"1회": "100", "2회이상": "200"}
     assert row["basis"] == "법 제33조제1항"
     (r45,) = ap.fine_rows_for(unit(SEP_TABLE), 45, 0)["rows"]
     assert r45["amounts"] == {"1회": "300"}          # an empty cell stays absent, nothing is invented
@@ -449,7 +449,7 @@ def test_tool_fine_reads_the_decree_table(tool):
     assert {(p["article"], p["is_fine"]) for p in out["penalties"]} == {("제31조", False), ("제33조", True)}
     (row,) = out["fine_schedule"]
     assert row["byeolpyo"] == "별표 2" and row["label"] == "나." and row["basis"] == "법 제33조제1항제1호"
-    assert row["amounts"]["1차 위반"] == "30"
+    assert row["amounts"]["1차위반"] == "30"
     src = out["fine_schedule_source"]
     assert src["decree"] == "시험법 시행령" and src["parsed"] is True and src["amount_unit"] == "만원"
     assert src["pdf_url"] == "https://www.law.go.kr/LSW/flDownload.do?flSeq=1"
@@ -686,7 +686,7 @@ def test_s4_s9_s10_numbered_rows_keep_their_letter_subrows_and_missing_amounts_w
     res = ap.fine_rows_for(unit(NUMBERED), 6, 0)
     (row,) = res["rows"]
     assert row["label"] == "2." and [s["label"] for s in row["sub_rows"]] == ["가.", "나."]
-    assert row["sub_rows"][1]["amounts"]["2차 위반"] == "5" if "2차 위반" in row["sub_rows"][1]["amounts"] else row["sub_rows"][1]["amounts"]["2차"] == "5"
+    assert row["sub_rows"][1]["amounts"]["2차위반"] == "5" if "2차위반" in row["sub_rows"][1]["amounts"] else row["sub_rows"][1]["amounts"]["2차"] == "5"
     assert row["sub_rows"][0]["depth"] == 1 and not res["warnings"]
     res = ap.fine_rows_for(unit(NUMBERED), 7, 0)
     assert res["parsed"] is True and res["rows"][0]["amounts_missing"] is True
@@ -1060,4 +1060,27 @@ def test_round6_header_label_split_inside_a_word_is_joined():
     if res["parsed"]:
         assert "금 액" not in json.dumps(res["columns"], ensure_ascii=False)
     lab = ap.parse_fine_table(ap.box_tables(ap.byeolpyo_text(unit(REAL_SHAPE)))[0])["columns"]
-    assert lab["amounts"] == ["1차 위반", "2차 위반", "3차 이상 위반"]
+    assert lab["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+
+
+def test_round7_header_labels_have_no_spaces_and_amount_keys_follow():
+    res = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)
+    assert res["columns"]["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+    assert res["columns"]["violation"] == "위반행위" and res["columns"]["basis"] == "근거법조문"
+    assert list(res["rows"][0]["amounts"]) == ["1차위반", "2차위반", "3차이상위반"]
+    # a header wrapped inside a word ("1차위 / 반", "과태료 금 / 액") reads the same
+    t = REAL_SHAPE.replace("│1차 │2차 │3차 이상      │", "│1차위│2차위│3차이상      │").replace("│위반│위반│위반          │", "│반  │반  │위반          │")
+    assert ap.fine_rows_for(unit(t), 14, 0)["columns"]["amounts"] == ["1차위반", "2차위반", "3차이상위반"]
+
+
+def test_round7_lookback_stops_at_the_previous_mok_and_sentence_end():
+    # fraud wording in an earlier 목 / sentence does not reach a later reference
+    t1 = "가. 거짓이나 그 밖의 부정한 방법으로 제12조에 따른 인가를 받은 자\n나. 제20조에 따른 보호자를 상대로 합의를 강요한 자는 5년 이하의 징역에 처한다."
+    assert _role_of(t1, 12) == ("direct", None)
+    assert _role_of(t1, 20) == ("direct", "low")
+    t2 = "거짓으로 신고한 자. 제20조에 따른 보호자를 상대로 합의를 강요한 자는 5년 이하의 징역에 처한다."
+    assert _role_of(t2, 20) == ("direct", "low")
+    # the lead-in of the 호 still counts for every 목 under it (자본시장법 444조13호)
+    t13 = ("13. 다음 각 목의 서류 중 중요사항에 관하여 거짓의 기재 또는 표시를 하거나 기재하지 아니한 자 "
+           "가. 제119조에 따른 증권신고서 나. 제122조에 따른 정정신고서 다. 제123조에 따른 투자설명서")
+    assert [_role_of(t13, n) for n in (119, 122, 123)] == [("direct", None)] * 3

@@ -102,6 +102,31 @@ _DESCRIBING_RE = re.compile(r"\s*[^\s,()]*(?:으로서|로서)|\s*[^\s,()]+\s+(?
 _PERSON_SUBJECT_RE = re.compile(r"\s*(?:[^\s,()]*(?:자|사람))로서")      # "선임된 자로서 …": the offender itself, not a thing described
 _LIST_MARK_RE = re.compile(r"(?:^|\s)(?:[가-힣]|\d{1,2}(?:의\d+)?)\.\s")
 _PAREN_RE = re.compile(r"\([^()]*\)")
+_MOK_ORDER = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허고노도로모보소오조초코토포호"
+
+
+def _list_marks(text: str) -> list:
+    """The 목록 markers of ``text`` ("3. ", "가. ", "나. " …). A hangul letter counts only as the next one in
+    가-나-다 order (or as 가): "…신고한 자. 제20조" has a sentence end, not 목 자."""
+    out, prev = [], None
+    for m in _LIST_MARK_RE.finditer(text):
+        tok = m.group().strip()
+        if tok[:1].isdigit():
+            out.append(m)
+            continue
+        i = _MOK_ORDER.find(tok[0])
+        if i == 0 or (prev is not None and i == prev + 1):
+            out.append(m)
+            prev = i
+    return out
+
+
+def _strip_marks(text: str) -> str:
+    out, last = [], 0
+    for m in _list_marks(text):
+        out.append(text[last:m.start()] + " ")
+        last = m.end()
+    return "".join(out) + text[last:]
 
 
 def _forward_window(text: str, limit: int = 90) -> str:
@@ -109,8 +134,25 @@ def _forward_window(text: str, limit: int = 90) -> str:
     the sentence ("…중요한 사항(이하 이 호에서 …라 한다)에 관하여 거짓의 기재"), a 목록 marker is not a sentence end."""
     while _PAREN_RE.search(text):
         text = _PAREN_RE.sub("", text)
-    text = _LIST_MARK_RE.sub(" ", text)
+    text = _strip_marks(text)
     return text.split(".")[0][:limit]
+
+
+def _lookback(raw: str) -> str:
+    """The wording before a reference that counts for it: its own 목/호 (back to the last sentence end) and the clause's
+    lead-in (the text before the first 목 marker). The other 목 in between do not count, and neither does an earlier
+    sentence."""
+    marks = _list_marks(raw)
+    parts, last = [], 0
+    for m in marks:
+        parts.append(raw[last:m.start()])
+        last = m.end()
+    parts.append(raw[last:])
+    if marks and marks[0].start() == 0 and marks[0].group().strip()[:1].isdigit():
+        parts = parts[1:]          # "13. " is the 호 number, not a 목
+    if len(parts) == 1:
+        return parts[0].split(". ")[-1]
+    return parts[0].split(". ")[-1] + " " + parts[-1].split(". ")[-1]
 
 
 def _outside_role(masked: str, start: int, end: int) -> tuple[str, Optional[str]]:
@@ -133,8 +175,7 @@ def _outside_role(masked: str, start: int, end: int) -> tuple[str, Optional[str]
         return "direct", "low"
     if has_duty:
         return "direct", None
-    before = _LIST_MARK_RE.sub(" ", masked[max(0, start - 700):start]).split(". ")[-1]
-    if _DUTY_BEFORE_RE.search(before):
+    if _DUTY_BEFORE_RE.search(_lookback(masked[max(0, start - 700):start])):
         return "direct", None
     return "direct", "low"
 
@@ -732,7 +773,7 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
             group = (group + " " + " ".join(c[2:])).strip()
         else:
             return None
-    labels = [re.sub(r"(?<![가-힣])([가-힣]) ([가-힣])(?![가-힣])", r"\1\2", t) for t in labels]   # "금 액" -> "금액"
+    labels = [re.sub(r"\s+", "", t) for t in labels]      # header cells wrap anywhere: "1차 위반" -> "1차위반"
     squash = [re.sub(r"\s+", "", t) for t in labels]
     vi = next((i for i, t in enumerate(squash) if "위반행위" in t), None)
     if vi is None:
