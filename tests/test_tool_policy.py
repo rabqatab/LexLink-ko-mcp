@@ -142,7 +142,7 @@ def test_citation_verdicts_is_hidden_from_models():
 
 
 def test_table_matches_documented_cases():
-    assert TOOL_POLICIES["law_as_of"]["upstream_calls"] == 5
+    assert TOOL_POLICIES["law_as_of"]["upstream_calls"] == 8   # raised from 5 (user decision 2026-12-13, #91)
     assert TOOL_POLICIES["oldAndNew_service"]["evidence"] == "derived"
     assert TOOL_POLICIES["check_precedent_odds"]["evidence"] == "heuristic"
     assert TOOL_POLICIES["simplify_article"]["evidence"] == "primary"

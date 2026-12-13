@@ -1118,10 +1118,15 @@ def staged_checks(r: dict) -> dict:
     diff = pe.get("effective_date_diff")
     diff = diff if isinstance(diff, dict) else None
     changes_on = list((diff or {}).get("changes_on") or [])
+    diff_truncated = any(str(f).startswith("partial_effect.effective_date_diff")
+                         for f in (r.get("truncated_fields") or []))
+    # clean only when every key is there as a list (a missing changes_on/errors is never "empty")
+    lists_ok = diff is not None and all(isinstance(diff.get(k), list) for k in
+                                        ("changes_on", "errors", "compared_dates", "later_dates", "not_compared"))
     diff_clear = bool(
-        diff is not None and diff.get("checked") is True and not changes_on and not diff.get("errors")
-        and not diff.get("not_compared")
-        and set(diff.get("compared_dates") or []) == set(diff.get("later_dates") or []))
+        lists_ok and not diff_truncated and diff.get("checked") is True and not diff["changes_on"]
+        and not diff["errors"] and not diff["not_compared"]
+        and set(diff["compared_dates"]) == set(diff["later_dates"]))
     unresolved = scan.get("unresolved_scopes") or []
     return {
         "possible": bool(pe.get("possible")),

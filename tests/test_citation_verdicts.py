@@ -96,7 +96,22 @@ def _korean_keys(o, found=None):
 
 # ---- regression set (recorded live 2026-12-13) ----------------------------------------------
 
+UNRECORDED: list = []
+
+
+def _unrecorded_later_body(endpoint, params):
+    # #91: law_as_of now reads whole bodies at later 시행일 of staged MSTs (근로기준법 286771 @20270610,
+    # 202870 @20180901/20210701, the 민법 neighbour 265307 @20260101), which the 2026-12-13 recording does
+    # not hold; answer them as upstream failures (the diff then stays unchecked, neighbours fall back to JO)
+    if endpoint == "/DRF/lawService.do" and not params.get("JO") and _key(endpoint, params) not in RECORDED:
+        UNRECORDED.append((params.get("MST"), str(params.get("efYd"))))
+        return {"status": "error", "error_code": "UPSTREAM_ERROR", "message": "not recorded"}
+    return None
+
+
 def test_regression_set_verdicts(tool):
+    ReplayClient.override = _unrecorded_later_body
+    UNRECORDED.clear()
     out = tool(citations=CITES)
     assert out["status"] == "ok" and out["count"] == len(CITES)
     r = _by_id(out)
@@ -128,13 +143,14 @@ def test_regression_set_verdicts(tool):
     # 근로기준법 제52조 제1호 without 항: 제1호 exists under two 항
     assert r["s7"]["verdict"] == "ambiguous" and "unit_ambiguous" in r["s7"]["reasons"]
     # the current 근로기준법 revision has several 시행일 and its 부칙 never names 제52조, but (#91) that is
-    # not proof: the recorded whole bodies are trimmed (no 조문), so law_as_of reads the article by JO and
-    # the later 시행일 20270610 is left uncompared within the declared call budget -> still "staged"
+    # not proof: the later 시행일 20270610 could not be compared (unrecorded body, answered as an upstream
+    # failure above) -> still "staged"
     st7 = r["s7"]["checks"]["staged"]
     assert st7["law_level"] is True and st7["article"] is False and st7["found"] is False
     assert st7["scan_complete"] is True and st7["possible"] is True and st7["unresolved_scopes_count"] == 0
     assert st7["effective_date_diff"]["later_dates"] == ["20270610"]
-    assert st7["effective_date_diff"]["not_compared"] == ["20270610"] and st7["diff_clear"] is False
+    assert st7["effective_date_diff"]["errors"] == [{"date": "20270610", "reason": "UPSTREAM_ERROR"}]
+    assert st7["diff_clear"] is False
     assert "staged" in r["s7"]["reasons"] and "staged_law_level_only" not in r["s7"]["reasons"]
     assert "note" not in st7
     assert len(r["s7"]["checks"]["unit"]["candidate_paragraphs"]) == 2
@@ -170,7 +186,9 @@ def test_regression_set_verdicts(tool):
 
     assert out["by_verdict"] == {"mismatch": 3, "verified": 2, "deleted": 1, "not_found": 2, "ambiguous": 2,
                                  "unconstitutional": 1, "overruled": 1}
-    assert out["upstream_calls"] == len(ReplayClient.calls) == len(RECORDED)
+    assert sorted(UNRECORDED) == [("202870", "20180901"), ("202870", "20210701"), ("265307", "20260101"),
+                                  ("286771", "20270610")]
+    assert out["upstream_calls"] == len(ReplayClient.calls) == len(RECORDED) + len(UNRECORDED)
     assert not _korean_keys(out)
 
 
@@ -791,3 +809,20 @@ def test_unresolved_name_is_not_found_with_candidates_as_information():
     lnf_none = {**lnf, "candidates": []}
     c = _run([{"law_name": "없는법", "article": 1}], lnf_none)[0]["citations"][0]
     assert c["verdict"] == "not_found" and c["reasons"] == ["law_not_found"] and "closest_law_candidates" not in c
+
+
+def test_article_body_skips_a_whole_body_that_already_failed(tool):
+    # #91 review item 5: law_as_of's whole-body request for the chosen version fails; citation_verdicts'
+    # article_body must not ask for the same body again (it goes straight to the recorded JO lookup)
+    def override(endpoint, params):
+        if (endpoint == "/DRF/lawService.do" and not params.get("JO") and params.get("MST") == "286771"
+                and str(params.get("efYd")) == "20261210"):
+            return {"status": "error", "error_code": "TIMEOUT", "message": "x"}
+        return _unrecorded_later_body(endpoint, params)
+    ReplayClient.override = override
+    out = tool(citations=[{"id": "s7", "law_name": "근로기준법", "article": 52, "item": 1}])
+    whole = [p for e, p in ReplayClient.calls if e == "/DRF/lawService.do" and not p.get("JO")
+             and p.get("MST") == "286771" and str(p.get("efYd")) == "20261210"]
+    assert len(whole) == 1
+    c = out["citations"][0]
+    assert c["verdict"] == "ambiguous" and "staged" in c["reasons"]   # read by JO; the diff was not run

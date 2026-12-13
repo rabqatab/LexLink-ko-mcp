@@ -28,16 +28,21 @@ def _row(mst, ef, status="연혁", pub="20251201", pubno="100", lid=LID, name=NA
             "시행일자": ef, "공포일자": pub, "법령약칭명": ""}
 
 
+LATER720 = ("20270101", "20270701", "20280101", "20280701", "20290101", "20290701", "20300101")
+
 ROWS = [
     _row("690", "20200101", pub="20191201", pubno="90"),
     _row("700", D0, status="현행"), _row("700", D1, status="시행예정"), _row("700", D2, status="시행예정"),
     # one later date (MST 710), with a 부칙 naming 제2조 that never changes in the 시행일 bodies
     _row("710", D0, status="현행", lid="007002", name="한단계법"),
     _row("710", D1, status="시행예정", lid="007002", name="한단계법"),
-    # four later dates (MST 720): the budget cannot cover them all
+    # seven later dates (MST 720): the budget cannot cover them all
     _row("720", D0, status="현행", lid="007003", name="다단계법"),
-    *[_row("720", ef, status="시행예정", lid="007003", name="다단계법")
-      for ef in ("20270101", "20270701", "20280101", "20280701")],
+    *[_row("720", ef, status="시행예정", lid="007003", name="다단계법") for ef in LATER720],
+    # 건축법-like (MST 730): three later dates, all in the past, and a later current MST 731, so the
+    # current-version comparison is still due (base 4 requests)
+    *[_row("730", ef, lid="007004", name="삼단계법") for ef in ("20200101", "20210101", "20220101", "20230101")],
+    _row("731", "20240101", status="현행", pub="20231201", pubno="200", lid="007004", name="삼단계법"),
 ]
 
 DEL4 = "제4조 삭제 <2025.12.1>"
@@ -55,8 +60,10 @@ BODIES = {
     ("710", D0): {1: "제1조(목적) 처음.", 2: "제2조(정의) 같다."},
     ("710", D1): {1: "제1조(목적) 나중. <개정 2025.12.1>", 2: "제2조(정의) 같다."},
     ("720", D0): {1: "제1조 v0"},
-    ("720", "20270101"): {1: "제1조 v1"}, ("720", "20270701"): {1: "제1조 v2"},
-    ("720", "20280101"): {1: "제1조 v3"}, ("720", "20280701"): {1: "제1조 v4"},
+    **{("720", ef): {1: f"제1조 v{i + 1}"} for i, ef in enumerate(LATER720)},
+    ("730", "20200101"): {1: "제1조 a"}, ("730", "20210101"): {1: "제1조 a"},
+    ("730", "20220101"): {1: "제1조 a"}, ("730", "20230101"): {1: "제1조 a"},
+    ("731", "20240101"): {1: "제1조 b <개정 2023.12.1>"},
 }
 BUPCHIK = {
     "710": [{"부칙공포일자": "20251201", "부칙공포번호": "100",
@@ -269,9 +276,10 @@ def test_chosen_whole_body_failure_falls_back_to_jo_and_does_not_trust_it(as_of)
 def test_budget_truncation(as_of):
     out = as_of(law_name="다단계법", as_of=TODAY, article=1)
     diff = _diff(out)
-    assert diff["later_dates"] == ["20270101", "20270701", "20280101", "20280701"]
+    assert diff["later_dates"] == list(LATER720)
     # search 1 + history 1 + chosen whole body 1 = 3; the rest of the declared budget goes to the diff
     n = BUDGET - 3
+    assert 0 < n < len(LATER720)
     assert diff["compared_dates"] == diff["later_dates"][:n] and diff["not_compared"] == diff["later_dates"][n:]
     assert diff["checked"] is False and diff["changes_on"] == diff["later_dates"][:n]
     assert _requests() == BUDGET
@@ -348,8 +356,185 @@ def test_staged_checks_machine_readable_fields():
     assert "비교한 결과" in cv.STAGED_LAW_LEVEL_ONLY_NOTE
 
 
-def test_article_absent_from_whole_body_is_article_not_found(as_of):
+def test_article_absent_from_whole_body_is_confirmed_by_jo(as_of):
+    # review #91 item 3: the chosen whole body lacks the article -> JO confirms (+1) before ARTICLE_NOT_FOUND,
+    # and the error keeps the JO lookup's hints (law_amendment_summary hint)
     out = as_of(law_name=NAME, as_of=TODAY, article=9)
     assert out["status"] == "error" and out["error_code"] == "ARTICLE_NOT_FOUND"
     jo_calls = [p for e, p in FakeClient.calls if e == "/DRF/lawService.do" and p.get("JO")]
-    assert not any(p["MST"] == "700" and p["efYd"] == D0 for p in jo_calls)   # the whole body decided it
+    assert any(p["MST"] == "700" and p["efYd"] == D0 for p in jo_calls)
+    assert any("law_amendment_summary" in h for h in out["hints"])
+
+
+# ==== adversarial review of 6c0034c (#91) ==========================================================
+
+def _patch_whole(monkeypatch, fn):
+    """Rewrite whole-body (no JO) answers: fn(params, body) -> body."""
+    orig_get = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        r = orig_get(self, endpoint, params, response_type)
+        if endpoint == "/DRF/lawService.do" and not params.get("JO") and r.get("status") == "ok":
+            body = fn(params, json.loads(r["raw_content"]))
+            r = dict(r, raw_content=json.dumps(body, ensure_ascii=False))
+        return r
+    monkeypatch.setattr(FakeClient, "get", get)
+
+
+# MUST 1: the body's own 시행일자
+def test_later_body_of_another_effective_date_is_an_error(as_of, monkeypatch):
+    def fn(params, body):
+        if params["MST"] == "700" and params["efYd"] == D1:
+            body["법령"]["기본정보"]["시행일자"] = D0
+        return body
+    _patch_whole(monkeypatch, fn)
+    diff = _diff(as_of(law_name=NAME, as_of=TODAY, article=1))
+    assert {"date": D1, "reason": "BODY_EFFECTIVE_DATE_MISMATCH"} in diff["errors"]
+    assert diff["checked"] is False and D1 not in diff["unchanged_on"]
+
+
+def test_whole_body_ignoring_efyd_never_reads_as_unchanged(as_of, monkeypatch):
+    # reviewer repro: upstream answers the D0 whole body whatever efYd is asked
+    orig_get = FakeClient.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        if endpoint == "/DRF/lawService.do" and not params.get("JO") and params.get("MST") == "700":
+            params = dict(params, efYd=D0)
+        return orig_get(self, endpoint, params, response_type)
+    monkeypatch.setattr(FakeClient, "get", get)
+    out = as_of(law_name=NAME, as_of=TODAY, article=2)
+    diff = _diff(out)
+    assert diff["checked"] is False and diff["compared_dates"] == []
+    assert {e["reason"] for e in diff["errors"]} == {"BODY_EFFECTIVE_DATE_MISMATCH"}
+    assert cv.staged_reason(cv.staged_checks(out)) == "staged"
+
+
+def test_chosen_body_of_another_effective_date_is_not_used(as_of, monkeypatch):
+    def fn(params, body):
+        if params["MST"] == "700" and params["efYd"] == D0:
+            body["법령"]["기본정보"]["시행일자"] = D1
+        return body
+    _patch_whole(monkeypatch, fn)
+    out = as_of(law_name=NAME, as_of=TODAY, article=2)
+    assert any(w["code"] == "BODY_EFFECTIVE_DATE_MISMATCH" for w in out["data_warnings"])
+    diff = _diff(out)
+    assert diff["checked"] is False and diff["compared_dates"] == []
+    assert {e["reason"] for e in diff["errors"]} == {"BASE_TEXT_UNCONFIRMED"}
+    assert out["partial_effect"]["article_scan"]["checked"] is False   # its 부칙 is not scanned either
+    assert out["article"]["text"].startswith("제2조(정의) 근로자란 사람이다.")   # JO fallback at the first date
+
+
+# MUST 2: duplicate article units
+def _dup(params, body):
+    if params["MST"] == "700":
+        units = body["법령"]["조문"]["조문단위"]
+        body["법령"]["조문"]["조문단위"] = [_unit(2, "제2조(정의) 근로자란 사람이다.", D0)] + units
+    return body
+
+
+def test_duplicate_units_make_the_date_unusable(as_of, monkeypatch):
+    # reviewer repro: an identical stale first unit must not hide the change on D1/D2
+    _patch_whole(monkeypatch, _dup)
+    out = as_of(law_name=NAME, as_of="20280201", article=7)   # chosen D2 body has one 제7조; dup is 제2조
+    assert _diff(out)["checked"] is True
+    out = as_of(law_name=NAME, as_of=TODAY, article=2)
+    assert any(w["code"] == "DUPLICATE_ARTICLE_UNIT" for w in out["data_warnings"])   # chosen body too
+    diff = _diff(out)
+    assert diff["checked"] is False and diff["unchanged_on"] == [] and diff["compared_dates"] == []
+    assert cv.staged_reason(cv.staged_checks(out)) == "staged"
+
+
+def test_duplicate_unit_on_a_later_date_is_an_error(as_of, monkeypatch):
+    def fn(params, body):
+        return _dup(params, body) if params["efYd"] == D1 else body
+    _patch_whole(monkeypatch, fn)
+    diff = _diff(as_of(law_name=NAME, as_of=TODAY, article=2))
+    assert {"date": D1, "reason": "DUPLICATE_ARTICLE_UNIT"} in diff["errors"]
+    assert diff["changes_on"] == [D2] and diff["checked"] is False
+
+
+# SHOULD 3: chosen body lacks the article but JO has it
+def test_chosen_body_missing_article_but_jo_has_it(as_of, monkeypatch):
+    def fn(params, body):
+        if (params["MST"], params["efYd"]) == ("700", D0):
+            body["법령"]["조문"]["조문단위"] = [u for u in body["법령"]["조문"]["조문단위"] if u["조문번호"] != "7"]
+        return body
+    _patch_whole(monkeypatch, fn)
+    out = as_of(law_name=NAME, as_of=TODAY, article=7)
+    assert out["status"] == "ok" and out["article"]["text"].startswith("제7조(벌칙)")
+    assert any(w["code"] == "ARTICLE_MISSING_FROM_WHOLE_BODY" for w in out["data_warnings"])
+    assert _diff(out)["checked"] is False and _diff(out)["compared_dates"] == []
+
+
+# budget from TOOL_POLICIES only
+def test_budget_8_covers_three_later_dates_with_base_4(as_of):
+    assert BUDGET == 8
+    out = as_of(law_name="삼단계법", as_of="20200601", article=1)
+    assert out["comparison"]["is_current_version"] is False      # the current-version comparison is due
+    diff = _diff(out)
+    assert diff["later_dates"] == ["20210101", "20220101", "20230101"]
+    assert diff["checked"] is True and diff["unchanged_on"] == diff["later_dates"]
+    assert _requests() == 4 + 3 <= BUDGET
+
+
+def test_budget_is_read_from_tool_policy(monkeypatch):
+    monkeypatch.setitem(TOOL_POLICIES["law_as_of"], "upstream_calls", 5)
+    monkeypatch.setattr(server_mod, "LawAPIClient", FakeClient)
+    monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
+    monkeypatch.setenv("OC", "test")
+    monkeypatch.delenv("SLIM_RESPONSE", raising=False)
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    FakeClient.calls, FakeClient.fail_full = [], {}
+    fn = server_mod.create_server()._tool_manager.get_tool("law_as_of").fn
+    diff = _diff(fn(law_name="삼단계법", as_of="20200601", article=1))
+    assert diff["compared_dates"] == ["20210101"] and diff["not_compared"] == ["20220101", "20230101"]
+    assert diff["checked"] is False and len(FakeClient.calls) == 5
+
+
+# SHOULD 7: staged_checks strictness and SLIM
+@pytest.mark.parametrize("drop", ["changes_on", "errors", "compared_dates", "later_dates", "not_compared"])
+def test_diff_clear_needs_every_key(drop):
+    d = _d(["b"])
+    del d[drop]
+    assert _view(["a", "b"], diff=d)["diff_clear"] is False
+    assert _view(["a", "b"], diff=_d(["b"]))["diff_clear"] is True
+
+
+def test_diff_clear_false_when_slim_cut_the_diff():
+    pe = {"possible": True, "mst_effective_dates": ["a", "b"], "effective_date_diff": _d(["b"]),
+          "article_scan": {"checked": True, "article_staged_enforcement_found": False, "matches": [],
+                           "scan_complete": True, "unresolved_scopes": []}}
+    r = {"partial_effect": pe, "truncated_fields": ["partial_effect.effective_date_diff.changes_on: 2건 중 1건만 표시"]}
+    v = cv.staged_checks(r)
+    assert v["diff_clear"] is False and cv.staged_reason(v) == "staged"
+
+
+def test_slim_never_cuts_inside_a_diff(monkeypatch):
+    # reviewer repro: the generic SLIM shrinker must drop the diff whole or keep it whole
+    from lexlink._helpers import enforce_slim_limit
+    monkeypatch.setenv("SLIM_RESPONSE", "1")
+    res = {"status": "ok", "citations": [
+        {"id": f"c{i}", "verdict": "x", "reasons": ["staged"],
+         "checks": {"staged": {"effective_date_diff": {"checked": True, "later_dates": ["20270101"],
+                    "compared_dates": ["20270101"], "changes_on": ["20270101"], "errors": [], "not_compared": []},
+                    "diff_clear": False}, "body": "가" * 3000}} for i in range(25)]}
+    out = enforce_slim_limit(res)
+    for c in out["citations"]:
+        dd = (c.get("checks", {}).get("staged") or {}).get("effective_date_diff")
+        if dd is not None:
+            assert dd["changes_on"] == ["20270101"] and dd["compared_dates"] == ["20270101"]
+
+
+# SHOULD 6: cache byte cap
+def test_cache_byte_cap_evicts_oldest():
+    from lexlink.cache import ResponseCache
+    c = ResponseCache(max_entries=100, max_bytes=10)
+    c.put("eflaw", {"a": 1}, {"status": "ok", "raw_content": "x" * 6})
+    c.put("eflaw", {"a": 2}, {"status": "ok", "raw_content": "y" * 6})   # 12 > 10: the first goes
+    assert c.get("eflaw", {"a": 1}) is None and c.get("eflaw", {"a": 2}) is not None
+    c.put("eflaw", {"a": 3}, {"status": "ok", "raw_content": "z" * 11})  # larger than the cap: not stored
+    assert c.get("eflaw", {"a": 3}) is None and c.get("eflaw", {"a": 2}) is not None
+    assert c.stats()["bytes"] == 6 and c.stats()["max_bytes"] == 10
+    c.invalidate()
+    assert c.stats()["bytes"] == 0

@@ -11,6 +11,7 @@ Features:
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -110,9 +111,19 @@ def _contains_request_oc(response: dict) -> bool:
 class ResponseCache:
     """LRU cache with per-tool TTL for API responses."""
 
-    def __init__(self, max_entries: int = 500):
+    def __init__(self, max_entries: int = 500, max_bytes: Optional[int] = None):
         self._cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
         self._max_entries = max_entries
+        # byte cap (#91: whole law bodies, several MB each, are now cached more often). Size = length of
+        # raw_content (characters), a cheap proxy. LEXLINK_CACHE_MAX_BYTES overrides; default 128 MB.
+        if max_bytes is None:
+            try:
+                max_bytes = int(os.getenv("LEXLINK_CACHE_MAX_BYTES", "") or 128 * 1024 * 1024)
+            except ValueError:
+                max_bytes = 128 * 1024 * 1024
+        self._max_bytes = max(0, max_bytes)
+        self._sizes: dict[str, int] = {}
+        self._bytes = 0
         self._hits = 0
         self._misses = 0
         # tool functions run in worker threads (mcp runs sync tools via anyio.to_thread)
@@ -135,7 +146,7 @@ class ResponseCache:
 
         if time.time() - timestamp > ttl:
             # Expired
-            del self._cache[key]
+            self._drop(key)
             self._misses += 1
             return None
 
@@ -165,13 +176,26 @@ class ResponseCache:
             return
 
         key = _make_cache_key(target, params)
+        raw = response.get("raw_content")
+        size = len(raw) if isinstance(raw, (str, bytes)) else 0
+        if self._max_bytes and size > self._max_bytes:
+            return   # one response larger than the whole cap is never stored
+        if key in self._cache:
+            self._drop(key)
 
-        # Evict oldest if at capacity
-        while len(self._cache) >= self._max_entries:
-            self._cache.popitem(last=False)
+        # Evict oldest if at capacity (entries or bytes)
+        while self._cache and (len(self._cache) >= self._max_entries
+                               or (self._max_bytes and self._bytes + size > self._max_bytes)):
+            self._drop(next(iter(self._cache)))
 
         self._cache[key] = (time.time(), dict(response))
+        self._sizes[key] = size
+        self._bytes += size
         logger.debug(f"Cache PUT: {target} (key={key[:8]})")
+
+    def _drop(self, key: str) -> None:
+        self._cache.pop(key, None)
+        self._bytes -= self._sizes.pop(key, 0)
 
     def invalidate(self, target: str = None) -> int:
         """Clear cache entries. If target given, only clear that target's entries."""
@@ -182,12 +206,16 @@ class ResponseCache:
         if target is None:
             count = len(self._cache)
             self._cache.clear()
+            self._sizes.clear()
+            self._bytes = 0
             return count
 
         # Selective invalidation — need to rebuild since keys are hashed
         # Just clear all for now (target-specific invalidation would need key→target mapping)
         count = len(self._cache)
         self._cache.clear()
+        self._sizes.clear()
+        self._bytes = 0
         return count
 
     def stats(self) -> dict:
@@ -200,6 +228,8 @@ class ResponseCache:
         return {
             "entries": len(self._cache),
             "max_entries": self._max_entries,
+            "bytes": self._bytes,
+            "max_bytes": self._max_bytes,
             "hits": self._hits,
             "misses": self._misses,
             "hit_rate": f"{self._hits / total * 100:.1f}%" if total > 0 else "N/A",
