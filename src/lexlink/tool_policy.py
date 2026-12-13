@@ -141,6 +141,8 @@ TOOL_POLICIES: dict[str, dict] = {
     "article_amendment_diff": _p("law_history", "primary", "normal", 2, "두 버전 조문은 원문, 비교(diff)는 LexLink 계산 필드"),
     "law_info": _p("law", "primary", "normal", 3, "제개정이유·소관부처·연락부서만 반환(조문 제외). 업스트림은 법령 전체 조회로만 제개정이유를 주므로 민법 약 1.2MB를 읽음. 이유는 reason_max_chars(기본 3000)로 쪽 단위. law_name은 법령명 검색 1~2(재검색 포함) + 본문 1 = 최대 3회, id는 mst 확인 1 + 본문 1, mst는 1회"),
     "upcoming_changes": _p("law_history", "primary", "normal", 11, "법령명 검색 1~2(정확한 이름이 첫 검색에 없으면 현행 한정 재검색 1회 추가) + 이력 최대 3쪽(300행, 최신순; 넘으면 warnings) + article 지정 시 시행예정 버전당 2회, 최대 3버전(+6). 최대 11회. 응답: 버전당 본문 2500자·변경 20줄, 전체 본문 12000자로 제한"),
+    "article_penalties": _p("law", "derived", "normal", 5, "법령명 검색 1~3 + 본문 1 + 과태료 조항이 걸릴 때만 시행령 검색 1(약칭·후보 검색 없음) + 본문 1. 앞 단계가 3회를 넘으면 시행령은 조회하지 않고 확인 필요로 알림(최대 5회). 형종·상한·별표 행은 LexLink가 해석한 값이고 원문 clause_text가 1차 근거"),
+    "law_hierarchy": _p("law", "primary", "normal", 5, "lsStmd 체계도(항상 현행, 이름·ID만). law_name은 이름 해석 최대 4회(넘으면 구조화 오류)+lsStmd 1=최대 5회, 통상 2회, law_id/mst 1회. 업스트림 최대 1MB(건축법)를 단계당 30건(자치법규 10)·전체 100건(최대 500)으로 잘라 반환(실측 5~57KB, 최대 약 130KB)"),
     "oldAndNew_search": _p("law_history", "primary", "normal", 1),
     "oldAndNew_service": _p("law_history", "derived", "normal", 1, "가공물, 원문 대조는 eflaw_service/law_as_of"),
     "lsJoHstInf_search": _p("law_history", "primary", "normal", 1, "id/display/jo로 줄임. reg_dt만 주면 기본 display=20에서 측정 97~141KB, id+기간 지정 시 40KB"),

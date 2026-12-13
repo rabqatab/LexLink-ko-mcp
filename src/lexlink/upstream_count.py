@@ -125,6 +125,23 @@ def count_logical_call() -> None:
     counter = _logical.get()
     if counter is not None:
         counter[0] += 1
+        if len(counter) > 1 and counter[1] is not None and counter[0] > counter[1]:
+            raise CallCapExceeded(counter[1])
+
+
+class CallCapExceeded(BaseException):
+    """Raised by ``count_logical_call`` when a tool's own cap (``set_call_cap``) is passed.
+
+    BaseException on purpose: resolver helpers catch ``Exception`` broadly and must not swallow it.
+    The tool that set the cap catches it and answers with a structured error."""
+
+
+def set_call_cap(cap: Optional[int]) -> None:
+    """Cap (or, with None, uncap) the logical requests of the innermost ``with_logical_counter`` call."""
+    counter = _logical.get()
+    if counter is not None:
+        del counter[1:]
+        counter.append(cap)
 
 
 def logical_calls() -> Optional[int]:

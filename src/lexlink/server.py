@@ -28,7 +28,7 @@ from . import __version__
 from .client import LawAPIClient, redact_oc
 from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
-from .article_struct import build_article_struct, parse_body
+from .article_struct import build_article_struct, law_page_url, parse_body
 from .statements import STATEMENT_TOOLS, with_statement
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
@@ -52,6 +52,7 @@ from .tool_policy import policy_meta
 from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
 from . import law_info as law_info_mod
+from . import law_hierarchy as law_hierarchy_mod
 from ._helpers import (
     LexLinkRequestMiddleware, install_sdk_log_masking,
     TOOL_ANNOTATIONS, stringify_id, handle_tool_error, ToolValidationError,
@@ -197,6 +198,7 @@ returns a table of contents (`lexlink_toc`); use `jo` for one article.
 - law_amendment_summary: See all revisions of a law in a date range
 - law_info: 제개정이유, 소관부처, 담당 부서·전화 of one revision
 - upcoming_changes: Revisions promulgated but not yet in force (optionally for one article)
+- law_hierarchy: Short 법령 체계도 (시행령·시행규칙·행정규칙·자치법규 names/ids; lighter than chain_law_system)
 - law_as_of: The law (or one article) as in force on a given date D, with MST/시행일/공포일 (사건일 기준 적용 법령)
 - article_amendment_diff: Compare how a specific article changed between two versions
 
@@ -4503,7 +4505,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date, article_diff_kind,
     )
-    from .upstream_count import logical_calls, with_logical_counter
+    from .upstream_count import logical_calls, with_logical_counter, set_call_cap, CallCapExceeded
+    LAW_HIERARCHY_NAME_CALLS = 4
     from .tool_policy import TOOL_POLICIES as _TOOL_POLICIES
     from .article_text import parse_law_payload, _law_meta, _unit_number
     PERIOD_MAX = 20  # law_as_of period mode with an article: max revisions per call (1 upstream call each)
@@ -4709,7 +4712,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               include_repealed: bool = False,
                               max_pages: int = HISTORY_MAX_PAGES,
                               exact_retry: bool = False, use_law_cache: bool = False,
-                              _abbrev_lookup: bool = True) -> dict:
+                              _abbrev_lookup: bool = True, lean: bool = False) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         include_repealed: also look for laws with no 현행 row (retries with nw=1,2,3 and page 2).
@@ -4771,9 +4774,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
             stages: list = [({}, "first")]
+            if lean:   # ONE name search over the current laws (nw=3), no retry, abbreviation or candidate search
+                _abbrev_lookup = False
+                stages = [({"nw": "3"}, "first")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3"}, "not_full"))
-            stages += [({"nw": "3"}, "always" if exact_retry else "full")]
+            if not lean:
+                stages += [({"nw": "3"}, "always" if exact_retry else "full")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3", "page": 2}, "first_full"))
             last_full = False
@@ -4854,7 +4861,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         f"(법령ID {sub.get('law_id', '')})로 해석했습니다."] + list(sub.get("name_warnings") or [])
                     return sub
             if not rows:
-                cands = closest_law_candidates(searched_rows, law_name) or _name_only_candidates(law_name, resolved_oc)
+                cands = closest_law_candidates(searched_rows, law_name) or ([] if lean else _name_only_candidates(law_name, resolved_oc))
                 hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
                          "비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
                 if cands:
@@ -4884,12 +4891,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         }
         # other 법령IDs with exactly this name that the name search already returned
         same_name: dict = {}
+        has_current_ids: set = set()
         want = re.sub(r"\s+", "", info["law_name"])
         for r in (searched_rows if rows else []):
             rid = r.get("법령ID", "")
-            if rid and rid != law_id and rid not in same_name and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
-                same_name[rid] = {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", "")}
+            if rid and rid != law_id and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
+                same_name.setdefault(rid, {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", "")})
+                if r.get("현행연혁코드") == "현행":
+                    has_current_ids.add(rid)
         info["same_name_laws"] = list(same_name.values())
+        # kept apart from the same_name_laws dicts so no other tool's output changes (#97 law_hierarchy marks it)
+        info["same_name_no_current_row"] = [rid for rid in same_name if rid not in has_current_ids]
         info["name_resolved_from"] = "official" if kind == "exact" else kind
         if name_warnings:
             info["name_warnings"] = list(name_warnings)  # not "warnings": those mean a truncated history
@@ -6071,6 +6083,166 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             out["warnings"] = warnings
         return out
 
+    # ==================== TOOL: law_hierarchy ====================
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    @with_logical_counter
+    def law_hierarchy(
+        law_name: Annotated[Optional[str], Field(description="법령명(정확한 명칭 권장). law_id/mst 중 하나가 없으면 필수. Law name.")] = None,
+        law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(현행본). Law ID.")] = None,
+        mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 이 법령의 체계를 찾는 용도일 뿐, 업스트림은 MST를 무시하고 항상 현행 체계도를 준다(다르면 requested_mst와 mst_not_honored 경고). Revision serial; the upstream always answers with the CURRENT hierarchy.")] = None,
+        max_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30, 자치법규 단계는 기본 10). 명시하면 자치법규 단계 기본값도 이 값으로 덮어쓴다. 비우면 기본값. Items per level; when given it also overrides the 자치법규 default.")] = None,
+        max_total_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_TOTAL_CAP, description="tree 전체 항목 상한(기본 100, 최대 500; 넘으면 자치법규 단계부터 자른다). Items over the whole tree. Always includes the queried law.")] = None,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        Short law hierarchy (법령 체계도): 법률 - 시행령 - 시행규칙 - 행정규칙 - 자치법규. CURRENT system only.
+
+        Reads law.go.kr lsStmd (one small call, unlike chain_law_system's lsDelegated delegation tree)
+        and returns a one-line statement, the law header, the tree as levels (path such as
+        "시행령/시행규칙/행정규칙/훈령", each with total and items [{name, id, mst | admrul_seq | ordin_seq,
+        kind, effective_date, parent}]; url_templates give the OC-free law.go.kr page for each serial), related_laws and an OC-free source_url. A level is cut to
+        max_items (default 30; 자치법규 levels 10) and the whole tree to max_total_items (default 100,
+        자치법규 cut first; the queried law is always listed); truncated levels say how many were omitted. The levels are the upstream
+        slots: "시행령" directly under a 법률 can also hold 대법원규칙·국회규칙 etc. (see each item's kind;
+        the statement lists them, e.g. "시행령 4(대통령령 1·대법원규칙 3)"). The upstream ignores MST and
+        always returns the current system (requested_mst + mst_not_honored when they differ). A 시행령 or
+        시행규칙 input returns the same tree of its top 법률 (the input is marked queried=true).
+        statement and counts are UNIQUE laws/rules; a level's total counts every appearance (the same
+        행정규칙 hangs under several parents), see counts_note. Upstream calls: at most 5 (name
+        resolution is capped at 4; over that a structured error asks for law_id). The tree lists names and
+        identifiers only (no article text and no per-article delegation: use chain_law_system or
+        lsDelegated_service for that).
+
+        Args:
+            law_name: Law name (e.g., "근로기준법"); resolved to the current law
+            law_id: 법령ID (current)
+            mst: 법령일련번호 of one revision (wins over law_id and law_name)
+            max_items: Items per level (1..200, default 30; 자치법규 levels default 10)
+            max_total_items: Items over the whole tree (1..500, default 100)
+            oc: Optional OC override
+
+        Returns:
+            status, statement, law {law_name, law_id, mst, law_type, effective_date}, tree
+            [{level, total, items, truncated?, omitted?}], counts, related_laws, source_url, truncation
+            (when cut), warnings. An unknown law is a NOT_FOUND error.
+
+        Examples:
+            >>> law_hierarchy(law_name="근로기준법")
+            >>> law_hierarchy(law_id="001872", max_items=10)
+        """
+        (law_id, mst, _) = stringify_id(law_id, mst, None)
+        has_name = bool(law_name and str(law_name).strip())
+        if not has_name and not law_id and not mst:
+            raise ValueError("One of 'law_name', 'law_id' or 'mst' is required")
+        resolved_oc = resolve_oc(override_oc=oc)
+        eff_items = max_items or law_hierarchy_mod.DEFAULT_MAX_ITEMS
+        ordin_items = max_items or law_hierarchy_mod.ORDIN_DEFAULT_MAX_ITEMS
+        eff_total = max_total_items or law_hierarchy_mod.DEFAULT_MAX_TOTAL
+        warnings: list = []
+        if sum(bool(x) for x in (mst, law_id, has_name)) > 1:
+            used = "mst" if mst else "law_id"
+            warnings.append(f"conflicting_identifiers: law_name/law_id/mst를 함께 줬습니다. 우선순위 mst > law_id > law_name에 따라 {used}만 사용했습니다.")
+        snake = {"oc": resolved_oc, "target": "lsStmd", "type": "JSON"}
+        if mst:
+            snake["mst"] = mst
+        elif law_id:
+            snake["id"] = law_id
+        else:
+            name = _clean_law_name(require_text(law_name, "law_name"))
+            # name resolution (search, retries, 약칭 lookups) may use at most 4 logical requests so the
+            # whole call stays within the declared 5 (4 + lsStmd); the next one aborts the resolution.
+            set_call_cap(LAW_HIERARCHY_NAME_CALLS)
+            try:
+                resolved = _resolve_law_versions(name, resolved_oc, "JSON")
+            except CallCapExceeded:
+                return create_error_response(
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                    message=(f"법령명 '{name}'을(를) {LAW_HIERARCHY_NAME_CALLS}회 이내의 조회로 확정하지 못했습니다. "
+                             "Name resolution exceeded its request budget."),
+                    hints=["정식 법령명이나 법령ID(law_id)로 다시 호출하세요."], reason="NAME_RESOLUTION_BUDGET")
+            finally:
+                set_call_cap(None)
+            if resolved.get("status") == "error":
+                return resolved
+            name_err, name_warn = _name_check(name, resolved)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+            snake["id"] = resolved["law_id"]
+            if resolved.get("same_name_laws"):
+                warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                    f"{s['law_id']}({s['law_type']}{', 현행 행 없음(검색 첫 쪽 기준)' if s['law_id'] in resolved.get('same_name_no_current_row', ()) else ''})"
+                    for s in resolved["same_name_laws"]))
+        result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
+                             response_type="JSON", sections="full")
+        if result.get("status") != "ok":
+            return result
+        try:
+            data = json.loads(result.get("raw_content") or "")
+        except ValueError:
+            data = None
+        parsed = law_hierarchy_mod.parse(data)
+        if parsed is None or not (parsed["root"]["name"] or parsed["root"]["id"]):
+            return create_error_response(
+                error_code=ErrorCode.NOT_FOUND,
+                message="법령 체계도를 찾지 못했습니다(빈 응답). No hierarchy for this law.",
+                hints=["law_name/law_id/mst를 확인하세요. 현행 법령이어도 체계도가 없을 수 있습니다(헌법 등). 폐지·미시행 법령도 마찬가지입니다.",
+                       "하위 법령은 chain_law_system 또는 law_search로 확인하세요."],
+            )
+        root = parsed["root"]
+        summary = law_hierarchy_mod.summarize(parsed, eff_items, ordin_items, eff_total)
+        related = parsed["related"]
+        out = {
+            "status": "ok",
+            "statement": summary["statement"],
+            "law": {"law_name": root["name"], "law_id": root["id"], "mst": root["mst"],
+                    "law_type": parsed["root_kind"], "effective_date": root["effective_date"]},
+            "tree": summary["tree"],
+            "counts": summary["counts"],
+            "counts_by_kind": summary["counts_by_kind"],
+            "url_templates": law_hierarchy_mod.URL_TEMPLATES,
+            "url_note": law_hierarchy_mod.URL_NOTE,
+            "counts_note": "counts·statement는 고유 법령·규칙 수입니다. tree[].total은 등장 횟수라 같은 행정규칙이 여러 상위 법령 밑에 있으면 더 큽니다.",
+            "related_laws": related[:eff_items],
+            "source_url": law_hierarchy_mod.source_url(root["mst"]),
+            "source": "lawService.do target=lsStmd (법령 체계도: 이름·식별자만, 조문별 위임은 chain_law_system)",
+        }
+        if len(related) > eff_items:
+            out["related_laws_total"] = len(related)
+            warnings.append(f"related_laws: {len(related)}건 중 {eff_items}건만 돌려줬습니다. max_items를 늘리세요.")
+        if mst and root["mst"] and str(mst) != root["mst"]:
+            out["requested_mst"] = str(mst)
+            warnings.append(f"mst_not_honored: 요청한 mst {mst}가 아니라 현행 체계도(mst {root['mst']})가 왔습니다. "
+                            "lsStmd는 MST를 무시하고 항상 현행 체계를 줍니다.")
+        if summary["truncated_levels"]:
+            out["truncation"] = {"max_items": eff_items, "ordinance_max_items": ordin_items, "max_total_items": eff_total,
+                                 "shown_total": summary["shown_total"], "total_cap_hit": summary["total_cap_hit"],
+                                 "levels": summary["truncated_levels"]}
+            tl = summary["truncated_levels"]
+            shown_txt = ", ".join(f"{t['level']} {t['total']}건 중 {t['shown']}건" for t in tl[:3])
+            if len(tl) > 3:
+                shown_txt += f" 외 {len(tl) - 3}단계"
+            hint = ("전체 상한(max_total_items)으로 잘렸습니다. max_total_items를 늘리거나(최대 500) 필요한 단계만 보려면 max_items를 줄이세요."
+                    if summary["total_cap_hit"] else "단계별 상한(max_items)으로 잘렸습니다. max_items를 늘리세요.")
+            warnings.append(f"truncated: {shown_txt}. {hint}")
+        top = parsed.get("top") or {}
+        if top and top.get("id") and top["id"] != root["id"]:
+            out["system_top_law"] = {k: top[k] for k in ("name", "id", "mst", "effective_date", "url") if k in top}
+            warnings.append(
+                f"not_top_of_system: '{root['name']}'은(는) {parsed['root_kind'] or '하위 법령'}입니다. tree는 체계 최상위 "
+                f"'{top['name']}' 기준 전체 체계이며, 조회한 법령은 항목의 queried=true로 표시했습니다.")
+        if parsed.get("top_count", 0) > 1:
+            warnings.append(f"multiple_top_laws: 상위 법률이 {parsed['top_count']}개입니다. tree의 체계 최상위는 law.go.kr이 고른 법률이며, "
+                            "다른 상위 법률의 하위 법령은 이 tree에 섞여 있을 수 있습니다.")
+        if not summary["tree"]:
+            out["note"] = ("이 법령의 체계도에 하위 법령 항목이 없습니다. 헌법처럼 체계도를 제공하지 않는 현행 법령일 수 있어 "
+                           "하위 법령이 없다는 뜻은 아닙니다(chain_law_system 또는 law_search로 확인).")
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
     # ==================== TOOL: upcoming_changes ====================
     UPCOMING_HISTORY_PAGES = 3       # 100 rows/page, newest first: bounds the history lookup
     UPCOMING_DIFF_CAP = 3            # MSTs compared per call (2 upstream calls each)
@@ -6251,6 +6423,245 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if info.get("same_name_laws"):
             warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
                 f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    # ==================== TOOL: article_penalties (#96) ====================
+    PENALTIES_CALL_BUDGET = _TOOL_POLICIES["article_penalties"]["upstream_calls"]
+    PENALTIES_LIST_MAX = 20   # penalties / indirect_penalties entries
+    INDIRECT_LIST_MAX = 10    # indirect_penalties entries
+    FINE_ROWS_MAX = 20        # fine_schedule rows
+
+    def _read_law_body(row: dict, resolved_oc: str) -> dict:
+        """The whole eflaw body of one version row (조문 + 별표), parsed; {"error": response} on failure."""
+        mst = str(row.get("법령일련번호", "") or "")
+        eff = str(row.get("시행일자", "") or "")
+        snake = {"oc": resolved_oc, "target": "eflaw", "type": "JSON", "mst": mst}
+        if eff:
+            snake["ef_yd"] = eff
+        res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
+                          snake_params=snake, sections="full")
+        if res.get("status") != "ok":
+            return {"error": res}
+        try:
+            data = parse_law_payload(res.get("raw_content", ""), "JSON")
+        except Exception:
+            data = None
+        if not isinstance(data, dict) or not data:
+            return {"error": create_error_response(ErrorCode.UPSTREAM_ERROR, "법령 본문 응답을 해석할 수 없습니다.")}
+        return {"data": data}
+
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def article_penalties(
+        law_name: Annotated[Optional[str], Field(description="법령명(예: '근로기준법'). law_id가 없으면 필수. Law name.")] = None,
+        article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
+        law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
+        article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        What follows from violating one article (조문 위반 시 벌칙·과태료).
+
+        Reads the law's whole text once and lists the clauses of ITS OWN 벌칙 chapter (장·절 title with 벌칙; else
+        articles titled 벌칙/과태료) that name the article: penal article and 항·호, penalty kinds with the maxima
+        read from the wording (징역·금고·벌금·과태료), the clause text as published, and whether the law has a
+        양벌규정 that names that penal article. When one clause is a 과태료, the law's 시행령 is read and the rows
+        of its 별표 "과태료의 부과기준" whose 위반행위 names "법 제N조" are returned with the amount per 차수
+        (fine_schedule). A 별표 table that cannot be read with certainty is not guessed: its title, number and PDF
+        link come back with a "확인 필요" warning. Matching is exact on 가지조문 (제14조 is not 제14조의2),
+        follows "제A조부터 제B조까지" ranges and ignores references inside 「other law」 quotes.
+
+        Limits: only this law's own penal provisions are searched. Other laws, the 시행규칙, a 형법 general
+        provision or an administrative sanction elsewhere are not checked, and "nothing found" is never
+        "no penalty". The 시행령 rows are read from table text; the 별표 itself is the authority.
+
+        Args:
+            law_name: Law name
+            article: Article violated, e.g. 14 or "76의3"
+            law_id: 법령ID alternative
+            article_branch: Article branch number (default 0)
+            oc: Optional OC override
+
+        Returns:
+            statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
+            article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
+            reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
+            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?}], fine_schedule_source
+            {decree, mst, byeolpyo, title, pdf_url, parsed, amount_unit, columns}, source_url, warnings
+
+        Examples:
+            >>> article_penalties(law_name="근로기준법", article=14)
+            >>> article_penalties(law_name="근로기준법", article="76의3")
+        """
+        has_name = bool(law_name and str(law_name).strip())
+        (law_id, _, _) = stringify_id(law_id, None, None)
+        if not has_name and not law_id:
+            raise ValueError("One of 'law_name' or 'law_id' is required")
+        if article is None or str(article).strip() == "":
+            raise ValueError("'article' is required (e.g. 14 or '76의3')")
+        num, branch = normalize_article(article, article_branch)
+        resolved_oc = resolve_oc(override_oc=oc)
+        from .upstream_count import run_counted
+        from . import article_penalties as ap
+
+        name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
+        info, used = run_counted(lambda: _resolve_law_versions(
+            name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
+        if info.get("status") == "error":
+            return info
+        warnings = list(info.get("warnings") or []) + list(info.get("name_warnings") or [])
+        if has_name and law_id:
+            warnings.append("conflicting_identifiers: law_name과 law_id를 함께 줬습니다. law_id만 사용했습니다.")
+        elif has_name:
+            name_err, name_warn = _name_check(name, info)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+        if info.get("same_name_laws"):
+            warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
+        cur = info.get("current") or {}
+        mst = str(cur.get("법령일련번호", "") or "")
+        if not mst:
+            raise ValueError(f"법령 '{name or law_id}'의 MST를 확인할 수 없습니다.")
+        if used + 1 > PENALTIES_CALL_BUDGET:
+            raise ToolValidationError(
+                f"법령명 해석에 업스트림 호출을 {used}회 써서 호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 본문을 읽을 수 없습니다.",
+                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."], extra={"reason": "CALL_BUDGET"})
+        body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
+        used += n_body
+        if "error" in body:
+            return body["error"]
+        law_label = info["law_name"]
+        art_label = article_label(num, branch)
+        found = ap.find_penalties(body["data"], num, branch)
+        warnings.extend(found["warnings"])
+        all_hits = found["penalties"]
+        # the clauses that punish/impose for the article itself first; parenthetical mentions (준용, 설명, 제외) apart
+        penalties = [h for h in all_hits if h["reference_role"] == "direct"]
+        indirect = [h for h in all_hits if h["reference_role"] != "direct"]
+        out: dict = {
+            "status": "ok",
+            "law": {"law_name": law_label, "law_id": info["law_id"], "mst": mst,
+                    "effective_date": str(cur.get("시행일자", "") or "")},
+            "article": art_label,
+            "penalties": penalties[:PENALTIES_LIST_MAX],
+            "fine_schedule": [],
+            "source_url": law_page_url(law_label, art_label),
+        }
+        schedule_note = ""
+        if len(penalties) > PENALTIES_LIST_MAX:
+            out["penalties_total"] = len(penalties)
+            warnings.append(f"penalties는 {PENALTIES_LIST_MAX}/{len(penalties)}건만 싣습니다. 나머지는 법 본문에서 확인하세요.")
+        if indirect:
+            out["indirect_penalties"] = indirect[:INDIRECT_LIST_MAX]
+            out["indirect_penalties_total"] = len(indirect)
+            if len(indirect) > INDIRECT_LIST_MAX:
+                warnings.append(f"indirect_penalties는 {INDIRECT_LIST_MAX}/{len(indirect)}건만 싣습니다.")
+        if any(p["is_fine"] for p in all_hits):
+            if used > PENALTIES_CALL_BUDGET - 2:     # decree search 1 (nw=3, no retry) + body 1
+                warnings.append("확인 필요: 호출 상한(upstream 5회) 때문에 시행령 별표를 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
+                schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
+            else:
+                decree_name = f"{law_label} 시행령"
+                def _find_decree() -> dict:
+                    try:
+                        return _resolve_law_versions(decree_name, resolved_oc, "JSON", lean=True)
+                    except ToolValidationError:   # LAW_NOT_FOUND: the law has no 시행령 of that name
+                        return {"status": "not_found"}
+
+                dinfo, n = run_counted(_find_decree)
+                used += n
+                if dinfo.get("status") not in ("error", "not_found") and used + 1 > PENALTIES_CALL_BUDGET:
+                    warnings.append(f"확인 필요: 호출 상한(upstream 5회) 때문에 '{decree_name}' 본문은 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
+                    schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
+                elif dinfo.get("status") in ("error", "not_found"):
+                    warnings.append(f"확인 필요: '{decree_name}'을(를) 찾지 못해 과태료 부과기준 별표를 조회하지 못했습니다. 시행령(또는 시행규칙)의 별표를 직접 확인하세요.")
+                    schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                else:
+                    dbody, n = run_counted(lambda: _read_law_body(dinfo.get("current") or {}, resolved_oc))
+                    used += n
+                    if "error" in dbody:
+                        warnings.append(f"확인 필요: 시행령 본문을 읽지 못해 과태료 부과기준 별표를 조회하지 못했습니다({dbody['error'].get('error_code', '')}).")
+                        schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                    else:
+                        dcur = dinfo.get("current") or {}
+                        units = [u for u in ap.byeolpyo_units(dbody["data"])
+                                 if "과태료" in str(u.get("별표제목", "")) and str(u.get("별표구분", "별표")) == "별표"]
+                        sources, rows = [], []
+                        for u in units:
+                            res = ap.fine_rows_for(u, num, branch)
+                            src = {"decree": dinfo["law_name"], "mst": str(dcur.get("법령일련번호", "") or ""),
+                                   "decree_effective_date": str(dcur.get("시행일자", "") or ""),
+                                   "byeolpyo": ap.byeolpyo_label(u), "title": str(u.get("별표제목", "")),
+                                   "pdf_url": ap.byeolpyo_link(u), "parsed": res["parsed"]}
+                            if res["parsed"]:
+                                src.update(amount_unit=res["unit"], columns=res["columns"],
+                                           violation_text_note="violation은 표의 줄바꿈을 이어 붙인 텍스트라 원문과 띄어쓰기가 다를 수 있습니다(조문 번호 비교는 공백을 무시한 원문으로 했습니다). 원문은 별표를 보세요.")
+                                if res["unit"] is None:
+                                    warnings.append(f"확인 필요: {src['byeolpyo']}의 금액 단위(만원 등)를 읽지 못했습니다. 별표 원문에서 단위를 확인하세요.")
+                                if res["has_remarks"]:
+                                    warnings.append(f"{src['byeolpyo']}에 일반기준·비고가 있습니다. 위반 횟수·감경·가중 기준은 별표의 일반기준과 비고를 확인하세요(이 도구는 싣지 않습니다).")
+                                warnings.extend(f"확인 필요: {src['byeolpyo']} {w}" for w in res["warnings"])
+                                if res.get("merged_amount_rows"):
+                                    src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
+                                rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
+                                if not res["rows"]:
+                                    warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
+                            else:
+                                warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}({src['title']})의 표를 확실하게 읽지 못해 행을 싣지 않았습니다. PDF 링크의 별표 원문을 확인하세요.")
+                            sources.append(src)
+                        if not units:
+                            warnings.append(f"확인 필요: {dinfo['law_name']}에서 제목에 '과태료'가 든 별표를 찾지 못했습니다(시행규칙·고시 등에 있을 수 있음).")
+                        rows.sort(key=lambda r: {"direct": 0, "applied_mutatis_mutandis": 1, "descriptor": 2, "exception": 3}[r["reference_role"]])
+                        if len(rows) > FINE_ROWS_MAX:
+                            warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
+                            out["fine_schedule_total"] = len(rows)
+                        out["fine_schedule"] = rows[:FINE_ROWS_MAX]
+                        if sources:
+                            out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
+                        def _n(role): return sum(1 for r in rows if r["reference_role"] == role)
+                        split = f"직접 {_n('direct')}행, 준용 {_n('applied_mutatis_mutandis')}행" + (
+                            f", 설명·제외 {_n('descriptor') + _n('exception')}행" if _n("descriptor") + _n("exception") else "")
+                        schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행({split})을 찾았습니다."
+                                         + ("" if any(p["is_fine"] for p in penalties) or not rows else
+                                            " 직접 가리키는 과태료 조항이 없어 괄호 안 언급(준용 등) 때문에 읽은 표입니다.")
+                                         if sources and all(s["parsed"] for s in sources) else
+                                         " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
+                                         " 시행령에서 과태료 별표를 찾지 못했습니다.")
+        tail_ind = (f" 그 밖에 괄호 안(준용·설명·제외)에서만 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
+        def _brief(ps):
+            out_ = []
+            for p in ps[:4]:
+                where = p["article"] + (p["paragraph"] or "") + (p["item"] or "")
+                kinds = ap.tier_summary(p["tiers"]) if p.get("tiered") else "·".join(
+                    k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") + (f" {k['min_text']}" if k.get("min_text") and not k["max_text"] else "")
+                    for k in p["penalty_kinds"])
+                out_.append(f"{where}({kinds})")
+            return ", ".join(out_) + (f" 외 {len(ps) - 4}건" if len(ps) > 4 else "")
+
+        sure = [p for p in penalties if not p.get("role_confidence")]
+        unsure = [p for p in penalties if p.get("role_confidence")]
+        unsure_note = (f" (대상자·물건을 가리키는 언급일 수 있는 조항 {len(unsure)}건: {_brief(unsure)}.)" if unsure and sure else "")
+        if sure:
+            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(sure)}건이 이 조문을 직접 가리킵니다: "
+                         + _brief(sure) + "." + unsure_note + schedule_note + tail_ind)
+        elif unsure:
+            statement = (f"{law_label}의 벌칙·과태료 조항 중 {art_label}{'을' if branch and str(branch)[-1] in '013678' else '를'} 가리키는 언급이 {len(unsure)}건 있으나 "
+                         f"모두 대상자·물건을 가리키는 언급일 수 있어 직접 위반 조항인지 확인이 필요합니다: {_brief(unsure)}." + schedule_note + tail_ind
+                         + " 이 도구는 같은 법의 벌칙·과태료 조항만 봅니다.")
+        else:
+            josa = "을" if branch and str(branch)[-1] in "013678" else "를"
+            statement = (f"{law_label}의 벌칙·과태료 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
+                         "(\"벌칙 없음\"이 아닙니다)." + schedule_note + tail_ind + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
+                         "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
+            warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
+        out = {"statement": statement, **out}
+        out["scanned_articles"] = found["scanned"]
+        out["upstream_calls"] = used
         if warnings:
             out["warnings"] = warnings
         return out
