@@ -4771,8 +4771,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 _abbrev_lookup = False
             if include_repealed:
                 stages.append(({"nw": "1,2,3"}, "not_full"))
-            if not lean:
-                stages += [({"nw": "3"}, "always" if exact_retry else "full")]
+            # lean: the nw=3 retry only when the first page was full (the exact name may be beyond it), never "always"
+            stages += [({"nw": "3"}, "full" if lean else ("always" if exact_retry else "full"))]
             if include_repealed:
                 stages.append(({"nw": "1,2,3", "page": 2}, "first_full"))
             last_full = False
@@ -6336,7 +6336,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
         info, used = run_counted(lambda: _resolve_law_versions(
-            name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", exact_retry=True))
+            name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
         if info.get("status") == "error":
             return info
         warnings = list(info.get("warnings") or []) + list(info.get("name_warnings") or [])
@@ -6354,6 +6354,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         mst = str(cur.get("법령일련번호", "") or "")
         if not mst:
             raise ValueError(f"법령 '{name or law_id}'의 MST를 확인할 수 없습니다.")
+        if used + 1 > PENALTIES_CALL_BUDGET:
+            raise ToolValidationError(
+                f"법령명 해석에 업스트림 호출을 {used}회 써서 호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 본문을 읽을 수 없습니다.",
+                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."])
         body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
         used += n_body
         if "error" in body:
@@ -6385,9 +6389,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if len(indirect) > INDIRECT_LIST_MAX:
                 warnings.append(f"indirect_penalties는 {INDIRECT_LIST_MAX}/{len(indirect)}건만 싣습니다.")
         if any(p["is_fine"] for p in all_hits):
-            if used > PENALTIES_CALL_BUDGET - 2:
-                warnings.append("확인 필요: 호출 한도(upstream 5회) 때문에 시행령 별표를 조회하지 않았습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
-                schedule_note = " 과태료 부과기준(시행령 별표)은 조회하지 못했습니다."
+            if used > PENALTIES_CALL_BUDGET - 3:     # decree search (up to 2: name + nw=3 retry) + body
+                warnings.append("확인 필요: 호출 상한(upstream 5회) 때문에 시행령 별표를 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
+                schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
             else:
                 decree_name = f"{law_label} 시행령"
                 def _find_decree() -> dict:
@@ -6398,7 +6402,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
                 dinfo, n = run_counted(_find_decree)
                 used += n
-                if dinfo.get("status") in ("error", "not_found"):
+                if dinfo.get("status") not in ("error", "not_found") and used + 1 > PENALTIES_CALL_BUDGET:
+                    warnings.append(f"확인 필요: 호출 상한(upstream 5회) 때문에 '{decree_name}' 본문은 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
+                    schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
+                elif dinfo.get("status") in ("error", "not_found"):
                     warnings.append(f"확인 필요: '{decree_name}'을(를) 찾지 못해 과태료 부과기준 별표를 조회하지 못했습니다. 시행령(또는 시행규칙)의 별표를 직접 확인하세요.")
                     schedule_note = " 시행령 별표는 조회하지 못했습니다."
                 else:
@@ -6452,7 +6459,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             brief = []
             for p in penalties[:4]:
                 where = p["article"] + (p["paragraph"] or "") + (p["item"] or "")
-                kinds = "·".join(k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") for k in p["penalty_kinds"])
+                kinds = ap.tier_summary(p["tiers"]) if p.get("tiered") else "·".join(
+                    k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") + (f" {k['min_text']}" if k.get("min_text") and not k["max_text"] else "")
+                    for k in p["penalty_kinds"])
                 brief.append(f"{where}({kinds})")
             more = f" 외 {len(penalties) - 4}건" if len(penalties) > 4 else ""
             statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(penalties)}건이 이 조문을 직접 가리킵니다: "
