@@ -164,8 +164,8 @@ def test_truncation_reports_omitted(tool):
     assert lv["행정규칙/고시"]["total"] == 75 and len(lv["행정규칙/고시"]["items"]) == 20
     assert lv["행정규칙/고시"]["omitted"] == 55 and lv["행정규칙/고시"]["truncated"] is True
     assert "truncated" not in lv["행정규칙/훈령"]
-    assert out["truncation"] == {"max_items": 20, "levels": [
-        {"level": "행정규칙/고시", "total": 75, "shown": 20, "omitted": 55}]}
+    assert out["truncation"]["max_items"] == 20 and out["truncation"]["levels"] == [
+        {"level": "행정규칙/고시", "total": 75, "shown": 20, "omitted": 55}]
     assert out["statement"] == "가(법률): 행정규칙 76(훈령 1·고시 75)"
     assert any(w.startswith("truncated:") for w in out["warnings"])
     # the default cap is applied without max_items
@@ -199,13 +199,114 @@ def test_시행령_input_marks_queried_and_top_law(tool):
     assert any(w.startswith("not_top_of_system") for w in out["warnings"])
 
 
-def test_role_comes_from_law_kind_not_slot():
-    # a 시행령 given as input: upstream puts its 시행규칙 under the "시행령" slot
-    doc = _doc(_law("가 시행령", "2", "2", "대통령령"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
-        "시행령": {"기본정보": _law("가 시행령", "2", "2", "대통령령"),
-                 "시행령": {"기본정보": _law("가 시행규칙", "3", "3", "법무부령")}}}})
-    p = lh.parse(doc)
-    assert [i["id"] for i in p["levels"]["시행령/시행규칙"]] == ["3"]
+def _slot_doc():
+    """Real shape (가사소송법): the 시행령 slot under the 법률 holds 대법원규칙 items next to the 대통령령."""
+    top = {"기본정보": _law("가사법", "1", "1", "법률"),
+           "시행령": [{"기본정보": _law("가사법 시행령", "2", "2", "대통령령")},
+                    {"기본정보": _law("가사규칙", "3", "3", "대법원규칙")},
+                    {"기본정보": _law("가사수수료규칙", "4", "4", "대법원규칙")},
+                    {"기본정보": _law("가사관할규칙", "5", "5", "대법원규칙")}],
+           "시행규칙": [{"기본정보": _law("가사 시행규칙", "6", "6", "법무부령")}]}
+    return _doc(_law("가사법", "1", "1", "법률"), {"법률": top})
+
+
+def test_role_is_the_upstream_slot_and_kind_is_the_law_kind(tool):
+    FakeClient.doc = _slot_doc()
+    out = tool(law_id="1")
+    assert out["statement"] == "가사법(법률): 시행령 4(대통령령 1·대법원규칙 3), 시행규칙 1"
+    lv = _levels(out)
+    assert list(lv) == ["시행령", "시행규칙"]
+    assert [i["kind"] for i in lv["시행령"]["items"]] == ["대통령령", "대법원규칙", "대법원규칙", "대법원규칙"]
+    assert out["counts_by_kind"]["시행령"] == {"대통령령": 1, "대법원규칙": 3}
+
+
+def test_시행령_slot_layout_is_the_same_for_a_시행령_input(tool):
+    """Real data: asking for the 시행령 or 시행규칙 gives the same slots as asking for the 법률."""
+    doc = _basic()
+    doc["법령체계도"]["기본정보"] = _law("가나법 시행규칙", "100003", "5003", "고용노동부령")
+    FakeClient.doc = doc
+    out = tool(law_id="100003")
+    assert list(_levels(out))[:2] == ["시행령", "시행령/시행규칙"]
+    assert _levels(out)["시행령/시행규칙"]["items"][0]["queried"] is True
+
+
+def test_mst_is_not_honored_by_upstream(tool):
+    out = tool(mst="1")           # fixture answers with the current system (mst 5001)
+    assert out["status"] == "ok" and out["requested_mst"] == "1"
+    assert any(w.startswith("mst_not_honored") for w in out["warnings"])
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(mst="5001")
+    assert "requested_mst" not in out and not any("mst_not_honored" in w for w in out.get("warnings", []))
+
+
+def test_name_resolution_is_capped_at_five_calls_total(tool):
+    # a full first page without the exact name forces retries / 약칭 lookups; never more than 5 requests
+    FakeClient.search_rows = [{"현행연혁코드": "현행", "법령일련번호": str(i), "법령명한글": f"다른법{i}", "법령구분명": "법률",
+                               "법령ID": str(900 + i), "시행일자": "20260101", "공포일자": "20250101", "공포번호": "1",
+                               "제개정구분명": "일부개정", "법령약칭명": ""} for i in range(100)]
+    out = tool(law_name="가나법")
+    assert out["status"] == "error" and len(FakeClient.calls) <= 5
+    assert all(c[1].get("target") != "lsStmd" for c in FakeClient.calls)
+
+
+def test_call_cap_raises_and_uncaps():
+    from lexlink import upstream_count as uc
+
+    @uc.with_logical_counter
+    def run():
+        uc.set_call_cap(2)
+        uc.count_logical_call(); uc.count_logical_call()
+        with pytest.raises(uc.CallCapExceeded):
+            uc.count_logical_call()
+        uc.set_call_cap(None)
+        uc.count_logical_call()
+        return uc.logical_calls()
+    assert run() == 4
+
+
+def _ords(n):
+    return {"조례": [_ord(f"조례 {i}", f"o{i}", str(3000 + i)) for i in range(n)]}
+
+
+def test_ordinance_levels_default_to_10_and_total_cap(tool):
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+        "행정규칙": {"고시": [_adm(f"고시 {i}", str(i), str(7000 + i), "고시") for i in range(30)]},
+        "자치법규": _ords(300)}})
+    out = tool(law_id="1")
+    lv = _levels(out)
+    assert len(lv["자치법규/조례"]["items"]) == 10 and lv["자치법규/조례"]["total"] == 300
+    assert len(lv["행정규칙/고시"]["items"]) == 30
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(law_id="1", max_items=200, max_total_items=100)
+    lv = _levels(out)
+    assert len(lv["행정규칙/고시"]["items"]) == 30            # non-자치법규 levels keep their share
+    assert len(lv["자치법규/조례"]["items"]) == 70            # 자치법규 is cut first
+    assert out["truncation"]["max_total_items"] == 100 and out["truncation"]["shown_total"] == 100
+    assert sum(len(t["items"]) for t in out["tree"]) == 100
+
+
+def test_counts_note_and_unique_vs_total(tool):
+    out = tool(law_name="가나법")
+    assert "counts_note" in out
+    rules = {"예규": [_adm("같은 예규", "21", "2100000000021", "예규")]}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+        "행정규칙": rules, "시행령": {"기본정보": _law("가 령", "2", "2", "대통령령"), "행정규칙": rules}}})
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(law_id="1")
+    assert out["counts"]["행정규칙"] == 1 and sum(t["total"] for t in out["tree"] if "행정규칙" in t["level"]) == 2
+
+
+def test_no_hierarchy_note_does_not_claim_absence(tool):
+    FakeClient.doc = _doc(_law("헌법", "1", "1", "헌법"), "", "")
+    out = tool(law_id="1")
+    assert out["status"] == "ok" and "하위 법령이 없다는 뜻은 아닙니다" in out["note"]
+
+
+def test_max_items_none_uses_default(tool):
+    assert tool(law_id="100001", max_items=None)["status"] == "ok"
 
 
 def test_oc_link_never_copied(tool):
@@ -239,4 +340,4 @@ def test_unknown_name_is_law_not_found(tool):
 def test_policy_registered():
     from lexlink.tool_policy import TOOL_POLICIES
     p = TOOL_POLICIES["law_hierarchy"]
-    assert p["category"] == "law" and p["upstream_calls"] <= 3
+    assert p["category"] == "law" and p["upstream_calls"] == 5

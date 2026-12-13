@@ -4501,7 +4501,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date, article_diff_kind,
     )
-    from .upstream_count import logical_calls, with_logical_counter
+    from .upstream_count import logical_calls, with_logical_counter, set_call_cap, CallCapExceeded
+    LAW_HIERARCHY_NAME_CALLS = 4
     from .tool_policy import TOOL_POLICIES as _TOOL_POLICIES
     from .article_text import parse_law_payload, _law_meta, _unit_number
     PERIOD_MAX = 20  # law_as_of period mode with an article: max revisions per call (1 upstream call each)
@@ -6076,28 +6077,37 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     def law_hierarchy(
         law_name: Annotated[Optional[str], Field(description="법령명(정확한 명칭 권장). law_id/mst 중 하나가 없으면 필수. Law name.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(현행본). Law ID.")] = None,
-        mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 특정 개정본의 체계도. Revision serial number.")] = None,
-        max_items: Annotated[int, Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30). Items per level.")] = law_hierarchy_mod.DEFAULT_MAX_ITEMS,
+        mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 이 법령의 체계를 찾는 용도일 뿐, 업스트림은 MST를 무시하고 항상 현행 체계도를 준다(다르면 requested_mst와 mst_not_honored 경고). Revision serial; the upstream always answers with the CURRENT hierarchy.")] = None,
+        max_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30, 자치법규 단계는 기본 10). 비우면 기본값. Items per level.")] = None,
+        max_total_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_TOTAL_CAP, description="tree 전체 항목 상한(기본 200, 최대 500; 넘으면 자치법규 단계부터 자른다). Items over the whole tree.")] = None,
         oc: Optional[str] = None,
         ctx: Context = None,
     ) -> dict:
         """
-        Short law hierarchy (법령 체계도): 법률 - 시행령 - 시행규칙 - 행정규칙 - 자치법규.
+        Short law hierarchy (법령 체계도): 법률 - 시행령 - 시행규칙 - 행정규칙 - 자치법규. CURRENT system only.
 
         Reads law.go.kr lsStmd (one small call, unlike chain_law_system's lsDelegated delegation tree)
         and returns a one-line statement, the law header, the tree as levels (path such as
         "시행령/시행규칙/행정규칙/훈령", each with total and items [{name, id, mst | admrul_seq | ordin_seq,
         kind, effective_date, url, parent}]), related_laws and an OC-free source_url. A level is cut to
-        max_items (default 30); truncated levels say how many were omitted. The tree lists names and
+        max_items (default 30; 자치법규 levels 10) and the whole tree to max_total_items (default 200,
+        자치법규 cut first); truncated levels say how many were omitted. The levels are the upstream
+        slots: "시행령" directly under a 법률 can also hold 대법원규칙·국회규칙 etc. (see each item's kind;
+        the statement lists them, e.g. "시행령 4(대통령령 1·대법원규칙 3)"). The upstream ignores MST and
+        always returns the current system (requested_mst + mst_not_honored when they differ). A 시행령 or
+        시행규칙 input returns the same tree of its top 법률 (the input is marked queried=true).
+        statement and counts are UNIQUE laws/rules; a level's total counts every appearance (the same
+        행정규칙 hangs under several parents), see counts_note. Upstream calls: at most 5 (name
+        resolution is capped at 4; over that a structured error asks for law_id). The tree lists names and
         identifiers only (no article text and no per-article delegation: use chain_law_system or
-        lsDelegated_service for that). Level names are the roles (시행령 = 대통령령, 시행규칙 = 부령 등)
-        of the nodes, so a 시행령 given as input shows its 시행규칙 under "시행규칙".
+        lsDelegated_service for that).
 
         Args:
             law_name: Law name (e.g., "근로기준법"); resolved to the current law
             law_id: 법령ID (current)
             mst: 법령일련번호 of one revision (wins over law_id and law_name)
-            max_items: Items per level (1..200, default 30)
+            max_items: Items per level (1..200, default 30; 자치법규 levels default 10)
+            max_total_items: Items over the whole tree (1..500, default 200)
             oc: Optional OC override
 
         Returns:
@@ -6114,6 +6124,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if not has_name and not law_id and not mst:
             raise ValueError("One of 'law_name', 'law_id' or 'mst' is required")
         resolved_oc = resolve_oc(override_oc=oc)
+        eff_items = max_items or law_hierarchy_mod.DEFAULT_MAX_ITEMS
+        ordin_items = max_items or law_hierarchy_mod.ORDIN_DEFAULT_MAX_ITEMS
+        eff_total = max_total_items or law_hierarchy_mod.DEFAULT_MAX_TOTAL
         warnings: list = []
         if sum(bool(x) for x in (mst, law_id, has_name)) > 1:
             used = "mst" if mst else "law_id"
@@ -6125,7 +6138,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             snake["id"] = law_id
         else:
             name = _clean_law_name(require_text(law_name, "law_name"))
-            resolved = _resolve_law_versions(name, resolved_oc, "JSON")
+            # name resolution (search, retries, 약칭 lookups) may use at most 4 logical requests so the
+            # whole call stays within the declared 5 (4 + lsStmd); the next one aborts the resolution.
+            set_call_cap(LAW_HIERARCHY_NAME_CALLS)
+            try:
+                resolved = _resolve_law_versions(name, resolved_oc, "JSON")
+            except CallCapExceeded:
+                return create_error_response(
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                    message=(f"법령명 '{name}'을(를) {LAW_HIERARCHY_NAME_CALLS}회 이내의 조회로 확정하지 못했습니다. "
+                             "Name resolution exceeded its request budget."),
+                    hints=["정식 법령명이나 법령ID(law_id)로 다시 호출하세요."], reason="NAME_RESOLUTION_BUDGET")
+            finally:
+                set_call_cap(None)
             if resolved.get("status") == "error":
                 return resolved
             name_err, name_warn = _name_check(name, resolved)
@@ -6152,7 +6177,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 hints=["law_name/law_id/mst를 확인하세요. 폐지·미시행 법령은 체계도가 없을 수 있습니다."],
             )
         root = parsed["root"]
-        summary = law_hierarchy_mod.summarize(parsed, max_items)
+        summary = law_hierarchy_mod.summarize(parsed, eff_items, ordin_items, eff_total)
         related = parsed["related"]
         out = {
             "status": "ok",
@@ -6161,15 +6186,22 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     "law_type": parsed["root_kind"], "effective_date": root["effective_date"]},
             "tree": summary["tree"],
             "counts": summary["counts"],
-            "related_laws": related[:max_items],
+            "counts_by_kind": summary["counts_by_kind"],
+            "counts_note": "counts·statement는 고유 법령·규칙 수입니다. tree[].total은 등장 횟수라 같은 행정규칙이 여러 상위 법령 밑에 있으면 더 큽니다.",
+            "related_laws": related[:eff_items],
             "source_url": law_hierarchy_mod.source_url(root["mst"]),
             "source": "lawService.do target=lsStmd (법령 체계도: 이름·식별자만, 조문별 위임은 chain_law_system)",
         }
-        if len(related) > max_items:
+        if len(related) > eff_items:
             out["related_laws_total"] = len(related)
-            warnings.append(f"related_laws: {len(related)}건 중 {max_items}건만 돌려줬습니다. max_items를 늘리세요.")
+            warnings.append(f"related_laws: {len(related)}건 중 {eff_items}건만 돌려줬습니다. max_items를 늘리세요.")
+        if mst and root["mst"] and str(mst) != root["mst"]:
+            out["requested_mst"] = str(mst)
+            warnings.append(f"mst_not_honored: 요청한 mst {mst}가 아니라 현행 체계도(mst {root['mst']})가 왔습니다. "
+                            "lsStmd는 MST를 무시하고 항상 현행 체계를 줍니다.")
         if summary["truncated_levels"]:
-            out["truncation"] = {"max_items": max_items, "levels": summary["truncated_levels"]}
+            out["truncation"] = {"max_items": eff_items, "ordinance_max_items": ordin_items, "max_total_items": eff_total,
+                                 "shown_total": summary["shown_total"], "levels": summary["truncated_levels"]}
             warnings.append("truncated: " + ", ".join(
                 f"{t['level']} {t['total']}건 중 {t['shown']}건" for t in summary["truncated_levels"])
                 + ". max_items를 늘리면 더 볼 수 있습니다.")
@@ -6180,7 +6212,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 f"not_top_of_system: '{root['name']}'은(는) {parsed['root_kind'] or '하위 법령'}입니다. tree는 체계 최상위 "
                 f"'{top['name']}' 기준 전체 체계이며, 조회한 법령은 항목의 queried=true로 표시했습니다.")
         if not summary["tree"]:
-            out["note"] = "하위 법령(시행령·시행규칙·행정규칙·자치법규)이 체계도에 없습니다."
+            out["note"] = ("이 법령의 체계도에 하위 법령 항목이 없습니다. 헌법처럼 체계도를 제공하지 않는 현행 법령일 수 있어 "
+                           "하위 법령이 없다는 뜻은 아닙니다(chain_law_system 또는 law_search로 확인).")
         if warnings:
             out["warnings"] = warnings
         return out

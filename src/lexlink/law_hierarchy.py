@@ -12,8 +12,10 @@ Observed upstream shape (2026-12-13, 근로기준법/민법/형법/건축법/시
               "자치법규": {"조례"|"규칙": <node> | [<node>...]}}
 
 A single child is a dict, several are a list. Child slots nest (시행령 -> 시행규칙 -> 행정규칙 ...).
-The slot names are positions, not types: for a 시행령 given as input the root sits under "법률" and its
-시행규칙 under "시행령". The role of a law node is therefore taken from its 법종구분 when present.
+The slot (시행령/시행규칙) is the role; the 법종구분 is only the item's ``kind``. A 시행령 slot directly under
+the 법률 also holds 대법원규칙·국회규칙·헌법재판소규칙·선거관리위원회규칙 (가사소송법, 국회법, ...). The same
+tree (the top 법률's whole system) comes back whether a 법률, its 시행령 or its 시행규칙 is asked for.
+lsStmd ignores MST and always answers with the current system.
 Links in the upstream (본문상세링크) carry an OC value; they are never copied: item URLs are built
 from the serial numbers on OC-free www.law.go.kr pages.
 """
@@ -24,6 +26,9 @@ from typing import Any, Optional
 
 DEFAULT_MAX_ITEMS = 30
 MAX_ITEMS_CAP = 200
+ORDIN_DEFAULT_MAX_ITEMS = 10
+DEFAULT_MAX_TOTAL = 200
+MAX_TOTAL_CAP = 500
 
 _LAW_SLOTS = ("시행령", "시행규칙")
 _ADMRUL_KINDS_ORDER = ("훈령", "예규", "고시", "공고", "기타")
@@ -94,16 +99,6 @@ def ordin_item(h: dict, slot_kind: str) -> dict:
             "effective_date": _s(h.get("시행일자")), "url": ordin_url(seq)}
 
 
-def law_role(slot: str, h: dict) -> str:
-    """시행령/시행규칙 role of a law node: by 법종구분 when known (대통령령 -> 시행령, other *령/*규칙 -> 시행규칙)."""
-    kind = _content(h.get("법종구분"))
-    if kind == "대통령령":
-        return "시행령"
-    if kind and kind != "법률":
-        return "시행규칙"
-    return slot
-
-
 def parse(raw: Any) -> Optional[dict]:
     """Return {"root", "levels", "related"} or None when there is no 체계도 at all.
 
@@ -138,7 +133,7 @@ def parse(raw: Any) -> Optional[dict]:
                     if not isinstance(child, dict):
                         continue
                     ch = child.get("기본정보") if isinstance(child.get("기본정보"), dict) else {}
-                    role = law_role(slot, ch)
+                    role = slot
                     cpath = f"{path}/{role}" if path else role
                     add(cpath, law_item(ch), name, role)
                     walk(child, cpath, _s(ch.get("법령명")))
@@ -177,44 +172,54 @@ def parse(raw: Any) -> Optional[dict]:
     return {"root": root, "root_kind": root_kind, "top": top, "levels": levels, "related": related}
 
 
-def summarize(parsed: dict, max_items: int) -> dict:
-    """Counts (unique per id within a role), statement, tree levels (capped) and truncation info."""
+def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> dict:
+    """Counts (unique per id within a role), statement, tree levels (capped) and truncation info.
+
+    Caps: ``max_items`` per level (자치법규 levels ``ordin_max``) and ``max_total`` items over the whole
+    tree; 자치법규 levels are cut first when the total cap binds."""
     root = parsed["root"]
     levels = parsed["levels"]
     uniq: dict = {}   # (category, kind) -> set of ids/names
     for items in levels.values():
         for it in items:
-            uniq.setdefault((it["category"], it.get("kind", "")), set()).add(it["id"] or it["name"])
+            uniq.setdefault((it["category"], it.get("kind") or "미상"), set()).add(it["id"] or it["name"])
 
     def n(cat: str) -> int:
         return len({x for (c, _k), ids in uniq.items() if c == cat for x in ids})
 
     parts = []
-    for cat, kinds in (("시행령", None), ("시행규칙", None), ("행정규칙", _ADMRUL_KINDS_ORDER),
-                       ("자치법규", _ORDIN_KINDS_ORDER)):
+    by_kind: dict = {}
+    for cat, order in (("시행령", ()), ("시행규칙", ()), ("행정규칙", _ADMRUL_KINDS_ORDER), ("자치법규", _ORDIN_KINDS_ORDER)):
         total = n(cat)
         if not total:
             continue
-        if kinds:
-            sub = []
-            for k in list(kinds) + sorted({kk for (c, kk) in uniq if c == cat and kk not in kinds}):
-                cnt = len(uniq.get((cat, k), ()))
-                if cnt:
-                    sub.append(f"{k} {cnt}")
-            parts.append(f"{cat} {total}({'·'.join(sub)})")
-        else:
-            parts.append(f"{cat} {total}")
+        kinds = [k for (c, k) in uniq if c == cat]
+        ordered = [k for k in order if k in kinds] + [k for k in kinds if k not in order]
+        sub = [f"{k} {len(uniq[(cat, k)])}" for k in ordered]
+        by_kind[cat] = {k: len(uniq[(cat, k)]) for k in ordered}
+        parts.append(f"{cat} {total}({'·'.join(sub)})" if (order or len(ordered) > 1) else f"{cat} {total}")
     label = f"{root['name']}({parsed['root_kind'] or '법종구분 미상'})"
     top = parsed.get("top") or {}
     if top and top.get("id") and top["id"] != root["id"]:
         label += f", 체계 최상위 {top['name']}"
     statement = f"{label}: " + (", ".join(parts) if parts else "하위 법령 없음")
 
+    # allocation: non-자치법규 levels first, then 자치법규 levels with what is left of max_total
+    remaining = max_total
+    alloc: dict = {}
+    for ordin_pass in (False, True):
+        for path, items in levels.items():
+            is_ordin = items[0]["category"] == "자치법규"
+            if is_ordin != ordin_pass:
+                continue
+            take = max(0, min(len(items), ordin_max if is_ordin else max_items, remaining))
+            alloc[path] = take
+            remaining -= take
     tree = []
     truncated = []
     for path, items in levels.items():
         shown = []
-        for it in items[:max_items]:
+        for it in items[:alloc[path]]:
             it = {k: v for k, v in it.items() if k != "category"}
             if root["id"] and it.get("id") == root["id"]:
                 it["queried"] = True
@@ -225,5 +230,6 @@ def summarize(parsed: dict, max_items: int) -> dict:
             entry["omitted"] = len(items) - len(shown)
             truncated.append({"level": path, "total": len(items), "shown": len(shown), "omitted": entry["omitted"]})
         tree.append(entry)
-    return {"statement": statement, "tree": tree, "truncated_levels": truncated,
-            "counts": {c: n(c) for c in ("시행령", "시행규칙", "행정규칙", "자치법규") if n(c)}}
+    return {"statement": statement, "tree": tree, "truncated_levels": truncated, "shown_total": sum(alloc.values()),
+            "counts": {c: n(c) for c in ("시행령", "시행규칙", "행정규칙", "자치법규") if n(c)},
+            "counts_by_kind": by_kind}
