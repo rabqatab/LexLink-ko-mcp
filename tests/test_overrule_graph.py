@@ -330,7 +330,7 @@ def test_s2_different_overruling_is_not_agreement(monkeypatch, tmp_path, fake_up
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
     c = _e2e(rows_pid="111970", case="94므1713")
     assert c["verdict"] == "overruled" and c["overruled"]["dataset_check"]["status"] == "agrees_different_overruling"
-    assert "dataset_corroborates_overruling" not in c["reasons"]
+    assert "dataset_corroborates_overruling" not in c["reasons"] and "dataset_names_different_overruling" in c["reasons"]
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge(overruled="94므1713"))))
     c = _e2e(rows_pid="111970", case="94므1713")
     assert c["overruled"]["dataset_check"]["status"] == "agrees" and "dataset_corroborates_overruling" in c["reasons"]
@@ -381,3 +381,20 @@ def test_n2_n3_status_case_sources_version(monkeypatch, tmp_path):
     e = og.dataset_check([KEY], None)["edges"][0]
     assert e["status"] == "verified" and len(e["sources"]) == og.MAX_SOURCES
     assert len(e["sources"][0]["ref"]) == og.SOURCE_REF_MAX and e["dataset_version"] == "20261213"
+
+
+def test_agrees_unmatched_when_live_overruling_unreadable(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge())))
+    assert og.dataset_check([KEY], ps.OVERRULED_FOUND, ["판결 이름 없음", None])["status"] == "agrees_unmatched"
+    assert og.dataset_check([KEY], ps.OVERRULED_FOUND, [])["status"] == "agrees_unmatched"
+    assert og.dataset_check([KEY], ps.OVERRULED_FOUND, ["2013므2250"])["status"] == "agrees"
+    c, _ = _verdict(ps.OVERRULED_FOUND, _ds("agrees_unmatched"))
+    assert c["verdict"] == "overruled" and "dataset_corroborates_overruling" not in c["reasons"]
+    assert "dataset_names_different_overruling" not in c["reasons"]
+
+
+def test_all_source_strings_truncated(monkeypatch, tmp_path):
+    srcs = [{"kind": "k" * 500, "ref": "r" * 500, "checked_on": "d" * 500, "n": 3}]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge(sources=srcs))))
+    src = og.dataset_check([KEY], None)["edges"][0]["sources"][0]
+    assert all(len(src[k]) == og.SOURCE_REF_MAX for k in ("kind", "ref", "checked_on")) and src["n"] == 3

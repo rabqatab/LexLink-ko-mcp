@@ -1383,6 +1383,8 @@ def _judge_precedent(pi, ctx) -> dict:
                     _add(reasons, "dataset_overruled_live_unconfirmed")
                 elif ds_status == "agrees" and s == "overruled_found":
                     _add(reasons, "dataset_corroborates_overruling")
+                elif ds_status == "agrees_different_overruling" and s == "overruled_found":
+                    _add(reasons, "dataset_names_different_overruling")   # verdict stays overruled (live evidence)
 
         out = {"verdict": decide(flags, _PREC_ORDER), "reasons": reasons, "checks": checks,
                "source_text": source_text, "source_url": PREC_URL.format(pid) if pid else None, "hit": hit}

@@ -40,6 +40,7 @@ DRAFT_NOTE = "초안(변호사 미검수, AI 추출) 보조 근거"
 # dataset_check.status
 AGREES, DATASET_ONLY, LIVE_ONLY, NOT_IN_DATASET, CONFLICT = (
     "agrees", "dataset_only", "live_only", "not_in_dataset", "conflict_in_dataset")
+AGREES_UNMATCHED = "agrees_unmatched"   # live says overruled but no overruling case number could be read to compare
 AGREES_DIFFERENT = "agrees_different_overruling"   # both say overruled, but name different overruling decisions
 
 
@@ -83,7 +84,7 @@ def _parse_edge(obj: Any) -> Optional[tuple[dict, list[CaseKey]]]:
     quote = _s(obj.get("quote"))
     if len(quote) > QUOTE_MAX:
         quote = quote[:QUOTE_MAX] + "…"
-    sources = [{**x, "ref": x["ref"][:SOURCE_REF_MAX]} if isinstance(x.get("ref"), str) else dict(x)
+    sources = [{k: (v[:SOURCE_REF_MAX] if isinstance(v, str) else v) for k, v in x.items()}
                for x in (obj.get("sources") if isinstance(obj.get("sources"), list) else []) if isinstance(x, dict)]
     ver = obj.get("dataset_version")
     edge = {
@@ -207,7 +208,12 @@ def dataset_check(keys: Iterable[CaseKey], live_status: Optional[str],
         else:
             live_keys = _keys_of(live_overruling or ())
             ds_keys = _keys_of(e["overruling"]["case_no"] for e in verified)
-            status = AGREES if (not live_keys or live_keys & ds_keys) else AGREES_DIFFERENT
+            if live_overruling is None:      # caller did not supply the live overruling cases: nothing to compare
+                status = AGREES
+            elif not live_keys:
+                status = AGREES_UNMATCHED
+            else:
+                status = AGREES if live_keys & ds_keys else AGREES_DIFFERENT
     elif any(e["status"] == "conflict" for e in edges):
         status = CONFLICT
     else:
