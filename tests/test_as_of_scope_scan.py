@@ -433,3 +433,39 @@ def test_subject_of_this_law_not_hidden_by_quoted_law(clause):
 ])
 def test_enforcing_predicate_variants(clause):
     assert len(scan_bupchik_scopes([head(clause)], 12, 0, D)[1]) == 1
+
+
+# --- third review follow-up -----------------------------------------------------------------------
+
+def _st():
+    rows = []
+    for ch, arts in ((1, (1, 2, 3)), (2, (10, 11)), (3, (12, 13)), (4, (20,))):
+        rows.append({"조문여부": "전문", "조문내용": f"제{ch}장 장{ch}"})
+        rows += [{"조문여부": "조문", "조문번호": str(n), "조문가지번호": "", "조문내용": f"제{n}조"} for n in arts]
+    return law_structure({"법령": {"조문": {"조문단위": rows}}})
+
+
+def test_every_subject_match_is_examined():
+    u = head("「주택법」 중 임대차에 관한 부분 및 이 법 중 등록에 관한 부분은 2027년 1월 1일부터 시행한다.")
+    assert [x["scope_kind"] for x in scan_bupchik_scopes([u], 12, 0, D)[1]] == ["subject"]
+    only_other = head("「주택법」 중 임대차에 관한 부분 및 「민법」 중 등록에 관한 부분은 2027년 1월 1일부터 시행한다.")
+    assert scan_bupchik_scopes([only_other], 12, 0, D)[1] == []
+
+
+def test_chain_with_subject_is_never_dropped_by_chain_verdict():
+    u = head("제3장 및 「주택법」에 따른 임대차에 관한 부분은 2027년 1월 1일부터 시행한다.")
+    hits, un = scan_bupchik_scopes([u], 2, 0, D, structure=_st())
+    assert hits == [] and [x["scope_kind"] for x in un] == ["subject"]
+
+
+def test_quoted_law_paren_after_chain_still_chapter_only():
+    st = _st()
+    u = head("제3장(「민법」 제750조의 특례에 관한 부분을 포함한다)은 2027년 1월 1일부터 시행한다.")
+    assert scan_bupchik_scopes([u], 2, 0, D, structure=st) == ([], [])      # other chapter: dropped
+    assert len(scan_bupchik_scopes([u], 12, 0, D, structure=st)[0]) == 1    # inside: chapter hit
+
+
+def test_transitional_own_heading_only_first_segment():
+    from lexlink.as_of import transitional_provisions
+    u = unit("제2조(경과조치) 이 법 시행 당시 종전의 규정에 따르되, 제12조는 새 규정을 적용한다.")
+    assert len(transitional_provisions([u], 12, 0)) == 1

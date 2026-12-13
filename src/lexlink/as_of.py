@@ -442,6 +442,24 @@ def _mask_quoted_laws(text: str) -> str:
     return _QUOTED_LAW_RE.sub(lambda m: "¶" if m.group("jung") else "§", text)
 
 
+_CHAIN_PAREN_RE = re.compile(r"제\d+(?:편|장|절|관)(?:의\d+)?\s*\([^)]*§[^)]*$")
+
+
+def _has_own_subject(mbody: str) -> bool:
+    """Does the masked sentence hold a "~에 관한 부분/규정/사항" phrase that qualifies THIS law?
+
+    Every match is examined. A match is another law's when a '¶' ("「…」 중") stands in its own conjunct (the
+    text since the previous 및 , · ㆍ), or when it sits inside the parenthesis right after a 편/장/절/관 token
+    that quotes another law ("제3장(「민법」 제750조의 특례에 관한 부분을 포함한다)")."""
+    for m in _SUBJECT_RE.finditer(mbody):
+        before = mbody[:m.start()]
+        seg = before[max(before.rfind(c) for c in ("및", ",", "·", "ㆍ")) + 1:]
+        if "¶" in seg or _CHAIN_PAREN_RE.search(before):
+            continue
+        return True
+    return False
+
+
 def _sentences(line: str) -> list[str]:
     return [seg for sent_ in _SENT_SPLIT_RE.split(line.strip()) for seg in _CLAUSE_SPLIT_SCOPE_RE.split(sent_)]
 
@@ -594,11 +612,7 @@ def scan_bupchik_scopes(units: list[dict], article: int, branch: int, d: str, ow
                         continue
                     mbody = _mask_quoted_laws(body)
                     chains = _scope_chains(mbody)
-                    subject_m = _SUBJECT_RE.search(mbody)
-                    # "「주택법」 중 …에 관한 부분" is that law's; next to a 편/장 the phrase may qualify a quoted law
-                    # ("제3장(「민법」 제750조의 특례에 관한 부분 …)"), so there a § before it also disqualifies it
-                    subject = bool(subject_m) and "¶" not in mbody[:subject_m.start()] \
-                        and not (chains and "§" in mbody[:subject_m.start()])
+                    subject = _has_own_subject(mbody)
                     if is_head and head_kind != "scope":
                         continue
                     if (_WHOLE_LAW_RE.match(body.strip()) and not is_item
@@ -726,10 +740,10 @@ def transitional_provisions(units: list[dict], article: int, branch: int, own_ke
             kind = _transitional_kind(section, text)
             if not kind:
                 continue
-            named = any(_names_article(sent, article, branch, at_chunk_start=(li == 0))
+            named = any(_names_article(sent, article, branch, at_chunk_start=(li == 0 and si == 0))
                         for li, line in enumerate(chunk)
-                        for sent_ in _SENT_SPLIT_RE.split(line.strip())
-                        for sent in _CLAUSE_SPLIT_RE.split(sent_))
+                        for si, sent in enumerate([seg for sent_ in _SENT_SPLIT_RE.split(line.strip())
+                                                   for seg in _CLAUSE_SPLIT_RE.split(sent_)]))
             if not named:
                 continue
             items.append({"bupchik": header or str(unit.get("부칙공포번호", "") or ""),
