@@ -687,7 +687,7 @@ class UpstreamFailure(Exception):
         self.response = response
 
 
-def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
+def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
                     max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
     """Resolve the target, run :func:`check_status` and shape the tool response."""
     from ._helpers import ToolValidationError, run_service
@@ -826,7 +826,8 @@ def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id:
         "evidence_note": "quote는 업스트림 본문을 그대로 옮긴 것입니다(<br/> 제거, 공백만 정리).",
     }
     from . import overrule_graph   # secondary local evidence (#98); absent (no new key) unless LEXLINK_OVERRULE_GRAPH is usable
-    ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"])
+    live_by = [(e.get("source") or {}).get("case_number") for e in out["evidence"]]
+    ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by)
     if ds is not None:
         result["dataset_check"] = ds
     return result
@@ -843,6 +844,24 @@ _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
 CHECK_TIME_BUDGET_SEC = 30.0
 MAX_CONCURRENT_CHECKS = 4
 _CHECK_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_CHECKS)
+
+
+def run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id: Optional[str],
+                    max_scan: int = DEFAULT_MAX_SCAN, deadline: Optional[float] = None) -> dict:
+    """:func:`_run_prec_status` plus, for an error response whose target is known from ``case_number``, the local
+    ``dataset_check`` (#98: a live failure must not hide a dataset edge). Unchanged when no dataset is usable."""
+    res = _run_prec_status(get_client=get_client, oc=oc, case_number=case_number, prec_id=prec_id,
+                           max_scan=max_scan, deadline=deadline)
+    if res.get("status") != "ok" and case_number and isinstance(res, dict):
+        from . import overrule_graph
+        try:
+            key, co = parse_target(case_number)
+        except ValueError:
+            return res
+        ds = overrule_graph.dataset_check([key, *co], None)
+        if ds is not None:
+            res = {**res, "dataset_check": ds}
+    return res
 
 
 def prec_body_case_text(resp: dict) -> Optional[str]:
@@ -880,11 +899,10 @@ def run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = DE
     if ds is None and case_text:
         from . import overrule_graph
         try:
-            keys = parse_case_numbers(case_text)
-        except Exception:  # noqa: BLE001
-            keys = []
-        if keys:
-            ds = overrule_graph.dataset_check(keys, None)
+            key, co = parse_target(case_text)
+            ds = overrule_graph.dataset_check([key, *co], None)
+        except ValueError:
+            ds = None
     if ds is not None:
         out["dataset_check"] = ds
     return out

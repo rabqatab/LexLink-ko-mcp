@@ -1350,6 +1350,17 @@ def _judge_precedent(pi, ctx) -> dict:
                 except ValueError as e:   # run_prec_status could not read the case number
                     st = {"status": "error", "error_code": ErrorCode.UPSTREAM_ERROR, "message": str(e)}
                 overruled = _summarize_overruling(st)
+                if s_err := (overruled.get("status") == "error"):
+                    # a live failure must not hide a dataset edge (#98): local lookup by the hit's case number
+                    from . import overrule_graph
+                    from .precedent_status import parse_target
+                    try:
+                        _k, _co = parse_target(hit["case_number"])
+                        _ds = overrule_graph.dataset_check([_k, *_co], None)
+                    except ValueError:
+                        _ds = None
+                    if _ds is not None:
+                        overruled["dataset_check"] = _ds
                 s = overruled.get("status")
                 if s == "overruled_found":
                     flags.add("overruled")
@@ -1366,7 +1377,9 @@ def _judge_precedent(pi, ctx) -> dict:
                 ds_status = (overruled.get("dataset_check") or {}).get("status")
                 if ds_status == "dataset_only" and s != "overruled_found":
                     # the dataset alone never concludes "overruled": it only turns a clean/unfinished scan into 확인 필요
-                    flags.add("ambiguous")
+                    # (a failed live check stays "unverifiable": the reason and edge are added, nothing is weakened)
+                    if not s_err:
+                        flags.add("ambiguous")
                     _add(reasons, "dataset_overruled_live_unconfirmed")
                 elif ds_status == "agrees" and s == "overruled_found":
                     _add(reasons, "dataset_corroborates_overruling")

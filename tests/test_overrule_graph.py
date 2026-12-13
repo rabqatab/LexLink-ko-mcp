@@ -125,7 +125,8 @@ def test_edge_is_compact_and_quote_truncated(monkeypatch, tmp_path):
     (["single_source"], ps.NONE_FOUND, "not_in_dataset"),
     (["conflict"], ps.NONE_FOUND, "conflict_in_dataset"),
     (["conflict"], ps.OVERRULED_FOUND, "conflict_in_dataset"),
-    (["verified", "conflict"], ps.OVERRULED_FOUND, "conflict_in_dataset"),
+    (["verified", "conflict"], ps.OVERRULED_FOUND, "agrees"),          # verified decides; conflict only flags
+    (["verified", "conflict"], ps.NONE_FOUND, "dataset_only"),
 ])
 def test_status_matrix(monkeypatch, tmp_path, statuses, live, expect):
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", *[edge(status=s) for s in statuses])))
@@ -264,3 +265,119 @@ def test_info_only_statuses_do_not_change_verdict(ds):
 def test_unset_citation_output_unchanged():
     c, _ = _verdict(ps.NONE_FOUND, None)
     assert "dataset_check" not in c["overruled"] and c["verdict"] == "verified"
+
+
+# ---- adversarial review fixes ---------------------------------------------------------------------------
+
+def _e2e(rows_pid="1", case="92다17754", fail=False):
+    """citation_verdicts wired to the real run_prec_status over the fake upstream (no hand-made dataset_check)."""
+    get_cache().invalidate()
+    tsvc.Fake.fail_search = fail
+    tsvc.Fake.body_missing, tsvc.Fake.garbage, tsvc.Fake.totals = set(), set(), {}
+    rows = [{"사건번호": case, "법원명": "대법원", "선고일자": "1992.09.14", "판례일련번호": rows_pid, "판결유형": "판결"}]
+    out = cv.run_citation_verdicts(
+        citations=[{"case_number": case, "court": "대법원"}], text=None, as_of=None, today=TODAY,
+        law_as_of=lambda *a: None, fetch_article_body=lambda *a: None,
+        prec_lookup=lambda f: {"status": "ok", "rows": rows},
+        prec_body=lambda pid: {"status": "error", "error_code": "NOT_FOUND"},
+        prec_status=lambda pid: ps.run_prec_status(get_client=lambda: tsvc.Fake(), oc="t", case_number=None, prec_id=pid),
+        constitutional_check=lambda *a: None, resolve_alias=lambda n: n)
+    tsvc.Fake.fail_search = False
+    return out["citations"][0]
+
+
+@pytest.fixture
+def fake_upstream(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", tsvc.Fake)
+    ts.FakeClient.calls = []
+
+
+def test_m1_verified_plus_conflict_is_still_needs_check(monkeypatch, tmp_path, fake_upstream):
+    p = write(tmp_path / "g.jsonl", edge(overruled="92다17754", status="verified"),
+              edge(overruled="92다17754", status="conflict"))
+    monkeypatch.setenv(og.ENV_VAR, str(p))
+    c = _e2e()
+    assert c["verdict"] == "ambiguous" and "dataset_overruled_live_unconfirmed" in c["reasons"]
+    ds = c["overruled"]["dataset_check"]
+    assert ds["status"] == "dataset_only" and ds["dataset_has_conflict"] is True
+    # conflict alone stays information only
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", edge(overruled="92다17754", status="conflict"))))
+    c = _e2e()
+    assert c["verdict"] == "verified" and c["overruled"]["dataset_check"]["status"] == "conflict_in_dataset"
+
+
+def test_s1_live_failure_keeps_dataset_and_unverifiable(monkeypatch, tmp_path, fake_upstream):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge(overruled="92다17754"))))
+    c = _e2e(fail=True)
+    assert c["verdict"] == "unverifiable" and "dataset_overruled_live_unconfirmed" in c["reasons"]
+    assert c["overruled"]["dataset_check"]["status"] == "dataset_only"
+    # prec_status error response (case_number known) carries it too; unset env: no key
+    get_cache().invalidate()
+    tsvc.Fake.fail_search = True
+    r = ps.run_prec_status(get_client=lambda: tsvc.Fake(), oc="t", case_number="92다17754", prec_id=None)
+    assert r["status"] == "error" and r["dataset_check"]["status"] == "dataset_only"
+    monkeypatch.delenv(og.ENV_VAR)
+    get_cache().invalidate()
+    assert "dataset_check" not in ps.run_prec_status(get_client=lambda: tsvc.Fake(), oc="t", case_number="92다17754", prec_id=None)
+    tsvc.Fake.fail_search = False
+    c = _e2e(fail=True)
+    assert c["verdict"] == "unverifiable" and "dataset_check" not in json.dumps(c)
+
+
+def test_s2_different_overruling_is_not_agreement(monkeypatch, tmp_path, fake_upstream):
+    e = edge(overruled="94므1713")
+    e["overruling"]["case_no"] = "2001다99999"
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
+    c = _e2e(rows_pid="111970", case="94므1713")
+    assert c["verdict"] == "overruled" and c["overruled"]["dataset_check"]["status"] == "agrees_different_overruling"
+    assert "dataset_corroborates_overruling" not in c["reasons"]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge(overruled="94므1713"))))
+    c = _e2e(rows_pid="111970", case="94므1713")
+    assert c["overruled"]["dataset_check"]["status"] == "agrees" and "dataset_corroborates_overruling" in c["reasons"]
+
+
+def test_s3_key_precedence_and_own_key_dropped(monkeypatch, tmp_path):
+    e = edge()
+    e["overruled"] = {"case_no_list": ["94므1713", "2013므2250"], "case_no_raw": "94므1799", "case_no": "94므1800"}
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
+    assert og.dataset_check([(1994, "므", 1713)], None)["status"] == "dataset_only"
+    for k in ((1994, "므", 1799), (1994, "므", 1800), (2013, "므", 2250)):
+        assert og.dataset_check([k], None)["status"] == "not_in_dataset"
+    e["overruled"] = {"case_no_list": [], "case_no_raw": "94므1799", "case_no": "94므1800"}   # raw only when list is empty
+    write(tmp_path / "g.jsonl", e)
+    os.utime(tmp_path / "g.jsonl", ns=(5, 5))
+    assert og.dataset_check([(1994, "므", 1799)], None)["status"] == "dataset_only"
+    assert og.dataset_check([(1994, "므", 1800)], None)["status"] == "not_in_dataset"
+
+
+def test_s4_failed_read_is_retried(monkeypatch, tmp_path):
+    p = write(tmp_path / "g.jsonl", edge())
+    monkeypatch.setenv(og.ENV_VAR, str(p))
+    real_open = open
+    state = {"fail": True}
+
+    def flaky(*a, **k):
+        if state["fail"] and str(a[0]) == str(p):
+            raise PermissionError("denied")
+        return real_open(*a, **k)
+    monkeypatch.setattr("builtins.open", flaky)
+    assert og.dataset_check([KEY], None) is None
+    state["fail"] = False                      # permissions fixed, file itself unchanged
+    assert og.dataset_check([KEY], None)["status"] == "dataset_only"
+
+
+def test_s5_responses_are_copies(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge())))
+    a = og.dataset_check([KEY], None)
+    a["edges"][0]["quote"] = "tampered"
+    a["edges"][0]["sources"].append("x")
+    b = og.dataset_check([KEY], None)
+    assert b["edges"][0]["quote"] == "변경한다" and len(b["edges"][0]["sources"]) == 1
+
+
+def test_n2_n3_status_case_sources_version(monkeypatch, tmp_path):
+    srcs = [{"kind": "k", "ref": "r" * 500}] * 8 + ["junk"]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", edge(status=" Verified ", sources=srcs, ver=20261213))))
+    e = og.dataset_check([KEY], None)["edges"][0]
+    assert e["status"] == "verified" and len(e["sources"]) == og.MAX_SOURCES
+    assert len(e["sources"][0]["ref"]) == og.SOURCE_REF_MAX and e["dataset_version"] == "20261213"
