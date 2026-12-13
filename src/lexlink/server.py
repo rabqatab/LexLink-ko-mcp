@@ -81,6 +81,18 @@ def _today() -> str:
     return datetime.datetime.now(kst).date().strftime("%Y%m%d")
 
 
+# (MST, 시행일) whole eflaw bodies whose request failed inside the current citation_verdicts call (#91
+# review): its article_body then goes straight to JO instead of asking for the same body again.
+from contextvars import ContextVar as _ContextVar
+_whole_body_failures: _ContextVar = _ContextVar("lexlink_whole_body_failures", default=None)
+
+
+def note_whole_body_failure(mst, ef) -> None:
+    failed = _whole_body_failures.get()
+    if failed is not None:
+        failed.add((str(mst), str(ef)))
+
+
 def create_server() -> MCPServer:
     """
     Create and configure the LexLink MCP server.
@@ -2458,10 +2470,30 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         resolved_oc = resolve_oc(override_oc=oc)
         cache = get_cache()
 
+        # #91 re-review: the result before the generic SLIM size guard (law_as_of's own SLIM fields are
+        # still applied and reported in truncated_fields), so no staged signal is cut away
+        _law_as_of_unguarded = getattr(law_as_of, "__wrapped__", law_as_of)
+
         def as_of_fn(who: str, d: str, art: str) -> dict:
-            return law_as_of(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
+            return _law_as_of_unguarded(law_name=who, as_of=d, article=art, oc=oc, type="JSON")
 
         def article_body(mst: str, eff: str, jo: str) -> dict:
+            # #91: the whole eflaw body of (MST, 시행일) first. law_as_of already read it (a cache hit, no
+            # request), and the JO lookup can answer an earlier 시행일's unit for a later 시행일 of a staged
+            # MST. JO stays the fallback when the whole body is unavailable or holds no 조문 at all (a body
+            # with 조문 but without this one answers "not found" like law_as_of, with no extra request).
+            failed = _whole_body_failures.get()
+            whole = {"status": "error"} if failed is not None and (str(mst), str(eff)) in failed else run_service(
+                get_client=_get_client, target="eflaw", response_type="JSON",
+                snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON",
+                              "mst": mst, "ef_yd": eff}, sections="full")
+            if whole.get("status") == "ok":
+                try:
+                    has_units = bool(find_article_units(parse_law_payload(whole.get("raw_content", ""), "JSON")))
+                except Exception:
+                    has_units = False
+                if has_units:
+                    return whole
             res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
                               snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON",
                                             "mst": mst, "ef_yd": eff, "jo": jo}, sections="full")
@@ -2511,6 +2543,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # every law.go.kr request of this call (law_as_of, 헌재, prec_status included) is capped at the
         # remaining budget by LawAPIClient, so the call ends near BUDGET_S even with a trickling body
         deadline_token = set_deadline(_time.monotonic() + BUDGET_S)
+        failures_token = _whole_body_failures.set(set())
         try:
             out, n = run_counted(lambda: run_citation_verdicts(
                 citations=citations, text=text, as_of=as_of, today=_today(),
@@ -2520,6 +2553,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 resolve_alias=get_resolver().resolve, known_law_names=get_resolver().known_names(),
                 budget_s=BUDGET_S))
         finally:
+            _whole_body_failures.reset(failures_token)
             reset_deadline(deadline_token)
         out["upstream_calls"] = n
         return out
@@ -4447,7 +4481,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # Shared helpers for the Phase 8/9 tools (article text, version selection).
     from .article_text import (
         ArticleNotFoundError, VersionNotFoundError, normalize_article, article_label,
-        extract_article, law_rows, select_law_rows, pick_current_version,
+        extract_article, find_article_units, law_rows, select_law_rows, pick_current_version,
         normalize_law_name, law_name_match_kind, closest_law_candidates, same_law_name_spelling,
         dedupe_versions, revision_record, previous_version, parse_article_history,
         end_of_current_year, strip_html, compact_delegation_tree,
@@ -4457,10 +4491,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         normalize_as_of, build_candidates, select_as_of, describe, day_before, is_repeal,
         is_deleted_article, bupchik_units, scan_bupchik, scan_bupchik_scopes, law_structure, transitional_provisions, unit_key, scan_is_complete, _int, expired_unknown,
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
-        same_text, latest_tag_date,
+        same_text, latest_tag_date, article_diff_kind,
     )
-    from .article_text import parse_law_payload
+    from .upstream_count import logical_calls, with_logical_counter
+    from .tool_policy import TOOL_POLICIES as _TOOL_POLICIES
+    from .article_text import parse_law_payload, _law_meta, _unit_number
     PERIOD_MAX = 20  # law_as_of period mode with an article: max revisions per call (1 upstream call each)
+    # law_as_of's declared upstream_calls: the effective_date_diff (#91) compares only what fits under it
+    LAW_AS_OF_CALL_BUDGET = _TOOL_POLICIES["law_as_of"]["upstream_calls"]
     PERIOD_ROWS_MAX = 100  # header-only period mode: max rows per call (no per-row upstream call)
     from .validation import format_article_number
 
@@ -6788,6 +6826,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # ==================== TOOL 55: law_as_of ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
     @handle_tool_error
+    @with_logical_counter   # per-call logical request count for the effective_date_diff budget (#91)
     def law_as_of(
         law_name: Annotated[str, Field(description=(
             "법령명(예: '근로기준법') 또는 법령ID(예: '001872'). Law name or 6-digit 법령ID."))],
@@ -6839,7 +6878,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             text), comparison (is_current_version, differs_from_current for the article, current_version),
             later_amendments {exists, count (distinct MST), effective_date_count, next_effective_date},
             article_deleted (the article is a 삭제 placeholder; in_force unaffected),
-            partial_effect.article_scan (부칙 passages tying the article to a later 시행일), scheduled_version_exists
+            partial_effect.article_scan (부칙 passages tying the article to a later 시행일; secondary signal),
+            partial_effect.effective_date_diff (primary staged signal, #91: the article at every later 시행일 of the
+            same MST compared with the chosen text; checked, base_effective_date, compared_dates, changes_on,
+            unchanged_on, errors [{date, reason}], later_dates, not_compared (left out to stay within the declared
+            upstream_calls), change_kinds, agreement_with_article_scan; amendment tags count as a change; it never
+            clears an article_scan hit or unresolved scope), scheduled_version_exists
             (+ scheduled_versions), promulgated_not_yet_effective, same_day_alternatives, partial_effect,
             period (with as_of_end), neighbors, statement, caveats.
             in_force_period {start, end, end_inclusive, open_ended} (end = day before the next version's 시행일, null if
@@ -7024,8 +7068,96 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 w["compared_with_mst"] = prev["mst"]
             return w
 
+        fetch_memo: dict = {}   # (mst, 시행일) -> (info, failure) or ArticleNotFoundError; one request per pair
+        fallback_keys: set = set()   # pairs answered by target=law (MST-level text, not per 시행일)
+
         def fetch(c: dict):
-            """(info, failure_response) for the article at one (MST, 시행일)."""
+            """(info, failure_response) for the article at one (MST, 시행일), memoized within this call."""
+            key = (str(c["mst"]), str(c["effective_date"]))
+            if key in fetch_memo:
+                hit = fetch_memo[key]
+                if isinstance(hit, ArticleNotFoundError):
+                    raise hit
+                return hit
+            try:
+                got = _fetch_uncached(c)
+            except ArticleNotFoundError as e:
+                fetch_memo[key] = e
+                raise
+            fetch_memo[key] = got
+            return got
+
+        full_memo: dict = {}   # (mst, 시행일) -> run_service response of the whole eflaw body (no JO)
+        full_first_keys: set = set()   # pairs whose article is read from the whole body first (the chosen one)
+        unconfirmed_keys: set = set()  # JO answers for a later 시행일 of a staged MST that no whole body confirmed
+        body_problems: dict = {}       # (mst, 시행일) -> why its whole body could not give the article (review #91)
+
+        def full_body(mst_: str, ef_: str) -> dict:
+            """The whole eflaw body of one (MST, 시행일), one request per pair in this call."""
+            key = (str(mst_), str(ef_))
+            if key not in full_memo:
+                full_memo[key] = run_service(
+                    get_client=_get_client, target="eflaw", response_type=fmt,
+                    snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
+                                  "mst": mst_, "ef_yd": ef_}, sections="full")
+                if full_memo[key].get("status") != "ok":
+                    note_whole_body_failure(mst_, ef_)   # citation_verdicts then goes straight to JO
+            return full_memo[key]
+
+        def _body_effective(data) -> str:
+            return re.sub(r"\D", "", str(_law_meta(data).get("effective") or ""))
+
+        def article_from_full(res: dict, ef_: str):
+            """(state, info) for the wanted article in the whole body requested for 시행일 ``ef_``.
+
+            "ok"; "absent" (the body has 조문 units but not this one); "unusable" (request failed, or no 조문
+            units at all); "BODY_EFFECTIVE_DATE_MISMATCH" (기본정보.시행일자 missing or not ``ef_``: the body
+            may be another 시행일's); "DUPLICATE_ARTICLE_UNIT" (more than one non-전문 unit with this
+            조문번호/가지번호). The last two never feed a comparison (review #91: no false "unchanged")."""
+            if res.get("status") != "ok":
+                return "unusable", None
+            raw = res.get("raw_content", "")
+            try:
+                data = parse_law_payload(raw, fmt)
+                units = find_article_units(data) if data else []
+                if not units:
+                    return "unusable", None
+                if _body_effective(data) != str(ef_):
+                    return "BODY_EFFECTIVE_DATE_MISMATCH", None
+                same = [u for u in units if isinstance(u, dict) and u.get("조문여부", "조문") != "전문"
+                        and _unit_number(u) == (int(wanted[0]), int(wanted[1] or 0))]
+                if len(same) > 1:
+                    return "DUPLICATE_ARTICLE_UNIT", None
+                return "ok", extract_article(raw, fmt, *wanted)
+            except ArticleNotFoundError:
+                return "absent", None
+            except Exception:   # an unreadable body is never "the article is absent"
+                return "unusable", None
+
+        def _staged_later_date(c: dict) -> bool:
+            """A later 시행일 of a staged MST (the MST has an earlier 시행일 too)."""
+            return any(x["mst"] == c["mst"] and x["effective_date"] < c["effective_date"] for x in cands)
+
+        def _fetch_uncached(c: dict):
+            # #91 (measured 2026-12-13, 근로기준법 MST 286771 제60조): the JO lookup ignores efYd for a later
+            # 시행일 of a staged MST and answers the unit of the earlier 시행일, while the whole body at that
+            # efYd holds the staged text. Read such dates (and the chosen version, whose whole body the
+            # 부칙 scan needs anyway) from the whole body; JO is only the fallback.
+            key = (str(c["mst"]), str(c["effective_date"]))
+            staged_later = _staged_later_date(c)
+            if key in full_memo or key in full_first_keys or staged_later:
+                state, info_ = article_from_full(full_body(c["mst"], c["effective_date"]), c["effective_date"])
+                if state == "ok":
+                    return info_, None
+                if state == "absent" and key not in full_first_keys:
+                    raise ArticleNotFoundError(
+                        f"MST {c['mst']}(시행일 {c['effective_date']}) 본문 전체에 {article_label(*wanted)}이(가) 없습니다.")
+                if state == "absent":
+                    # the chosen version: confirm with JO before ARTICLE_NOT_FOUND (+1 request, not-found only),
+                    # which also keeps the JO error's hints (available articles) and law metadata
+                    body_problems[key] = "ARTICLE_MISSING_FROM_WHOLE_BODY"
+                elif state != "unusable":
+                    body_problems[key] = state   # date mismatch / duplicate unit: JO fallback, never compared
             jo = format_article_number(*wanted)
             res = run_service(
                 get_client=_get_client, target="eflaw", response_type=fmt,
@@ -7036,13 +7168,44 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     get_client=_get_client, target="law", response_type=fmt,
                     snake_params={"oc": resolved_oc, "target": "law", "type": fmt,
                                   "mst": c["mst"], "jo": jo}, sections="full")
+                if res.get("status") == "ok":
+                    fallback_keys.add((str(c["mst"]), str(c["effective_date"])))
                 if res.get("status") == "ok" and not fallback_used:
                     fallback_used.append(True)
                     caveats.append("eflaw 본문 API 미신청으로 target=law(MST 단위)로 조회했습니다. "
                                    "시행일이 여럿인 MST는 조문이 기준일과 다를 수 있습니다.")
             if res.get("status") != "ok":
                 return None, res
-            return extract_article(res.get("raw_content", ""), fmt, *wanted), None
+            got = extract_article(res.get("raw_content", ""), fmt, *wanted)
+            if staged_later and key not in fallback_keys and (got.get("effective") or "") < key[1]:
+                unconfirmed_keys.add(key)   # possibly the earlier 시행일's unit (see above)
+            if body_problems.get(key) == "ARTICLE_MISSING_FROM_WHOLE_BODY" \
+                    and not (got.get("effective") and str(got["effective"]) >= key[1]):
+                # #91 re-review: a trusted whole body (its 시행일자 checked) lacks the article and JO answers a
+                # unit of an earlier 시행일 (or undated): JO ignores efYd for later 시행일, so that unit may be an
+                # article a later stage removed. Only a unit dated on/after efYd may override the body.
+                body_problems.pop(key, None)
+                whole_ = full_memo.get(key) or {}
+                law_meta_, available_ = {}, []
+                try:
+                    data_ = parse_law_payload(whole_.get("raw_content", ""), fmt)
+                    law_meta_ = _law_meta(data_)
+                    available_ = sorted({article_label(n_, b_) for n_, b_ in
+                                         (_unit_number(u_) for u_ in find_article_units(data_)
+                                          if isinstance(u_, dict) and u_.get("조문여부", "조문") != "전문") if n_})
+                except Exception:
+                    pass
+                err_ = ArticleNotFoundError(
+                    f"{law_meta_.get('law_name', '') + ' ' if law_meta_.get('law_name') else ''}{article_label(*wanted)}: "
+                    f"이 법령 버전(MST {key[0]}, 시행일 {key[1]})에 해당 조문이 없습니다.",
+                    hints=["조문이 신설되기 전 버전이거나 삭제된 조문일 수 있습니다.",
+                           "law_amendment_summary로 다른 MST를 확인하거나 조문 번호/가지번호를 확인하세요.",
+                           *([f"응답에 포함된 조문: {', '.join(available_[:20])}"] if available_ else [])])
+                err_.law = law_meta_
+                raise err_
+            if key in body_problems:
+                unconfirmed_keys.add(key)   # the whole body disagreed or was unreliable: never a diff base
+            return got, None
 
         def period_block(start_c) -> dict:
             """All revisions in force during [d, end]; article text per revision when requested."""
@@ -7288,9 +7451,124 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "current_state": cur["outcome"],
         }
 
+        def _effective_date_diff(base_art: Optional[dict]) -> None:
+            """partial_effect.effective_date_diff (issue #91): this article at every later 시행일 of the chosen
+            MST, compared with the chosen 시행일's text. The primary staged signal: 법제처 builds each 시행일 body
+            from the 부칙, so a difference is a fact, not a reading of 부칙 wording. The 부칙 regex
+            (article_scan) stays as the secondary signal and is never cleared by this comparison.
+
+            Budget: law_as_of declares upstream_calls in tool_policy. The dates compared are capped at what
+            is left of it after the requests already made in this call (logical count, cache hits included)
+            and the current-version comparison still to come; a later date already fetched in this call
+            (or the current version itself, when it is one of these dates) costs nothing. The rest is listed
+            in not_compared and checked is false.
+            """
+            pe_ = out["partial_effect"]
+            base_text = base_art["text"] if base_art is not None else None
+            diff: dict = {"checked": False, "base_effective_date": eff, "compared_dates": [], "changes_on": [],
+                          "unchanged_on": [], "errors": [], "later_dates": list(own_later_dates), "not_compared": []}
+            kinds: list = []
+            if own_later_dates and fallback_used:
+                # target=law serves one MST-level text: no per-시행일 body to compare
+                diff["errors"] = [{"date": x, "reason": "EFLAW_BODY_UNAVAILABLE"} for x in own_later_dates]
+            elif own_later_dates and ((str(mst), str(eff)) in unconfirmed_keys or (str(mst), str(eff)) in body_problems):
+                # the base text came from a JO answer that may be an earlier 시행일's unit, or the chosen whole
+                # body was unreliable (another 시행일, duplicate unit, article missing): never compare against it
+                diff["errors"] = [{"date": x, "reason": "BASE_TEXT_UNCONFIRMED"} for x in own_later_dates]
+            elif own_later_dates:
+                comparison_needed = (not is_current) and cur_c is not None
+                reuse_cur = bool(comparison_needed and str(cur_c["mst"]) == str(mst)
+                                 and cur_c["effective_date"] in own_later_dates)
+                used = logical_calls() or 0
+                budget = max(0, LAW_AS_OF_CALL_BUDGET - used - (1 if comparison_needed else 0))
+                free = [x for x in own_later_dates
+                        if (str(mst), x) in full_memo or (reuse_cur and x == cur_c["effective_date"])]
+                paid = [x for x in own_later_dates if x not in free]   # earliest first: nearest to D
+                todo = sorted(free + paid[:budget])
+                diff["not_compared"] = paid[budget:]
+                for x in todo:
+                    # the whole body only: the JO lookup ignores efYd for a later 시행일 (see _fetch_uncached)
+                    try:
+                        res_ = full_body(mst, x)
+                        state, later_art = article_from_full(res_, x)
+                    except Exception:   # never fail the lookup because of the comparison
+                        diff["errors"].append({"date": x, "reason": ErrorCode.UPSTREAM_ERROR})
+                        continue
+                    if state in ("BODY_EFFECTIVE_DATE_MISMATCH", "DUPLICATE_ARTICLE_UNIT"):
+                        diff["errors"].append({"date": x, "reason": state})
+                        continue
+                    if state == "unusable":
+                        diff["errors"].append({"date": x, "reason": (res_.get("error_code") if res_.get("status") != "ok"
+                                                                     else None) or "FULL_BODY_WITHOUT_ARTICLES"})
+                        continue
+                    diff["compared_dates"].append(x)
+                    kind = article_diff_kind(base_text, later_art["text"] if later_art is not None else None)
+                    if kind:
+                        diff["changes_on"].append(x)
+                        kinds.append({"date": x, "kind": kind})
+                    else:
+                        diff["unchanged_on"].append(x)
+            diff["checked"] = (not diff["errors"] and not diff["not_compared"]
+                               and len(diff["compared_dates"]) == len(own_later_dates))
+            diff["article_changes_found"] = bool(diff["changes_on"])
+            diff["change_kinds"] = kinds[:2] if slim else kinds
+            if slim and len(kinds) > 2:
+                omitted.append("partial_effect.effective_date_diff.change_kinds[2:]")
+            diff["agreement_with_article_scan"] = None   # set by _finish_effective_date_diff
+            if not slim:
+                diff["rule"] = ("같은 MST의 이후 시행일 본문 전체(eflaw MST+efYd, JO 없이)에서 이 조문을 골라 비교(JO 조회는 "
+                                "이후 시행일을 무시하고 앞 시행일 조문을 돌려주므로 쓰지 않음). 공백은 무시하고 개정 표시(<개정 …>)는 "
+                                "비교에 포함(표시만 달라도 바뀐 것으로 봄). 조문이 생기거나 없어지거나 삭제되어도 바뀐 것으로 봄.")
+            pe_["effective_date_diff"] = diff
+            lbl = article_label(*wanted)
+            if diff["changes_on"]:
+                pe_["possible"] = True
+                dates_ = ", ".join(diff["changes_on"])
+                pe_["note"] = ((pe_["note"] + " ") if pe_["note"] else "") + (
+                    f"같은 개정(MST {mst})의 시행일별 본문 비교: 이 조문은 {dates_}에 바뀝니다.")
+                caveats.append(
+                    f"{lbl}: 같은 개정(MST {mst})의 이후 시행일 본문과 비교하면 이 조문은 {dates_}에 바뀝니다"
+                    f"(partial_effect.effective_date_diff, 단계 시행). 위 본문은 시행일 {eff} 기준 본문이며, "
+                    "그 날짜부터는 다른 내용이 적용됩니다. 기준일 이후의 사실관계에 인용할 때는 해당 시행일 본문을 확인하세요.")
+            if own_later_dates and not diff["checked"]:
+                parts_ = []
+                if diff["not_compared"]:
+                    parts_.append("호출 상한으로 비교하지 않은 시행일 " + ", ".join(diff["not_compared"]))
+                if diff["errors"]:
+                    parts_.append("조회 실패 " + ", ".join(e_["date"] for e_ in diff["errors"]))
+                caveats.append(
+                    f"{lbl}: 같은 개정(MST {mst})의 이후 시행일 본문 비교를 마치지 못했습니다({'; '.join(parts_)}). "
+                    "그 시행일에 이 조문이 바뀌는지는 확인되지 않았습니다(partial_effect.effective_date_diff.checked=false). "
+                    "eflaw_service(mst, ef_yd)로 해당 시행일 본문 전체를 조회해 확인하세요(eflaw_josub의 조문 조회는 이후 "
+                    "시행일을 무시할 수 있음).")
+
+        def _finish_effective_date_diff() -> None:
+            """After the 부칙 scan: how the diff and article_scan agree; a scan hit the diff did not see is
+            reported, never cleared."""
+            pe_ = out["partial_effect"]
+            diff = pe_.get("effective_date_diff")
+            if diff is None:
+                return
+            scan_ = pe_.get("article_scan")
+            scan_found = bool(scan_ and scan_.get("article_staged_enforcement_found"))
+            if scan_ is None:
+                diff["agreement_with_article_scan"] = None
+            elif diff["changes_on"]:
+                diff["agreement_with_article_scan"] = "both_found" if scan_found else "diff_only"
+            elif not diff["checked"]:
+                diff["agreement_with_article_scan"] = "diff_incomplete"
+            else:
+                diff["agreement_with_article_scan"] = "scan_only" if scan_found else "neither"
+            if scan_found and not diff["changes_on"] and diff["compared_dates"]:
+                caveats.append(
+                    f"{article_label(*wanted)}: 시행일별 본문 비교({', '.join(diff['compared_dates'])})에서는 이 조문이 "
+                    "바뀌지 않았으나 부칙 정규식 검사(partial_effect.article_scan)는 이 조문을 이후 시행일과 연결했습니다. "
+                    "두 결과를 모두 보고합니다(어느 쪽도 다른 쪽을 지우지 않음). 부칙 원문을 직접 확인하세요.")
+
         art = None
         if wanted:
             label = article_label(*wanted)
+            full_first_keys.add((str(mst), str(eff)))
             try:
                 art, failure = fetch(chosen)
             except ArticleNotFoundError as e:
@@ -7356,6 +7634,26 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     **({"upstream_status": failure["upstream_status"]}
                        if isinstance(failure.get("upstream_status"), int) else {}),
                 )
+            prob = body_problems.get((str(mst), str(eff))) if art is not None else None
+            if prob:
+                data_warnings.append({
+                    "code": prob, "severity": "warning", "mst": mst, "effective_date": eff,
+                    "message": {
+                        "BODY_EFFECTIVE_DATE_MISMATCH": (f"MST {mst}의 시행일 {eff} 본문 전체의 기본정보 시행일자가 {eff}가 아니거나 "
+                                                         "비어 있어 그 본문을 쓰지 않고 조문 조회(JO)로 대신했습니다."),
+                        "DUPLICATE_ARTICLE_UNIT": (f"MST {mst}의 시행일 {eff} 본문 전체에 이 조문 번호의 조문단위가 둘 이상 있어 "
+                                                   "그 본문을 쓰지 않고 조문 조회(JO)로 대신했습니다."),
+                        "ARTICLE_MISSING_FROM_WHOLE_BODY": (f"MST {mst}의 시행일 {eff} 본문 전체에는 이 조문이 없으나 조문 조회(JO)에는 "
+                                                            "있습니다. 업스트림 응답이 서로 다릅니다."),
+                    }[prob] + " 같은 MST의 시행일별 본문 비교(effective_date_diff)는 하지 않았습니다. 관보·법제처 원문으로 확인하세요."})
+            if art is not None and (str(mst), str(eff)) in unconfirmed_keys and not prob:
+                data_warnings.append({
+                    "code": "ARTICLE_UNIT_FROM_EARLIER_EFFECTIVE_DATE", "severity": "warning",
+                    "mst": mst, "effective_date": eff, "upstream_article_effective_date": art.get("effective") or None,
+                    "message": (f"MST {mst}의 시행일 {eff} 본문 전체를 읽지 못해 조문 조회(JO)로 대신했으나, 돌려받은 조문의 "
+                                f"조문시행일자({art.get('effective') or '없음'})가 {eff}보다 앞섭니다. 이 MST는 시행일이 여럿이고 "
+                                "JO 조회는 이후 시행일을 무시하고 앞 시행일의 조문을 줄 수 있어, 위 본문이 기준일의 본문이 아닐 수 "
+                                "있습니다. eflaw_service(mst, ef_yd)로 본문 전체를 확인하세요.")})
             if art is not None:
                 out["article"] = {
                     "label": art["article"], "title": art["title"], "text": art["text"],
@@ -7401,10 +7699,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     staged_checked, staged, settled = False, [], []
                     own_units, scan_complete, unresolved_scopes, scope_scan_failed = None, False, [], False
                     try:
-                        full = run_service(
-                            get_client=_get_client, target="eflaw", response_type=fmt,
-                            snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
-                                          "mst": mst, "ef_yd": eff}, sections="full")
+                        full = full_body(mst, eff)   # already fetched for the article when usable (#91)
+                        if full.get("status") == "ok" and body_problems.get((str(mst), str(eff))) \
+                                == "BODY_EFFECTIVE_DATE_MISMATCH":
+                            raise RuntimeError("whole body of another 시행일")   # never scan it (staged_checked=False)
                         if full.get("status") == "ok":
                             full_data = parse_law_payload(full.get("raw_content", ""), fmt)
                             own_units = bupchik_units(full_data)
@@ -7429,6 +7727,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 scope_scan_failed, scan_complete = True, False
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
+                    # #91: before the opt-in transitional lookup, so include_transitional never changes the
+                    # diff's budget or caveat order (partial_effect is unaffected by it, as documented)
+                    _effective_date_diff(art)
                     # opt-in, additive: 적용례·경과조치 of later amendments that name this article
                     # (never feeds partial_effect / in_force; computed after the scan above)
                     if include_transitional:
@@ -7557,6 +7858,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                    + ", ".join(dated[0]["computed_from_announcement"]) + ")"
                                    if dated[0].get("computed_from_announcement") else "")
                             )
+            if (art is not None or out.get("article_status") == ErrorCode.ARTICLE_NOT_FOUND) \
+                    and "effective_date_diff" not in out["partial_effect"]:
+                _effective_date_diff(art)   # deleted placeholder, or the article absent (period mode)
+            _finish_effective_date_diff()
             if is_current:
                 comparison["differs_from_current"] = False
             elif cur_c is None:
@@ -7607,6 +7912,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if pe_found:
             stmt += (" 다만 부칙에 이 조문의 시행일이 기준일 이후로 정해진 규정이 있어 조문 전체가 기준일에 적용되었다고 "
                      "단정할 수 없습니다(partial_effect.article_scan 참조).")
+        ed_diff = out["partial_effect"].get("effective_date_diff") if out.get("partial_effect") else None
+        if ed_diff and ed_diff.get("changes_on"):
+            stmt += (f" 같은 개정의 이후 시행일 본문과 비교하면 이 조문은 {', '.join(ed_diff['changes_on'])}에 바뀝니다"
+                     "(단계 시행, partial_effect.effective_date_diff). 위 본문은 그 전까지의 내용입니다.")
+        elif ed_diff and ed_diff.get("later_dates") and not ed_diff.get("checked"):
+            stmt += (" 같은 개정의 이후 시행일에 이 조문이 바뀌는지 모두 확인하지 못했습니다"
+                     "(partial_effect.effective_date_diff.checked=false).")
         if out.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED":
             stmt += (" 부칙이 이 조문의 시행일을 계산할 수 없는 방식(대통령령으로 정하는 날 등)으로 정하고 있어 "
                      "기준일에 시행 중이었는지 확인할 수 없습니다(in_force=null, ARTICLE_STAGED_DATE_UNRESOLVED).")

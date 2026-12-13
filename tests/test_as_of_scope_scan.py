@@ -328,8 +328,10 @@ def test_staged_checks_exposes_and_flags_unresolved_scopes():
 
 def test_verdict_adds_staged_reason_for_unresolved_scopes():
     import lexlink.citation_verdicts as cv
-    src = open(cv.__file__, encoding="utf-8").read()
-    assert 'staged_view["unresolved_scopes"]' in src and "_add(reasons, \"staged\")" in src
+    # #91: the mapping is the pure staged_reason (was a source-text check)
+    r = {"partial_effect": {"mst_effective_dates": ["20260101"],
+                            "article_scan": {"scan_complete": False, "unresolved_scopes": [{"scope_kind": "chapter"}]}}}
+    assert cv.staged_reason(cv.staged_checks(r)) == "staged"
 
 
 @pytest.mark.parametrize("line", [

@@ -224,6 +224,13 @@ def _cut_text(text: str, keep: int) -> str:
     return text[:keep]
 
 
+def _slim_atomic(node) -> bool:
+    """Dicts SLIM may drop whole but never cut inside (#91 review): law_as_of's
+    partial_effect.effective_date_diff (a cut changes_on/errors list would read as "no change") and
+    citation_verdicts' checks.staged view that carries it."""
+    return isinstance(node, dict) and (("checked" in node and "changes_on" in node) or "diff_clear" in node)
+
+
 def _shrink_once(node, excess: int, path: str, log: list, floor: int = 0, depth: int = 0,
                  min_str: int = SLIM_MIN_STRING, drop_keys: bool = False) -> bool:
     """Shrink the largest shrinkable part of ``node`` by about ``excess`` bytes.
@@ -257,7 +264,7 @@ def _shrink_once(node, excess: int, path: str, log: list, floor: int = 0, depth:
             del child[total - drop:]
             _note_cut(log, where, total, total - drop, "건")
             return True
-        if isinstance(child, (dict, list)) and child and _shrink_once(
+        if isinstance(child, (dict, list)) and child and not _slim_atomic(child) and _shrink_once(
                 child, excess, where, log, level_floor, depth + 1, min_str, drop_keys):
             return True
         if drop_keys and not (isinstance(node, dict) and key in SLIM_KEEP_KEYS):
@@ -877,6 +884,7 @@ def run_search(
     client_holder: list = []
 
     def fetch(params: dict) -> dict:
+        upstream_count.count_logical_call()   # cache hits included (#91 per-call budget)
         cached = cache.get(target, params)
         if cached is not None:
             return cached
@@ -1121,6 +1129,7 @@ def run_service(
 
     # The cache always holds the FULL upstream response; brief/summary/pages are derived from a copy.
     cache = get_cache()
+    upstream_count.count_logical_call()   # cache hits included (#91 per-call budget)
     cached_full = cache.get(target, upstream_params)
     if cached_full is None:
         client = get_client()

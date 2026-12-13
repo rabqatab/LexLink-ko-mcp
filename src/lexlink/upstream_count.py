@@ -111,3 +111,37 @@ def reset_deadline(token: Any) -> None:
 
 def current_deadline() -> Optional[float]:
     return _deadline.get()
+
+
+# Logical upstream requests of one tool call (issue #91): every lawSearch/lawService request the tool
+# asks for, cache hits included, so a per-call budget (law_as_of: the declared upstream_calls) does not
+# depend on what happens to be cached. Installed only by tools that budget themselves
+# (``with_logical_counter``); a no-op everywhere else.
+_logical: ContextVar[Optional[list]] = ContextVar("lexlink_logical_calls", default=None)
+
+
+def count_logical_call() -> None:
+    """Count one logical upstream request (no-op outside ``with_logical_counter``)."""
+    counter = _logical.get()
+    if counter is not None:
+        counter[0] += 1
+
+
+def logical_calls() -> Optional[int]:
+    """Logical requests so far in the innermost ``with_logical_counter`` call, None outside one."""
+    counter = _logical.get()
+    return counter[0] if counter is not None else None
+
+
+def with_logical_counter(fn):
+    """Decorator: run ``fn`` with its own logical request counter (nested calls get their own)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _logical.set([0])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _logical.reset(token)
+    return wrapper
