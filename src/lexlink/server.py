@@ -4886,8 +4886,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         want = re.sub(r"\s+", "", info["law_name"])
         for r in (searched_rows if rows else []):
             rid = r.get("법령ID", "")
-            if rid and rid != law_id and rid not in same_name and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
-                same_name[rid] = {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", "")}
+            if rid and rid != law_id and re.sub(r"\s+", "", r.get("법령명한글", "")) == want:
+                e = same_name.setdefault(rid, {"law_id": rid, "law_type": r.get("법령구분명", ""), "ministry": r.get("소관부처명", ""),
+                                               "has_current": False})
+                e["has_current"] = e["has_current"] or r.get("현행연혁코드") == "현행"
         info["same_name_laws"] = list(same_name.values())
         info["name_resolved_from"] = "official" if kind == "exact" else kind
         if name_warnings:
@@ -6078,7 +6080,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         law_name: Annotated[Optional[str], Field(description="법령명(정확한 명칭 권장). law_id/mst 중 하나가 없으면 필수. Law name.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(현행본). Law ID.")] = None,
         mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 이 법령의 체계를 찾는 용도일 뿐, 업스트림은 MST를 무시하고 항상 현행 체계도를 준다(다르면 requested_mst와 mst_not_honored 경고). Revision serial; the upstream always answers with the CURRENT hierarchy.")] = None,
-        max_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30, 자치법규 단계는 기본 10). 비우면 기본값. Items per level.")] = None,
+        max_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30, 자치법규 단계는 기본 10). 명시하면 자치법규 단계 기본값도 이 값으로 덮어쓴다. 비우면 기본값. Items per level; when given it also overrides the 자치법규 default.")] = None,
         max_total_items: Annotated[Optional[int], Field(ge=1, le=law_hierarchy_mod.MAX_TOTAL_CAP, description="tree 전체 항목 상한(기본 200, 최대 500; 넘으면 자치법규 단계부터 자른다). Items over the whole tree.")] = None,
         oc: Optional[str] = None,
         ctx: Context = None,
@@ -6160,7 +6162,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             snake["id"] = resolved["law_id"]
             if resolved.get("same_name_laws"):
                 warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
-                    f"{s['law_id']}({s['law_type']})" for s in resolved["same_name_laws"]))
+                    f"{s['law_id']}({s['law_type']}{'' if s.get('has_current', True) else ', 연혁만'})"
+                    for s in resolved["same_name_laws"]))
         result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
                              response_type="JSON", sections="full")
         if result.get("status") != "ok":
@@ -6174,7 +6177,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return create_error_response(
                 error_code=ErrorCode.NOT_FOUND,
                 message="법령 체계도를 찾지 못했습니다(빈 응답). No hierarchy for this law.",
-                hints=["law_name/law_id/mst를 확인하세요. 폐지·미시행 법령은 체계도가 없을 수 있습니다."],
+                hints=["law_name/law_id/mst를 확인하세요. 현행 법령이어도 체계도가 없을 수 있습니다(헌법 등). 폐지·미시행 법령도 마찬가지입니다.",
+                       "하위 법령은 chain_law_system 또는 law_search로 확인하세요."],
             )
         root = parsed["root"]
         summary = law_hierarchy_mod.summarize(parsed, eff_items, ordin_items, eff_total)
@@ -6201,10 +6205,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             "lsStmd는 MST를 무시하고 항상 현행 체계를 줍니다.")
         if summary["truncated_levels"]:
             out["truncation"] = {"max_items": eff_items, "ordinance_max_items": ordin_items, "max_total_items": eff_total,
-                                 "shown_total": summary["shown_total"], "levels": summary["truncated_levels"]}
-            warnings.append("truncated: " + ", ".join(
-                f"{t['level']} {t['total']}건 중 {t['shown']}건" for t in summary["truncated_levels"])
-                + ". max_items를 늘리면 더 볼 수 있습니다.")
+                                 "shown_total": summary["shown_total"], "total_cap_hit": summary["total_cap_hit"],
+                                 "levels": summary["truncated_levels"]}
+            tl = summary["truncated_levels"]
+            shown_txt = ", ".join(f"{t['level']} {t['total']}건 중 {t['shown']}건" for t in tl[:3])
+            if len(tl) > 3:
+                shown_txt += f" 외 {len(tl) - 3}단계"
+            hint = ("전체 상한(max_total_items)으로 잘렸습니다. max_total_items를 늘리거나(최대 500) 필요한 단계만 보려면 max_items를 줄이세요."
+                    if summary["total_cap_hit"] else "단계별 상한(max_items)으로 잘렸습니다. max_items를 늘리세요.")
+            warnings.append(f"truncated: {shown_txt}. {hint}")
         top = parsed.get("top") or {}
         if top and top.get("id") and top["id"] != root["id"]:
             out["system_top_law"] = {k: top[k] for k in ("name", "id", "mst", "effective_date", "url") if k in top}

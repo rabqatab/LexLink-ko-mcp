@@ -172,6 +172,12 @@ def parse(raw: Any) -> Optional[dict]:
     return {"root": root, "root_kind": root_kind, "top": top, "levels": levels, "related": related}
 
 
+_EXPECTED_KIND = {
+    "시행령": lambda k: k == "대통령령",
+    "시행규칙": lambda k: k == "총리령" or k.endswith("부령"),
+}
+
+
 def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> dict:
     """Counts (unique per id within a role), statement, tree levels (capped) and truncation info.
 
@@ -195,26 +201,37 @@ def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> d
             continue
         kinds = [k for (c, k) in uniq if c == cat]
         ordered = [k for k in order if k in kinds] + [k for k in kinds if k not in order]
-        sub = [f"{k} {len(uniq[(cat, k)])}" for k in ordered]
         by_kind[cat] = {k: len(uniq[(cat, k)]) for k in ordered}
-        parts.append(f"{cat} {total}({'·'.join(sub)})" if (order or len(ordered) > 1) else f"{cat} {total}")
+        if cat in _EXPECTED_KIND:   # kinds are named only when some are not the slot's usual kind
+            show = any(not _EXPECTED_KIND[cat](k) for k in ordered)
+        else:
+            show = True
+        if show:
+            ranked = sorted(ordered, key=lambda k: -len(uniq[(cat, k)]))   # stable: ties keep upstream order
+            sub = [f"{k} {len(uniq[(cat, k)])}" for k in ranked[:3]]
+            if len(ranked) > 3:
+                sub.append(f"외 {len(ranked) - 3}종")
+            parts.append(f"{cat} {total}({'·'.join(sub)})")
+        else:
+            parts.append(f"{cat} {total}")
     label = f"{root['name']}({parsed['root_kind'] or '법종구분 미상'})"
     top = parsed.get("top") or {}
     if top and top.get("id") and top["id"] != root["id"]:
         label += f", 체계 최상위 {top['name']}"
     statement = f"{label}: " + (", ".join(parts) if parts else "하위 법령 없음")
 
-    # allocation: non-자치법규 levels first, then 자치법규 levels with what is left of max_total
+    # allocation by layer (시행령 -> 시행규칙 -> 행정규칙 -> 자치법규), so 자치법규 is cut first and a layer
+    # that comes first in upstream order cannot starve the law layers after it
     remaining = max_total
     alloc: dict = {}
-    for ordin_pass in (False, True):
-        for path, items in levels.items():
-            is_ordin = items[0]["category"] == "자치법규"
-            if is_ordin != ordin_pass:
-                continue
-            take = max(0, min(len(items), ordin_max if is_ordin else max_items, remaining))
-            alloc[path] = take
-            remaining -= take
+    total_cap_hit = False
+    rank = {"시행령": 0, "시행규칙": 1, "행정규칙": 2, "자치법규": 3}
+    for path, items in sorted(levels.items(), key=lambda kv: rank.get(kv[1][0]["category"], 9)):
+        want = min(len(items), ordin_max if items[0]["category"] == "자치법규" else max_items)
+        take = max(0, min(want, remaining))
+        total_cap_hit = total_cap_hit or take < want
+        alloc[path] = take
+        remaining -= take
     tree = []
     truncated = []
     for path, items in levels.items():
@@ -230,6 +247,6 @@ def summarize(parsed: dict, max_items: int, ordin_max: int, max_total: int) -> d
             entry["omitted"] = len(items) - len(shown)
             truncated.append({"level": path, "total": len(items), "shown": len(shown), "omitted": entry["omitted"]})
         tree.append(entry)
-    return {"statement": statement, "tree": tree, "truncated_levels": truncated, "shown_total": sum(alloc.values()),
+    return {"statement": statement, "tree": tree, "truncated_levels": truncated, "shown_total": sum(alloc.values()), "total_cap_hit": total_cap_hit,
             "counts": {c: n(c) for c in ("시행령", "시행규칙", "행정규칙", "자치법규") if n(c)},
             "counts_by_kind": by_kind}

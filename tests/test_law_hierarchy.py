@@ -96,7 +96,7 @@ def _levels(out):
 def test_basic_tree_statement_and_two_calls(tool):
     out = tool(law_name="가나법")
     assert out["status"] == "ok"
-    assert out["statement"] == "가나법(법률): 시행령 1, 시행규칙 1, 행정규칙 4(훈령 1·예규 2·고시 1)"
+    assert out["statement"] == "가나법(법률): 시행령 1, 시행규칙 1, 행정규칙 4(예규 2·훈령 1·고시 1)"
     assert out["law"] == {"law_name": "가나법", "law_id": "100001", "mst": "5001", "law_type": "법률", "effective_date": "20261210"}
     lv = _levels(out)
     assert list(lv) == ["시행령", "시행령/시행규칙", "시행령/시행규칙/행정규칙/훈령", "행정규칙/예규", "행정규칙/고시"]
@@ -166,7 +166,7 @@ def test_truncation_reports_omitted(tool):
     assert "truncated" not in lv["행정규칙/훈령"]
     assert out["truncation"]["max_items"] == 20 and out["truncation"]["levels"] == [
         {"level": "행정규칙/고시", "total": 75, "shown": 20, "omitted": 55}]
-    assert out["statement"] == "가(법률): 행정규칙 76(훈령 1·고시 75)"
+    assert out["statement"] == "가(법률): 행정규칙 76(고시 75·훈령 1)"
     assert any(w.startswith("truncated:") for w in out["warnings"])
     # the default cap is applied without max_items
     from lexlink.cache import get_cache
@@ -213,7 +213,7 @@ def _slot_doc():
 def test_role_is_the_upstream_slot_and_kind_is_the_law_kind(tool):
     FakeClient.doc = _slot_doc()
     out = tool(law_id="1")
-    assert out["statement"] == "가사법(법률): 시행령 4(대통령령 1·대법원규칙 3), 시행규칙 1"
+    assert out["statement"] == "가사법(법률): 시행령 4(대법원규칙 3·대통령령 1), 시행규칙 1"
     lv = _levels(out)
     assert list(lv) == ["시행령", "시행규칙"]
     assert [i["kind"] for i in lv["시행령"]["items"]] == ["대통령령", "대법원규칙", "대법원규칙", "대법원규칙"]
@@ -341,3 +341,78 @@ def test_policy_registered():
     from lexlink.tool_policy import TOOL_POLICIES
     p = TOOL_POLICIES["law_hierarchy"]
     assert p["category"] == "law" and p["upstream_calls"] == 5
+
+
+def _only_kind_doc(slot_kind, n=3, slot="시행령"):
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           slot: [{"기본정보": _law(f"규칙 {i}", str(10 + i), str(10 + i), slot_kind)} for i in range(n)]}
+    return _doc(_law("가", "1", "1", "법률"), {"법률": top})
+
+
+@pytest.mark.parametrize("kind", ["대법원규칙", "국회규칙"])
+def test_single_unexpected_kind_in_slot_is_named(tool, kind):
+    """민사소송법 (시행령 slot: 대법원규칙 only) / 국회법 (국회규칙 only): the kind must show."""
+    FakeClient.doc = _only_kind_doc(kind)
+    assert tool(law_id="1")["statement"] == f"가(법률): 시행령 3({kind} 3)"
+
+
+def test_expected_kinds_stay_unnamed_and_long_lists_are_cut(tool):
+    FakeClient.doc = _only_kind_doc("대통령령", 2)
+    assert tool(law_id="1")["statement"] == "가(법률): 시행령 2"
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    FakeClient.doc = _only_kind_doc("고용노동부령", 2, slot="시행규칙")
+    assert tool(law_id="1")["statement"] == "가(법률): 시행규칙 2"
+    get_cache().invalidate()
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           "시행령": [{"기본정보": _law(f"규칙 {i}", str(10 + i), str(10 + i), k)}
+                    for i, k in enumerate(["대통령령", "대법원규칙", "대법원규칙", "국회규칙", "헌법재판소규칙", "선거관리위원회규칙"])]}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": top})
+    out = tool(law_id="1")
+    assert out["statement"] == "가(법률): 시행령 6(대법원규칙 2·대통령령 1·국회규칙 1·외 2종)"
+    assert len(out["counts_by_kind"]["시행령"]) == 5
+
+
+def test_total_cap_goes_by_layer_not_upstream_order(tool):
+    # upstream order puts 시행령 before 시행규칙, but 행정규칙 appears first at the 법률 level; law layers must keep a share
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           "행정규칙": {"고시": [_adm(f"고시 {i}", str(i), str(8000 + i), "고시") for i in range(100)]},
+           "시행령": {"기본정보": _law("가 령", "2", "2", "대통령령"),
+                    "시행규칙": {"기본정보": _law("가 규칙", "3", "3", "법무부령")}}}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": top})
+    out = tool(law_id="1", max_items=100, max_total_items=50)
+    lv = _levels(out)
+    assert len(lv["시행령"]["items"]) == 1 and len(lv["시행령/시행규칙"]["items"]) == 1
+    assert len(lv["행정규칙/고시"]["items"]) == 48
+
+
+def test_truncation_warning_names_the_right_cap_and_shortens_levels(tool):
+    top = {"기본정보": _law("가", "1", "1", "법률"),
+           "행정규칙": {k: [_adm(f"{k} {i}", f"{k}{i}", str(hash(k) % 1000 * 100 + i), k) for i in range(40)]
+                     for k in ("훈령", "예규", "고시", "공고", "기타")}}
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": top})
+    out = tool(law_id="1", max_items=200, max_total_items=60)
+    w = [x for x in out["warnings"] if x.startswith("truncated")][0]
+    assert "max_total_items" in w and "외 " in w and w.count("건 중") == 3
+    assert out["truncation"]["total_cap_hit"] is True
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(law_id="1", max_items=10)
+    w = [x for x in out["warnings"] if x.startswith("truncated")][0]
+    assert "max_items를 늘리세요" in w and out["truncation"]["total_cap_hit"] is False
+
+
+def test_same_name_history_only_id_is_marked(tool):
+    FakeClient.search_rows = [
+        {"현행연혁코드": "현행", "법령일련번호": "5001", "법령명한글": "가나법", "법령구분명": "법률", "법령ID": "100001",
+         "시행일자": "20261210", "공포일자": "20260609", "공포번호": "1", "제개정구분명": "일부개정", "법령약칭명": ""},
+        {"현행연혁코드": "연혁", "법령일련번호": "4001", "법령명한글": "가나법", "법령구분명": "법률", "법령ID": "100999",
+         "시행일자": "19900101", "공포일자": "19891201", "공포번호": "1", "제개정구분명": "제정", "법령약칭명": ""}]
+    out = tool(law_name="가나법")
+    assert any("100999(법률, 연혁만)" in w for w in out["warnings"])
+
+
+def test_blank_header_not_found_says_current_law_may_have_none(tool):
+    FakeClient.doc = _doc({"법령일련번호": "0", "법령ID": "", "법령명": ""}, "", "")
+    out = tool(law_id="1")
+    assert out["error_code"] == "NOT_FOUND" and any("현행 법령이어도 체계도가 없을 수 있습니다" in h for h in out["hints"])
