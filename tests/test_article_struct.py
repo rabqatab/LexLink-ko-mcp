@@ -227,6 +227,7 @@ def _staged(info_date="20270610", unit_date="20261210", **extra):
 @pytest.mark.unit
 def test_staged_mismatch_uses_text_date_and_warns():
     s = build_article_struct(json.dumps(_staged(법령일련번호="286771")), "JSON", mst="286771", ef_yd="20270610", today="2026-12-13")
+    assert len(s["warnings"][0].split("eflaw_service(")) == 2   # the call is named once
     assert s["article"]["effective_date"] == "2027-06-10" and s["article"]["text_effective_date"] == "2026-12-10"
     assert "2026-12-10 시행," in s["statement"] and "(시행 전)" not in s["statement"]
     (w,) = s["warnings"]
@@ -257,7 +258,7 @@ def test_law_object_json_and_xml():
     j = _struct("law_001706_jo084000", "JSON")["law"]
     assert j == _struct("law_001706_jo084000", "XML")["law"]
     assert j["law_name"] == "민법" and j["law_id"] == "001706" and j["effective_date"] == "2026-03-17"
-    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date"}
+    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date", "promulgation_date", "promulgation_no"}
     assert build_article_struct(_raw("law_001706_jo084000", "JSON"), "JSON", mst="288701")["law"]["mst"] == "288701"
 
 
@@ -265,4 +266,42 @@ def test_law_object_json_and_xml():
 @pytest.mark.parametrize("name", ["law_josub", "eflaw_josub", "law_service", "eflaw_service"])
 def test_tools_carry_law_object(tool, name):
     r = tool(name, id="001706", jo=840)
-    assert r["law"]["law_name"] == "민법" and "law" not in {k for k in ("raw_content",)}
+    assert set(r["law"]) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date",
+                             "promulgation_date", "promulgation_no"}
+    assert r["law"]["law_name"] == "민법" and r["law"]["law_id"] == "001706" and r["law"]["mst"] is None
+    assert r["law"]["promulgation_date"] == "2026-03-17" and r["law"]["promulgation_no"] == "21454"
+
+
+@pytest.mark.unit
+def test_law_tool_marks_future_version_not_text():   # M1
+    d = _staged("20270610", "20270610")          # unchanged article: 조문시행일자 == version date
+    s = build_article_struct(json.dumps(d), "JSON", today="2026-12-13", law_target=True)
+    assert "2027-06-10 시행 판(오늘 기준 시행 전 판이며" in s["statement"] and "law_as_of" in s["statement"]
+    assert "(시행 전)" not in s["statement"] and "warnings" not in s
+    cur = build_article_struct(json.dumps(_staged("20260101", "20260101")), "JSON", today="2026-12-13", law_target=True)
+    assert "시행 전" not in cur["statement"]
+    # eflaw without a future date: no marker
+    e = build_article_struct(json.dumps(_staged("20260101", "20260101")), "JSON", today="2026-12-13")
+    assert "시행 전" not in e["statement"]
+
+
+@pytest.mark.unit
+def test_warning_only_with_ef_yd_and_no_placeholder():   # S1
+    d = _staged("20270610", "20261210")
+    assert "warnings" not in build_article_struct(json.dumps(d), "JSON", today="2026-12-13", law_target=True)
+    assert "warnings" not in build_article_struct(json.dumps(d), "JSON", today="2026-12-13")
+    w = build_article_struct(json.dumps(d), "JSON", ef_yd="20270610", today="2026-12-13")["warnings"][0]
+    assert "<mst>" not in w and "eflaw_service(ef_yd=20270610)" in w
+    assert "text_effective_date" not in w
+
+
+@pytest.mark.unit
+def test_today_format_validated():
+    with pytest.raises(ValueError):
+        build_article_struct(json.dumps(_staged()), "JSON", today="20261213")
+
+
+@pytest.mark.unit
+def test_law_object_promulgation_fields():   # S2
+    s = build_article_struct(json.dumps(_staged(공포일자="20261101", 공포번호="21999")), "JSON", today="2026-12-13")
+    assert s["law"]["promulgation_date"] == "2026-11-01" and s["law"]["promulgation_no"] == "21999" and s["law"]["mst"] is None

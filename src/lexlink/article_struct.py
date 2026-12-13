@@ -204,7 +204,8 @@ def parse_body(raw_content: Optional[str], response_type: str) -> Optional[dict]
 def build_article_struct(raw_content: Optional[str], response_type: str,
                          unit_label: Optional[str] = None, data: Optional[dict] = None,
                          jo_code: Optional[str] = None, mst: Optional[str] = None,
-                         ef_yd: Optional[str] = None, today: Optional[str] = None) -> Optional[dict]:
+                         ef_yd: Optional[str] = None, today: Optional[str] = None,
+                         law_target: bool = False) -> Optional[dict]:
     """Return {statement, article, deleted_units, source_url, law[, warnings]} for the article in a lawService
     body, or None when it cannot be read (HTML, no article, unparsable).
 
@@ -213,18 +214,21 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     data: an already parsed payload (skips parsing raw_content).
     mst / ef_yd: the requested revision (when the caller named one); source_url then links to that
     exact version instead of the current law page.
-    today: YYYY-MM-DD used for the "(시행 전)" test (default: today in KST); tests inject it.
+    today: YYYY-MM-DD used for the "시행 전" tests (default: today in KST); other formats raise ValueError.
+    law_target: True for the 공포 기준 tools (law_service / law_josub), False for eflaw.
 
     Date semantics (#93):
     * article.effective_date keeps its meaning: the version's 시행일자 (기본정보), else the unit's 조문시행일자.
-    * article.text_effective_date is the unit's own 조문시행일자, i.e. the date of the text returned.
-      An article-level eflaw lookup ignores a staged efYd and can return an older unit than the
-      version named in 기본정보, so the two may differ.
-    * The statement names the date of the text (text_effective_date, else effective_date). When the
-      two differ, `warnings` says so and points to eflaw_service(mst, ef_yd=...) for the full body.
-    * When that date is after today (KST) the statement adds "(시행 전)" right after it.
-    * law = {law_name, law_id, mst, effective_date, text_effective_date} from 기본정보 (mst: 법령일련번호
-      in 기본정보, else the requested mst); the keys are always present, None when unknown.
+    * article.text_effective_date is the unit's 조문시행일자 as law.go.kr reports it. It is NOT proof of
+      when this text took effect: law.go.kr sets it to the version date for an unchanged article.
+    * The statement names text_effective_date, else effective_date.
+    * "시행 전" marks the VERSION: on a law tool, when the 기본정보 시행일자 is after today the statement says
+      it is a not-yet-in-force version and that this article's difference from the current text is unknown.
+      On an eflaw tool "(시행 전)" follows the date only when the date shown is after today.
+    * `warnings` (mismatch of 조문시행일자 vs 기본정보 시행일자) is emitted only when ef_yd was passed.
+    * law = {law_name, law_id, mst, effective_date, text_effective_date, promulgation_date,
+      promulgation_no} from 기본정보. mst is 기본정보 법령일련번호 or the mst of the call; it is None
+      for an id-based call (use promulgation_date/no then). Keys are always present.
     jo_code: 6-digit article code; when given, the article read must be that one (a paged or brief
     body may hold other articles first), else None."""
     if data is None:
@@ -287,9 +291,16 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     if unit_label:
         head += f" {unit_label}"
     bits = [head]
+    now = today or today_kst()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", now):
+        raise ValueError(f"today must be YYYY-MM-DD, got {now!r}")
     stmt_date = text_effective or effective
-    if stmt_date:
-        pre = " (시행 전)" if stmt_date > (today or today_kst()) else ""
+    version_date = _fmt_date(info.get("시행일자"))
+    if law_target and version_date and version_date > now:
+        bits.append(f"{stmt_date or version_date} 시행 판(오늘 기준 시행 전 판이며, 이 조문이 현행과 다른지는 알 수 없음; "
+                    "현행 본문은 eflaw_josub 또는 law_as_of)")
+    elif stmt_date:
+        pre = " (시행 전)" if (not law_target and stmt_date > now) else ""
         bits.append(f"{stmt_date} 시행{pre}")
     counts = f"항 {n_para}개, 호 {n_item}개" + (f", 목 {n_sub}개" if n_sub else "")
     if n_para == 0 and paragraphs:
@@ -303,17 +314,15 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
            "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
     law_mst = _text(info.get("법령일련번호")) or (str(mst) if mst and str(mst).isdigit() else None)
     out["law"] = {"law_name": law_name, "law_id": _text(info.get("법령ID")) or None, "mst": law_mst or None,
-                  "effective_date": _fmt_date(info.get("시행일자")), "text_effective_date": text_effective}
-    version_date = _fmt_date(info.get("시행일자"))
-    if text_effective and version_date and text_effective != version_date:
+                  "effective_date": version_date, "text_effective_date": text_effective,
+                  "promulgation_date": _fmt_date(info.get("공포일자")), "promulgation_no": _text(info.get("공포번호")) or None}
+    if ef_yd and not law_target and text_effective and version_date and text_effective != version_date:
         want = _fmt_date(ef_yd) or version_date
-        raw_want = _raw_date(ef_yd) or _raw_date(info.get("시행일자"))
-        call = f"eflaw_service(mst={law_mst or '<mst>'}, ef_yd={raw_want})"
+        call = f"eflaw_service({'mst=' + law_mst + ', ' if law_mst else ''}ef_yd={_raw_date(ef_yd) or ef_yd})"
         out["warnings"] = [(
-            f"조문 단위 조회가 요청한 시행일 {want}의 조문이 아니라 조문시행일자 {text_effective}의 조문을 돌려줬습니다 "
-            f"(article-level lookup returned the text of 조문시행일자 {text_effective}, not of the requested 시행일 {want}); "
+            f"조문 단위 조회가 요청한 시행일 {want}이 아니라 조문시행일자 {text_effective}의 조문을 돌려줬습니다; "
             f"{want} 시행본의 조문은 {call}의 전체 본문으로 확인하세요 "
-            f"(the text for {want} is available from {call} as a full body)")]
+            f"(article-level lookup returned the text of 조문시행일자 {text_effective}, not of the requested 시행일 {want})")]
     if mst and str(mst).isdigit() and not ef_yd and "lsInfoP.do" in (out["source_url"] or ""):
         # no explicit ef_yd: law.go.kr may open another 시행일 of the same MST than the one read here
         out["source_url_note"] = ("law.go.kr이 이 판(MST)의 시행일 중 하나를 골라 열 수 있음 — 기준 시행일은 article.effective_date "

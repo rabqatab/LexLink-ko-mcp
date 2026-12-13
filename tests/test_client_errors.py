@@ -194,3 +194,18 @@ def test_bare_result_msg_json_is_upstream_error():   # #93 follow-up
 def test_normal_json_payloads_not_flagged_as_envelope(body):
     assert detect_upstream_body_error(body, "JSON", target="law") is None
     assert detect_upstream_body_error('{"result":"fail","msg":"x"}', "XML", target="law") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [
+    '{"result":"success","msg":"정상"}', '{"result":"OK"}', '{"msg":"처리됨","code":"00"}', '{"result":"x","code":0}',
+    '{"result":"fail","msg":"일치하는 법령이 없습니다."}', '{"result":"일치하는 판례가 없습니다"}',
+])
+def test_success_like_and_no_match_envelopes_not_errors(body):   # S3
+    assert detect_upstream_body_error(body, "JSON", target="law") is None
+
+
+@pytest.mark.unit
+def test_envelope_without_msg_uses_result_in_message():   # S4
+    err = detect_upstream_body_error('{"result":"요청 제한 초과"}', "JSON", target="law")
+    assert err["error_code"] == "UPSTREAM_ERROR" and "요청 제한 초과" in err["message"] and err["upstream_msg"] == ""

@@ -523,15 +523,21 @@ def detect_upstream_body_error(
             obj = None
         if isinstance(obj, dict) and obj:
             norm = {str(k).strip().lower(): v for k, v in obj.items()}
+            up_msg = str(norm.get("msg") or "").strip()
+            up_result = norm.get("result")
+            result_txt = str(up_result if up_result is not None else "").strip()
+            code_txt = str(norm.get("code") if norm.get("code") is not None else "").strip()
+            success_like = (result_txt.lower() in ("success", "정상", "ok") or up_msg.lower() in ("success", "정상", "ok")
+                            or code_txt in ("0", "00"))
             if (set(norm) <= {"result", "msg", "code"} and set(norm) & {"result", "msg"}
                     and len(norm) == len(obj) and all(v is None or isinstance(v, (str, int, float, bool)) for v in obj.values())
-                    and any(str(norm.get(k) or "").strip() for k in ("result", "msg"))):
-                up_msg = str(norm.get("msg") or "").strip()
-                up_result = norm.get("result")
+                    and (up_msg or result_txt) and not success_like
+                    and not any(_is_no_match_message(t, n) for t in (up_msg, result_txt) for n in (False, True))):
+                shown = (up_msg or result_txt)[:300]
                 return create_error_response(
                     error_code=ErrorCode.UPSTREAM_ERROR,
                     message="법제처 API가 오류 메시지를 반환했습니다"
-                            + (f": {up_msg[:300]}" if up_msg else "")
+                            + f": {shown}"
                             + " (law.go.kr returned an error envelope).",
                     hints=[
                         "잠시 후 다시 시도하세요 (retry)",
