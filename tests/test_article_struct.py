@@ -305,3 +305,10 @@ def test_today_format_validated():
 def test_law_object_promulgation_fields():   # S2
     s = build_article_struct(json.dumps(_staged(공포일자="20261101", 공포번호="21999")), "JSON", today="2026-12-13")
     assert s["law"]["promulgation_date"] == "2026-11-01" and s["law"]["promulgation_no"] == "21999" and s["law"]["mst"] is None
+
+
+@pytest.mark.unit
+def test_law_tool_future_version_prints_version_date_not_unit_date():
+    d = _staged("20270610", "20261210")          # changed unit: 조문시행일자 older than the future version
+    s = build_article_struct(json.dumps(d), "JSON", today="2026-12-13", law_target=True)
+    assert "2027-06-10 시행 판(오늘 기준 시행 전 판" in s["statement"] and "2026-12-10" not in s["statement"]

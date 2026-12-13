@@ -297,7 +297,7 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     stmt_date = text_effective or effective
     version_date = _fmt_date(info.get("시행일자"))
     if law_target and version_date and version_date > now:
-        bits.append(f"{stmt_date or version_date} 시행 판(오늘 기준 시행 전 판이며, 이 조문이 현행과 다른지는 알 수 없음; "
+        bits.append(f"{version_date} 시행 판(오늘 기준 시행 전 판이며, 이 조문이 현행과 다른지는 알 수 없음; "
                     "현행 본문은 eflaw_josub 또는 law_as_of)")
     elif stmt_date:
         pre = " (시행 전)" if (not law_target and stmt_date > now) else ""
