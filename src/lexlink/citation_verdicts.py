@@ -1091,7 +1091,7 @@ def staged_checks(r: dict) -> dict:
     pe = r.get("partial_effect") or {}
     scan = pe.get("article_scan") or {}
     date_unresolved = r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED"
-    truncated = "partial_effect.article_scan.matches[2:]" in (r.get("truncated_fields") or [])
+    truncated = any(str(f).startswith("partial_effect.article_scan.") for f in (r.get("truncated_fields") or []))
     return {
         "article": bool(scan.get("article_staged_enforcement_found") or date_unresolved),
         "law_level": len(pe.get("mst_effective_dates") or []) > 1,

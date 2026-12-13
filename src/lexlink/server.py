@@ -4455,7 +4455,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     from ._helpers import ToolValidationError, slim_enabled
     from .as_of import (
         normalize_as_of, build_candidates, select_as_of, describe, day_before, is_repeal,
-        is_deleted_article, bupchik_units, scan_bupchik, transitional_provisions, unit_key, scan_is_complete, _int, expired_unknown,
+        is_deleted_article, bupchik_units, scan_bupchik, scan_bupchik_scopes, law_structure, transitional_provisions, unit_key, scan_is_complete, _int, expired_unknown,
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date,
     )
@@ -7399,22 +7399,26 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 else:
                     # article-level staged enforcement lives in 부칙 only (no separate eflaw row)
                     staged_checked, staged, settled = False, [], []
-                    own_units, scan_complete = None, False
+                    own_units, scan_complete, unresolved_scopes = None, False, []
                     try:
                         full = run_service(
                             get_client=_get_client, target="eflaw", response_type=fmt,
                             snake_params={"oc": resolved_oc, "target": "eflaw", "type": fmt,
                                           "mst": mst, "ef_yd": eff}, sections="full")
                         if full.get("status") == "ok":
-                            own_units = bupchik_units(parse_law_payload(full.get("raw_content", ""), fmt))
-                            staged_all = scan_bupchik(
-                                own_units,
-                                wanted[0], wanted[1], d,
-                                own=(chosen["row"].get("공포일자", ""), chosen["row"].get("공포번호", "")))
+                            full_data = parse_law_payload(full.get("raw_content", ""), fmt)
+                            own_units = bupchik_units(full_data)
+                            own_key = (chosen["row"].get("공포일자", ""), chosen["row"].get("공포번호", ""))
+                            staged_all = scan_bupchik(own_units, wanted[0], wanted[1], d, own=own_key)
+                            # 장/편/절/관·"관한 부분" scopes (issue #90): mapped to this article via the chosen
+                            # version's 편/장 structure when reliable, else listed as unresolved_scopes
+                            scope_hits, unresolved_scopes = scan_bupchik_scopes(
+                                own_units, wanted[0], wanted[1], d, own=own_key, structure=law_structure(full_data))
+                            staged_all = staged_all + scope_hits
                             staged = [m_ for m_ in staged_all if not m_.get("settled_unresolved")]
                             settled = [m_ for m_ in staged_all if m_.get("settled_unresolved")]
                             staged_checked = True
-                            scan_complete = scan_is_complete(own_units, staged_all)
+                            scan_complete = scan_is_complete(own_units, staged_all, unresolved_scopes=unresolved_scopes)
                     except Exception:  # the scan is best effort; never fail the lookup because of it
                         staged_checked = False
                     # opt-in, additive: 적용례·경과조치 of later amendments that name this article
@@ -7486,12 +7490,21 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     pe = out["partial_effect"]
                     if slim and len(staged) > 2:
                         omitted.append("partial_effect.article_scan.matches[2:]")
+                    if slim and len(unresolved_scopes) > 2:
+                        omitted.append("partial_effect.article_scan.unresolved_scopes[2:]")
                     pe["article_scan"] = {
                         "checked": staged_checked,
                         "article_staged_enforcement_found": bool(staged),
                         "scan_complete": scan_complete,
                         "matches": staged[:2] if slim else staged,
+                        "unresolved_scopes": unresolved_scopes[:2] if slim else unresolved_scopes,
                     }
+                    if unresolved_scopes:
+                        caveats.append(
+                            f"{label}: 부칙에 장·편·절·관 또는 '~에 관한 부분' 등 조 번호가 아닌 범위로 기준일({d}) 이후 시행일을 "
+                            f"정한 규정이 {len(unresolved_scopes)}건 있으나 이 조문에 해당하는지 판단하지 못했습니다"
+                            "(partial_effect.article_scan.unresolved_scopes, scan_complete=false). 부칙 원문과 해당 장·편의 조문 범위를 "
+                            "직접 확인하세요.")
                     if not staged_checked:
                         caveats.append("부칙 전문을 조회하지 못해 조문별 단계적 시행 여부를 확인하지 못했습니다.")
                     if settled:
@@ -7585,6 +7598,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if out.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED":
             stmt += (" 부칙이 이 조문의 시행일을 계산할 수 없는 방식(대통령령으로 정하는 날 등)으로 정하고 있어 "
                      "기준일에 시행 중이었는지 확인할 수 없습니다(in_force=null, ARTICLE_STAGED_DATE_UNRESOLVED).")
+        if (out["partial_effect"].get("article_scan") or {}).get("unresolved_scopes"):
+            stmt += (" 부칙에 조 번호가 아닌 범위(장·편·'관한 부분' 등)로 기준일 이후 시행일을 정한 규정이 있어 이 조문이 "
+                     "기준일에 시행 중이었다고 단정할 수 없습니다(partial_effect.article_scan.unresolved_scopes).")
         stmt += (f" 이 버전은 {out['valid_until']}까지 유효합니다." if out["valid_until"] else " 이후 시행 예정 개정은 없습니다.")
         if later_other:
             stmt += " 이후 개정이 있습니다."
