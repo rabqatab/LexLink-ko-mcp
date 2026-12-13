@@ -135,6 +135,12 @@ def _fmt_date(raw: Any) -> Optional[str]:
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if re.fullmatch(r"\d{8}", s) else None
 
 
+def today_kst() -> str:
+    """Today's date in KST as YYYY-MM-DD (the default clock of build_article_struct)."""
+    import datetime
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d")
+
+
 def _parse(raw_content: Optional[str], response_type: str):
     rtype = (response_type or "").upper()
     if not raw_content or not raw_content.strip():
@@ -198,8 +204,8 @@ def parse_body(raw_content: Optional[str], response_type: str) -> Optional[dict]
 def build_article_struct(raw_content: Optional[str], response_type: str,
                          unit_label: Optional[str] = None, data: Optional[dict] = None,
                          jo_code: Optional[str] = None, mst: Optional[str] = None,
-                         ef_yd: Optional[str] = None) -> Optional[dict]:
-    """Return {statement, article, deleted_units, source_url} for the article in a lawService
+                         ef_yd: Optional[str] = None, today: Optional[str] = None) -> Optional[dict]:
+    """Return {statement, article, deleted_units, source_url, law[, warnings]} for the article in a lawService
     body, or None when it cannot be read (HTML, no article, unparsable).
 
     unit_label: description of the requested 항/호/목 (validation.describe_unit); when given the
@@ -207,6 +213,18 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     data: an already parsed payload (skips parsing raw_content).
     mst / ef_yd: the requested revision (when the caller named one); source_url then links to that
     exact version instead of the current law page.
+    today: YYYY-MM-DD used for the "(시행 전)" test (default: today in KST); tests inject it.
+
+    Date semantics (#93):
+    * article.effective_date keeps its meaning: the version's 시행일자 (기본정보), else the unit's 조문시행일자.
+    * article.text_effective_date is the unit's own 조문시행일자, i.e. the date of the text returned.
+      An article-level eflaw lookup ignores a staged efYd and can return an older unit than the
+      version named in 기본정보, so the two may differ.
+    * The statement names the date of the text (text_effective_date, else effective_date). When the
+      two differ, `warnings` says so and points to eflaw_service(mst, ef_yd=...) for the full body.
+    * When that date is after today (KST) the statement adds "(시행 전)" right after it.
+    * law = {law_name, law_id, mst, effective_date, text_effective_date} from 기본정보 (mst: 법령일련번호
+      in 기본정보, else the requested mst); the keys are always present, None when unknown.
     jo_code: 6-digit article code; when given, the article read must be that one (a paged or brief
     body may hold other articles first), else None."""
     if data is None:
@@ -269,8 +287,10 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
     if unit_label:
         head += f" {unit_label}"
     bits = [head]
-    if effective:
-        bits.append(f"{effective} 시행")
+    stmt_date = text_effective or effective
+    if stmt_date:
+        pre = " (시행 전)" if stmt_date > (today or today_kst()) else ""
+        bits.append(f"{stmt_date} 시행{pre}")
     counts = f"항 {n_para}개, 호 {n_item}개" + (f", 목 {n_sub}개" if n_sub else "")
     if n_para == 0 and paragraphs:
         counts = counts.replace("항 0개", "항 0개(번호 없는 본문)", 1)
@@ -281,6 +301,19 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
 
     out = {"statement": statement, "article": article, "deleted_units": deleted_units,
            "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
+    law_mst = _text(info.get("법령일련번호")) or (str(mst) if mst and str(mst).isdigit() else None)
+    out["law"] = {"law_name": law_name, "law_id": _text(info.get("법령ID")) or None, "mst": law_mst or None,
+                  "effective_date": _fmt_date(info.get("시행일자")), "text_effective_date": text_effective}
+    version_date = _fmt_date(info.get("시행일자"))
+    if text_effective and version_date and text_effective != version_date:
+        want = _fmt_date(ef_yd) or version_date
+        raw_want = _raw_date(ef_yd) or _raw_date(info.get("시행일자"))
+        call = f"eflaw_service(mst={law_mst or '<mst>'}, ef_yd={raw_want})"
+        out["warnings"] = [(
+            f"조문 단위 조회가 요청한 시행일 {want}의 조문이 아니라 조문시행일자 {text_effective}의 조문을 돌려줬습니다 "
+            f"(article-level lookup returned the text of 조문시행일자 {text_effective}, not of the requested 시행일 {want}); "
+            f"{want} 시행본의 조문은 {call}의 전체 본문으로 확인하세요 "
+            f"(the text for {want} is available from {call} as a full body)")]
     if mst and str(mst).isdigit() and not ef_yd and "lsInfoP.do" in (out["source_url"] or ""):
         # no explicit ef_yd: law.go.kr may open another 시행일 of the same MST than the one read here
         out["source_url_note"] = ("law.go.kr이 이 판(MST)의 시행일 중 하나를 골라 열 수 있음 — 기준 시행일은 article.effective_date "

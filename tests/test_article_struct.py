@@ -174,7 +174,7 @@ def test_effective_date_is_version_date_and_article_date_separate():
                               "조문": {"조문단위": {"조문번호": "2", "조문시행일자": "20261112", "조문내용": "제2조(정의) 본문"}}}}, ensure_ascii=False)
     s = build_article_struct(raw, "JSON")
     assert s["article"]["effective_date"] == "2027-08-12" and s["article"]["text_effective_date"] == "2026-11-12"
-    assert "2027-08-12 시행" in s["statement"]
+    assert "2026-11-12 시행" in s["statement"] and "2027-08-12 시행" not in s["statement"]   # the date of the text (#93)
     assert s["source_url"].endswith("/%EC%A0%9C2%EC%A1%B0")   # no mst given: the current-law article link
     v = build_article_struct(raw, "JSON", mst="288701", ef_yd="20270812")
     assert v["source_url"] == "https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=20270812"
@@ -215,3 +215,54 @@ def test_tool_links_requested_revision(tool):
     r = tool("law_service", mst="288701", jo=840)
     assert r["source_url"].startswith("https://www.law.go.kr/lsInfoP.do?lsiSeq=288701&efYd=") and "source_url_note" in r
     assert "source_url_note" not in tool("eflaw_josub", mst="288701", ef_yd="20270812", jo=840)
+
+
+# ---------- #93: staged efYd, (시행 전), law object ----------
+
+def _staged(info_date="20270610", unit_date="20261210", **extra):
+    info = {"법령명_한글": "합성법", "법령ID": "009999", "시행일자": info_date, **extra}
+    return {"법령": {"기본정보": info, "조문": {"조문단위": {"조문번호": "60", "조문시행일자": unit_date, "조문내용": "제60조(연차) 본문"}}}}
+
+
+@pytest.mark.unit
+def test_staged_mismatch_uses_text_date_and_warns():
+    s = build_article_struct(json.dumps(_staged(법령일련번호="286771")), "JSON", mst="286771", ef_yd="20270610", today="2026-12-13")
+    assert s["article"]["effective_date"] == "2027-06-10" and s["article"]["text_effective_date"] == "2026-12-10"
+    assert "2026-12-10 시행," in s["statement"] and "(시행 전)" not in s["statement"]
+    (w,) = s["warnings"]
+    assert "2026-12-10" in w and "2027-06-10" in w and "eflaw_service(mst=286771, ef_yd=20270610)" in w
+
+
+@pytest.mark.unit
+def test_no_mismatch_no_warning():
+    s = build_article_struct(json.dumps(_staged("20261210", "20261210")), "JSON", today="2026-12-13")
+    assert "warnings" not in s and "2026-12-10 시행," in s["statement"]
+
+
+@pytest.mark.unit
+def test_future_text_date_marked_before_in_force_and_past_not():
+    fut = build_article_struct(json.dumps(_staged("20270610", "20270610")), "JSON", today="2026-12-13")
+    assert "2027-06-10 시행 (시행 전), " in fut["statement"]
+    past = build_article_struct(json.dumps(_staged("20260101", "20260101")), "JSON", today="2026-12-13")
+    assert "(시행 전)" not in past["statement"]
+    same_day = build_article_struct(json.dumps(_staged("20261213", "20261213")), "JSON", today="2026-12-13")
+    assert "(시행 전)" not in same_day["statement"]
+    # no unit date: falls back to the version date
+    d = _staged("20270610"); del d["법령"]["조문"]["조문단위"]["조문시행일자"]
+    assert "2027-06-10 시행 (시행 전)" in build_article_struct(json.dumps(d), "JSON", today="2026-12-13")["statement"]
+
+
+@pytest.mark.unit
+def test_law_object_json_and_xml():
+    j = _struct("law_001706_jo084000", "JSON")["law"]
+    assert j == _struct("law_001706_jo084000", "XML")["law"]
+    assert j["law_name"] == "민법" and j["law_id"] == "001706" and j["effective_date"] == "2026-03-17"
+    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date"}
+    assert build_article_struct(_raw("law_001706_jo084000", "JSON"), "JSON", mst="288701")["law"]["mst"] == "288701"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["law_josub", "eflaw_josub", "law_service", "eflaw_service"])
+def test_tools_carry_law_object(tool, name):
+    r = tool(name, id="001706", jo=840)
+    assert r["law"]["law_name"] == "민법" and "law" not in {k for k in ("raw_content",)}

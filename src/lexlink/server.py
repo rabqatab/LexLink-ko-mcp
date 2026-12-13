@@ -584,7 +584,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         "whole requested article; call without sections to get it (크기 제한 응답에는 요청 조문 전체가 없어 구조화 필드를 만들지 못했습니다)")
                 return {**result, "notes": list(result.get("notes") or []) + [note]}
             return result
-        return {**result, **struct}
+        merged = {**result, **struct}
+        if struct.get("warnings") and result.get("warnings"):
+            merged["warnings"] = list(result["warnings"]) + list(struct["warnings"])
+        return merged
 
     def _check_article_present_suggest(response: dict, jo_code: Optional[str], response_type: str,
                                        probe, raw_jo=None) -> dict:

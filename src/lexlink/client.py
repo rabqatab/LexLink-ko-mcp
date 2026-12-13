@@ -513,6 +513,36 @@ def detect_upstream_body_error(
                 upstream_target=target,
             )
 
+    # 9) JSON requested, body is a bare {"result": ..., "msg": ...} envelope (no law payload keys):
+    # law.go.kr's generic failure message in JSON form (e.g. a rejected request). A larger object that
+    # merely contains a "result" key is a normal payload and is not touched.
+    if fmt == "JSON" and jtext[:1] == "{":
+        try:
+            obj = json.loads(jtext, strict=False)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and obj:
+            norm = {str(k).strip().lower(): v for k, v in obj.items()}
+            if (set(norm) <= {"result", "msg", "code"} and set(norm) & {"result", "msg"}
+                    and len(norm) == len(obj) and all(v is None or isinstance(v, (str, int, float, bool)) for v in obj.values())
+                    and any(str(norm.get(k) or "").strip() for k in ("result", "msg"))):
+                up_msg = str(norm.get("msg") or "").strip()
+                up_result = norm.get("result")
+                return create_error_response(
+                    error_code=ErrorCode.UPSTREAM_ERROR,
+                    message="법제처 API가 오류 메시지를 반환했습니다"
+                            + (f": {up_msg[:300]}" if up_msg else "")
+                            + " (law.go.kr returned an error envelope).",
+                    hints=[
+                        "잠시 후 다시 시도하세요 (retry)",
+                        "요청 인자(ID/MST/JO/날짜 등)가 올바른지 확인하세요 (check the parameters)",
+                    ],
+                    request_id=request_id,
+                    upstream_target=target,
+                    upstream_msg=up_msg[:300],
+                    upstream_result=up_result if not isinstance(up_result, str) else up_result.strip(),
+                )
+
     return None
 
 

@@ -172,3 +172,25 @@ def test_client_get_no_match_warning_kept():
     out = client.get("/DRF/lawSearch.do", {"OC": "x", "target": "law"}, "XML")
     assert out["status"] == "ok"
     assert out["warning"] == "no_match"
+
+
+@pytest.mark.unit
+def test_bare_result_msg_json_is_upstream_error():   # #93 follow-up
+    body = '{"result" : "fail", " MSG ": "' + "x" * 400 + '"}'
+    err = detect_upstream_body_error(body, "JSON", request_id="r", target="law")
+    assert err["status"] == "error" and err["error_code"] == "UPSTREAM_ERROR"
+    assert err["upstream_result"] == "fail" and err["upstream_msg"] == "x" * 300 and "x" * 301 not in err["message"]
+    assert err["hints"]
+    only_msg = detect_upstream_body_error('{"msg":"요청이 거부되었습니다","code":500}', "JSON", target="law")
+    assert only_msg["error_code"] == "UPSTREAM_ERROR" and only_msg["upstream_msg"] == "요청이 거부되었습니다"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [
+    '{"LawService": {"기본정보": {"법령명_한글": "민법"}}}',
+    '{"LawSearch": {"result": "success", "msg": "ok", "law": [{"법령명한글": "민법"}]}}',
+    '{"result": "success", "totalCnt": "3", "law": []}',
+])
+def test_normal_json_payloads_not_flagged_as_envelope(body):
+    assert detect_upstream_body_error(body, "JSON", target="law") is None
+    assert detect_upstream_body_error('{"result":"fail","msg":"x"}', "XML", target="law") is None
