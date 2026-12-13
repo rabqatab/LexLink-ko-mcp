@@ -91,21 +91,49 @@ def _role(masked: str, start: int) -> str:
 
 _ACCORDING_RE = re.compile(r"\s*(?:각\s*호)?\s*(?:에\s*따른|에\s*따라|에\s*의한|에\s*해당하는|에\s*규정된|에서\s*정한|으로\s*정한)")
 _LIST_TAIL_RE = re.compile(r"(?:\s*(?:,|ㆍ|·|및|또는|와|과)\s*제\d+[조항호](?:의\d+)?(?:제\d+[항호목])*)*")
-_DUTY_RE = re.compile(r"위반|이행하지|응하지|따르지|하지\s*아니|하지\s*않|아니한|거부|불응|준수|지키지|누설|거짓|않은")
+_DUTY_RE = re.compile(
+    r"위반|이행하지|응하지|따르지|하지\s*(?:아니|않|못)|아니한|않은|않고|못한|거부|불응|준수|지키지|누설|거짓|"
+    r"받지\s*(?:아니|않)|갖추지|게을리|행위를\s*한|부정한\s*방법|취소된|정지기간|넘어서|목적\s*외|위조|변조|조작|침해|"
+    r"방해|기피|계속한|은폐|부실한|허위|속여|속이|손상|훼손|제거|누락|발급|유포|영위|계속\s*그|함부로|기재")
+# before the reference: wording that already makes the whole clause an act ("부정한 방법으로 제12조에 따른 인가를 받은 자")
+_DUTY_BEFORE_RE = re.compile(r"부정한\s*방법|거짓이나|거짓으로|속임|위계|정당한\s*(?:사유|이유)\s*없이|무단으로|허위")
+# "제N조에 따른 가정보호사건으로서 …", "…에 따른 X인 자": the reference only describes who or what the clause is about
+_DESCRIBING_RE = re.compile(r"\s*[^\s,()]*(?:으로서|로서)|\s*[^\s,()]+\s+(?:인|이며)\s")
 
 
-def _outside_role(masked: str, end: int) -> tuple[str, Optional[str]]:
+def _sentence_head(text: str) -> str:
+    """``text`` up to the first sentence end outside parentheses ("(…제외한다. 이하 …같다)" does not end it)."""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "." and depth == 0:
+            return text[:i]
+    return text
+
+
+def _outside_role(masked: str, start: int, end: int) -> tuple[str, Optional[str]]:
     """(role, confidence) of a reference outside parentheses. It is always "direct": missing a penalty is worse than
     listing a doubtful one, and a mention outside parentheses is how every penal clause names what it punishes.
-    The confidence is "low" when the reference is followed by "에 따른 …" and no duty verb (위반, 이행하지 …) comes
-    within 25 characters, i.e. the clause may rather describe a person or thing ("제2조에 따른 보호자를 …한 자")."""
+    "제N조를 위반한 자" carries no doubt. After "제N조에 따른 …" the confidence is "low" only when the reference sits
+    in a describing position ("…에 따른 가정보호사건으로서 …", "…인 자") or no duty verb (위반, 받지 아니하고, 거부,
+    변조 …) follows within 80 characters of the sentence, and no fraud/무단 wording precedes it."""
     tail = _LIST_TAIL_RE.match(masked, end)
     pos = tail.end() if tail else end
-    if not _ACCORDING_RE.match(masked, pos):
+    m_acc = _ACCORDING_RE.match(masked, pos)
+    if not m_acc:
         return "direct", None
-    window = masked[pos:pos + 60].split(".")[0]
-    m = _DUTY_RE.search(window)
-    return "direct", (None if m is not None and m.start() < 25 else "low")
+    if _DESCRIBING_RE.match(masked, m_acc.end()):
+        return "direct", "low"
+    window = _sentence_head(masked[pos:pos + 80])
+    if _DUTY_RE.search(window):
+        return "direct", None
+    before = masked[max(0, start - 120):start].split(". ")[-1]
+    if _DUTY_BEFORE_RE.search(before):
+        return "direct", None
+    return "direct", "low"
 
 
 def find_refs_detailed(text: Any, article: int, branch: int = 0) -> list[dict]:
@@ -118,7 +146,7 @@ def find_refs_detailed(text: Any, article: int, branch: int = 0) -> list[dict]:
         if not r["other_law"] and r["lo"] <= (article, branch) <= r["hi"]:
             role, conf = _role(masked, r["start"]), None
             if role == "direct":
-                role, conf = _outside_role(masked, r["end"])
+                role, conf = _outside_role(masked, r["start"], r["end"])
             d = {"ref": re.sub(r"\s+", " ", r["ref"]).strip(), "role": role}
             if conf:
                 d["confidence"] = conf

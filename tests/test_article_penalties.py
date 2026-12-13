@@ -817,7 +817,7 @@ def test_r1_mentions_outside_parentheses_are_direct_never_demoted():
     d = f("제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2)[0]
     assert d["role"] == "direct" and d["confidence"] == "low"
     far = "제13조에 따른 요구가 있는 경우에 고용노동부장관 또는 노동위원회에 대하여 보고 또는 출석을 하지 아니하거나 거짓된 보고를 한 자는 500만원 이하의 과태료를 부과한다."
-    assert f(far, 13)[0]["role"] == "direct" and f(far, 13)[0].get("confidence") == "low"
+    assert f(far, 13)[0]["role"] == "direct" and f(far, 13)[0].get("confidence") is None     # the verb is within 80 characters
 
 
 def test_r1_tool_counts_a_low_confidence_hit_as_direct(tool):
@@ -964,3 +964,47 @@ def test_unit_written_in_the_cells_is_not_a_missing_unit():
     res = ap.fine_rows_for(unit(t), 14, 0)
     assert res["parsed"] and res["unit"] and res["rows"][0]["amounts"]["1회"] == "100만원"
     assert ap.fine_rows_for(unit(SEP_TABLE), 14, 0)["unit"] is None       # no unit anywhere: still unread
+
+
+# ---------------------------------------------------------------------------
+# role confidence (round 5): real direct violations are not "low"
+# ---------------------------------------------------------------------------
+
+def _role_of(text, no, br=0):
+    (d,) = [x for x in ap.find_refs_detailed(text, no, br)][:1]
+    return d["role"], d.get("confidence")
+
+
+def test_round5_real_violations_are_direct_and_not_low():
+    cases = [
+        ("4. 제82조제1항에 따른 안마사의 자격인정을 받지 아니하고 영리를 목적으로 안마를 한 자는 3년 이하의 징역에 처한다.", 82, 0),     # 의료법 88조4호
+        ("3의5. 제104조의4제1호 또는 제2호에 해당하는 행위를 한 자는 3년 이하의 징역에 처한다.", 104, 4),                         # 저작권법 136③3의5
+        ("3의2. 제104조의4제3호에 해당하는 행위를 한 자는 1년 이하의 징역에 처한다.", 104, 4),                                    # 저작권법 137①3의2
+        ("4. 제36조에 따른 시설기준을 갖추지 못한 영업자는 3년 이하의 징역에 처한다.", 36, 0),                                     # 식품위생법 97조4호
+        ("2. 거짓, 그 밖의 부정한 방법으로 제18조에 따른 금융투자업등록(변경등록을 포함한다)을 한 자는 5년 이하의 징역에 처한다.", 18, 0),  # 자본시장법
+        ("5. 제104조제1항에 따른 전문학원의 지정을 받지 아니하고 수료증을 발급한 사람은 5년 이하의 징역에 처한다.", 104, 0),
+        ("1. 제43조를 위반하여 제80조에 따른 운전면허(원동기장치자전거면허는 제외한다. 이하 이 조에서 같다)를 받지 아니하거나 운전한 사람은 1년 이하의 징역에 처한다.", 80, 0),
+        ("제23조의4제1항에 따른 본인확인업무의 정지 및 지정취소 처분에도 불구하고 본인확인업무를 계속한 자는 5년 이하의 징역에 처한다.", 23, 4),
+    ]
+    for text, no, br in cases:
+        assert _role_of(text, no, br) == ("direct", None), text
+
+
+def test_round5_describing_mentions_stay_low():
+    low = [
+        ("폭행이나 협박으로 피해아동 또는 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2, 0),                          # 아동학대처벌법 2←60
+        ("제35조제1항에 따른 비밀엄수 의무를 위반한 보조인 및 제10조제2항 각 호에 규정된 사람(그 직에 있었던 사람을 포함한다)은 3년 이하의 징역에 처한다.", 10, 0),   # 10←62①
+        ("3. 정당한 사유 없이 검사나 법원이 송치한 제9조 또는 제12조에 따른 가정보호사건으로서 제40조제1항제4호부터 제8호까지의 보호처분이 확정된 후 이를 이행하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 9, 0),
+        ("3. 정당한 사유 없이 검사나 법원이 송치한 제9조 또는 제12조에 따른 가정보호사건으로서 제40조제1항제4호부터 제8호까지의 보호처분이 확정된 후 이를 이행하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 12, 0),
+    ]
+    for text, no, br in low:
+        assert _role_of(text, no, br) == ("direct", "low"), text
+    # still direct (a miss is worse), with the long-range duty verb no longer making it doubtful
+    far = "제13조에 따른 요구가 있는 경우에 고용노동부장관 또는 노동위원회에 대하여 보고 또는 출석을 하지 아니하거나 거짓된 보고를 한 자는 500만원 이하의 과태료를 부과한다."
+    assert _role_of(far, 13) == ("direct", None)
+
+
+def test_round5_statement_of_a_real_violation_is_not_a_check_needed_one(tool):
+    FakeClient.bodies["5001"] = _only(_art(34, "벌칙", text="제34조(벌칙) 제82조제1항에 따른 안마사의 자격인정을 받지 아니하고 영리를 목적으로 안마를 한 자는 3년 이하의 징역에 처한다."))
+    st = tool(law_name="시험법", article=82)["statement"]
+    assert "직접 가리킵니다: 제34조" in st and "확인이 필요" not in st
