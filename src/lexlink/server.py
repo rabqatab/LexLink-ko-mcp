@@ -6473,11 +6473,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         sure = [p for p in penalties if not p.get("role_confidence")]
         unsure = [p for p in penalties if p.get("role_confidence")]
-        if unsure:
-            tail_ind = (f" (대상자·물건을 가리키는 언급일 수 있는 조항 {len(unsure)}건: {_brief(unsure)}.)" if sure else "") + tail_ind
+        unsure_note = (f" (대상자·물건을 가리키는 언급일 수 있는 조항 {len(unsure)}건: {_brief(unsure)}.)" if unsure and sure else "")
         if sure:
             statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(sure)}건이 이 조문을 직접 가리킵니다: "
-                         + _brief(sure) + "." + schedule_note + tail_ind)
+                         + _brief(sure) + "." + unsure_note + schedule_note + tail_ind)
         elif unsure:
             statement = (f"{law_label}의 벌칙·과태료 조항 중 {art_label}{'을' if branch and str(branch)[-1] in '013678' else '를'} 가리키는 언급이 {len(unsure)}건 있으나 "
                          f"모두 대상자·물건을 가리키는 언급일 수 있어 직접 위반 조항인지 확인이 필요합니다: {_brief(unsure)}." + schedule_note + tail_ind

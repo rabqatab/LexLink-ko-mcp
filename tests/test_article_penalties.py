@@ -1008,3 +1008,56 @@ def test_round5_statement_of_a_real_violation_is_not_a_check_needed_one(tool):
     FakeClient.bodies["5001"] = _only(_art(34, "벌칙", text="제34조(벌칙) 제82조제1항에 따른 안마사의 자격인정을 받지 아니하고 영리를 목적으로 안마를 한 자는 3년 이하의 징역에 처한다."))
     st = tool(law_name="시험법", article=82)["statement"]
     assert "직접 가리킵니다: 제34조" in st and "확인이 필요" not in st
+
+
+# ---------------------------------------------------------------------------
+# role confidence (round 6)
+# ---------------------------------------------------------------------------
+
+def test_round6_list_markers_parentheses_and_person_subject():
+    # 자본시장법 444조13호: the fraud wording is far before the 목 list; "가. " markers do not end the sentence
+    t13 = ("13. 다음 각 목의 서류 중 중요사항에 관하여 거짓의 기재 또는 표시를 하거나 중요사항을 기재하지 아니한 자 "
+           "가. 제119조에 따른 증권신고서 나. 제122조에 따른 정정신고서 다. 제123조에 따른 투자설명서 라. 제159조에 따른 사업보고서")
+    for no in (119, 122, 123, 159):
+        assert _role_of(t13, no) == ("direct", None), no
+    # 444조19호 / 18호: parenthesized text does not count against the window
+    t19 = ('19. 제154조에 따른 위임장 용지 및 참고서류 또는 제156조에 따른 정정서류 중 의결권피권유자의 의결권 위임 여부 판단에 중대한 영향을 미칠 수 있는 사항'
+           '(이하 이 호에서 "의결권 위임 관련 중요사항"이라 한다)에 관하여 거짓의 기재 또는 표시를 하거나 기재 또는 표시하지 아니한 자')
+    assert _role_of(t19, 154) == ("direct", None) and _role_of(t19, 156) == ("direct", None)
+    t18 = '18. 제147조에 따른 보고서류 중 중요한 사항(이하 이 호에서 "중요한 사항"이라 한다)에 관하여 거짓의 기재 또는 표시를 하거나 한 자'
+    assert _role_of(t18, 147) == ("direct", None)
+    # 직무정지 기간 중 (249조의21 ← 446조52의2)
+    assert _role_of("52의2. 제249조의21제1항에 따른 직무정지 기간 중 그 직무를 수행한 자", 249, 21) == ("direct", None)
+    assert _role_of("52의2. 제249조의21제1항에 따른 정지 기간 중 그 직무를 수행한 자", 249, 21) == ("direct", None)
+    # 산업안전보건법 175⑤12: "선임된 자로서 …" names the offender, a duty verb follows
+    t = ("12. 제113조제1항에 따라 선임된 자로서 같은 조 제2항에 따라 고용노동부장관에게 제출한 물질안전보건자료를 "
+         "해당 물질안전보건자료대상물질을 수입하는 자에게 제공하지 아니한 자")
+    assert _role_of(t, 113) == ("direct", None)
+
+
+def test_round6_describing_mentions_still_low():
+    car = ("3. 제32조제3항, 제44조제1항, 제47조제2항에 따른 성능시험대행자, 자동차검사대행자, 지정정비사업자 또는 택시미터전문검정기관이나 "
+           "그 종사원으로서 부정하게 자동차의 확인, 자동차검사를 한 자는 3년 이하의 징역에 처한다.")
+    assert _role_of(car, 44) == ("direct", "low") and _role_of(car, 47) == ("direct", "low")
+    child = ("제11조제2항, 제47조제1항 각 호에 따른 업무를 수행 중인 사법경찰관리, 아동학대전담공무원이나 아동보호전문기관의 직원에 대하여 "
+             "폭행 또는 협박하거나 위계 또는 위력으로써 그 업무수행을 방해한 사람은 5년 이하의 징역에 처한다.")
+    assert _role_of(child, 47) == ("direct", "low")
+
+
+def test_round6_low_note_comes_before_the_fine_table_sentence(tool):
+    FakeClient.bodies["5001"] = _only(
+        _art(34, "벌칙", text="제34조(벌칙) 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다."),
+        _art(35, "과태료", text="제35조(과태료) 제2조를 위반한 자에게는 100만원 이하의 과태료를 부과한다."))
+    FakeClient.bodies["5002"] = decree_body(unit(REAL_SHAPE.replace("법 제14조에 따른 게시", "법 제2조를 위반한 게시")))
+    st = tool(law_name="시험법", article=2)["statement"]
+    assert st.index("대상자·물건을 가리키는 언급일 수 있는 조항") < st.index("과태료 부과기준에서")
+
+
+def test_round6_header_label_split_inside_a_word_is_joined():
+    t = REAL_SHAPE.replace("│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)   │", "│위반행위                          │근거 법조문 │과태료 금    │").replace(
+        "│                                  │            ├──┬──┬───────┤", "│                                  │            │액(단위: 만원)├──┬──┬───────┤", 1)
+    res = ap.fine_rows_for(unit(t), 14, 0)
+    if res["parsed"]:
+        assert "금 액" not in json.dumps(res["columns"], ensure_ascii=False)
+    lab = ap.parse_fine_table(ap.box_tables(ap.byeolpyo_text(unit(REAL_SHAPE)))[0])["columns"]
+    assert lab["amounts"] == ["1차 위반", "2차 위반", "3차 이상 위반"]
