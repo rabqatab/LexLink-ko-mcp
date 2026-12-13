@@ -4767,12 +4767,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
             stages: list = [({}, "first")]
-            if lean:   # one name search, no abbreviation lookup, no candidate search (a fixed upstream cost)
+            if lean:   # ONE name search over the current laws (nw=3), no retry, abbreviation or candidate search
                 _abbrev_lookup = False
+                stages = [({"nw": "3"}, "first")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3"}, "not_full"))
-            # lean: the nw=3 retry only when the first page was full (the exact name may be beyond it), never "always"
-            stages += [({"nw": "3"}, "full" if lean else ("always" if exact_retry else "full"))]
+            if not lean:
+                stages += [({"nw": "3"}, "always" if exact_retry else "full")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3", "page": 2}, "first_full"))
             last_full = False
@@ -6357,7 +6358,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if used + 1 > PENALTIES_CALL_BUDGET:
             raise ToolValidationError(
                 f"법령명 해석에 업스트림 호출을 {used}회 써서 호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 본문을 읽을 수 없습니다.",
-                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."])
+                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."], extra={"reason": "CALL_BUDGET"})
         body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
         used += n_body
         if "error" in body:
@@ -6389,7 +6390,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if len(indirect) > INDIRECT_LIST_MAX:
                 warnings.append(f"indirect_penalties는 {INDIRECT_LIST_MAX}/{len(indirect)}건만 싣습니다.")
         if any(p["is_fine"] for p in all_hits):
-            if used > PENALTIES_CALL_BUDGET - 3:     # decree search (up to 2: name + nw=3 retry) + body
+            if used > PENALTIES_CALL_BUDGET - 2:     # decree search 1 (nw=3, no retry) + body 1
                 warnings.append("확인 필요: 호출 상한(upstream 5회) 때문에 시행령 별표를 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
                 schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
             else:
@@ -6454,7 +6455,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                          if sources and all(s["parsed"] for s in sources) else
                                          " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
                                          " 시행령에서 과태료 별표를 찾지 못했습니다.")
-        tail_ind = (f" 그 밖에 준용·설명·제외 괄호 등으로 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
+        tail_ind = (f" 그 밖에 괄호 안(준용·설명·제외)에서만 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
         if penalties:
             brief = []
             for p in penalties[:4]:

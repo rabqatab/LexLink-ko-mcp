@@ -95,18 +95,17 @@ _DUTY_RE = re.compile(r"위반|이행하지|응하지|따르지|하지\s*아니|
 
 
 def _outside_role(masked: str, end: int) -> tuple[str, Optional[str]]:
-    """(role, confidence) of a reference outside parentheses. "제N조를 위반한 자" is direct. "제N조에 따른 X를 …한 자"
-    names a person, thing or authority the offender acts on (descriptor) unless a duty verb (위반, 이행하지 …) follows
-    soon; a verb only further away leaves it direct with low confidence."""
+    """(role, confidence) of a reference outside parentheses. It is always "direct": missing a penalty is worse than
+    listing a doubtful one, and a mention outside parentheses is how every penal clause names what it punishes.
+    The confidence is "low" when the reference is followed by "에 따른 …" and no duty verb (위반, 이행하지 …) comes
+    within 25 characters, i.e. the clause may rather describe a person or thing ("제2조에 따른 보호자를 …한 자")."""
     tail = _LIST_TAIL_RE.match(masked, end)
     pos = tail.end() if tail else end
     if not _ACCORDING_RE.match(masked, pos):
         return "direct", None
     window = masked[pos:pos + 60].split(".")[0]
     m = _DUTY_RE.search(window)
-    if m is None:
-        return "descriptor", "low"
-    return "direct", (None if m.start() < 25 else "low")
+    return "direct", (None if m is not None and m.start() < 25 else "low")
 
 
 def find_refs_detailed(text: Any, article: int, branch: int = 0) -> list[dict]:
@@ -305,6 +304,10 @@ def parse_penalty_tiers(text: Any) -> list[dict]:
         return []
     tiers = []
     for seg in (x.strip() for x in _TIER_SPLIT_RE.split(_prep(text)) if x and x.strip()):
+        if re.match(r"다만\b|다만,", seg):
+            continue    # a proviso restricts the sanction, it is not another tier
+        if _CONCURRENT_RE.search(seg) and not _SANCTION_RE.search(seg):
+            continue    # "이 경우 징역과 벌금을 병과할 수 있다": an addition (concurrent), not another tier
         kinds = parse_penalty_kinds(seg)
         if kinds:
             tiers.append({"condition": seg if len(seg) <= 300 else seg[:300] + "…", "penalty_kinds": kinds, **penalty_flags(seg)})
@@ -313,6 +316,8 @@ def parse_penalty_tiers(text: Any) -> list[dict]:
 
 def tier_summary(tiers: list[dict]) -> str:
     """"단계별(최고 무기)" / "단계별(최고 징역 10년 이하)" for a tiered hit."""
+    if any(k["kind"] == "사형" for t in tiers for k in t["penalty_kinds"]):
+        return "단계별(최고 사형)"
     if any(t["life_imprisonment"] for t in tiers):
         return "단계별(최고 무기)"
     best = None
@@ -507,6 +512,9 @@ def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, art
     }
     if best_ref.get("confidence"):
         hit["role_confidence"] = best_ref["confidence"]
+    pm = re.search(r"다만[,\s].*", _prep(src), re.S)
+    if pm and not tiers:
+        hit["proviso"] = pm.group(0).strip()[:300]    # the 단서 restricts or excepts the sanction
     if tiers:
         hit["tiered"] = True
         hit["tiers"] = tiers

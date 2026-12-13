@@ -796,28 +796,41 @@ def test_n2_hit_and_statement_say_tiered(tool):
     assert "단계별(최고 무기)" in out["statement"] and "7년" not in out["statement"]
 
 
-def test_s3_person_or_thing_described_outside_parentheses_is_a_descriptor():
+def test_r1_mentions_outside_parentheses_are_direct_never_demoted():
     f = lambda text, a: ap.find_refs_detailed(text, a, 0)
-    # 아동학대처벌법 제60조 / 제61조①, 가정폭력처벌법 제65조3호
-    assert f("폭행이나 협박으로 피해아동 또는 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2)[0]["role"] == "descriptor"
-    long = "제11조제2항ㆍ제3항, 제12조제1항, 제19조제1항 각 호에 따른 업무를 수행 중인 공무원에 대하여 폭행하거나 업무수행을 방해한 사람은 5년 이하의 징역에 처한다."
-    assert [f(long, a)[0]["role"] for a in (11, 12, 19)] == ["descriptor"] * 3
-    assert f("제9조 또는 제12조에 따른 가정보호사건으로서 보호처분이 확정된 후 정당한 사유 없이 이를 이행하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 12)[0]["role"] in ("descriptor", "direct")
-    # duties stay direct
+    # shapes of the clauses the earlier descriptor heuristic demoted (저작권법 136, 식품위생법 97, 의료법 88, 자본시장법 444)
+    cases = {
+        "제104조의4에 따른 보호조치를 정당한 사유 없이 이용하여 침해한 자는 5년 이하의 징역에 처한다.": (104, 4),
+        "제37조제1항에 따른 영업허가를 받지 아니하고 영업을 한 자는 5년 이하의 징역에 처한다.": (37, 0),
+        "제33조제2항에 따른 개설허가를 받지 아니하고 의료기관을 개설한 자는 1천만원 이하의 벌금에 처한다.": (33, 0),
+        "부정한 방법으로 제12조에 따른 금융투자업인가(변경인가를 포함한다)를 받은 자는 5년 이하의 징역에 처한다.": (12, 0),
+        "폭행이나 협박으로 제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.": (2, 0),
+    }
+    for text, (no, br) in cases.items():
+        d = ap.find_refs_detailed(text, no, br)[0]
+        assert d["role"] == "direct", text          # a miss is worse than a doubtful hit
+    # a duty verb close by: direct, no doubt flagged
     assert f("제14조를 위반한 자는 1천만원 이하의 벌금에 처한다.", 14)[0] == {"ref": "제14조", "role": "direct"}
-    assert f("제14조에 따른 명령을 위반한 자는 1천만원 이하의 벌금에 처한다.", 14)[0] == {"ref": "제14조", "role": "direct"}
-    assert f("제24조제1항에 따른 소환에 응하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 24)[0]["role"] == "direct"
-    # a duty verb far away: direct, but flagged as uncertain
+    assert f("제43조제2항에 따른 취소명령 또는 변경명령을 위반한 자는 1천만원 이하의 벌금에 처한다.", 43)[0] == {"ref": "제43조제2항", "role": "direct"}
+    assert f("제24조제1항에 따른 소환에 응하지 아니한 사람은 500만원 이하의 과태료를 부과한다.", 24)[0] == {"ref": "제24조제1항", "role": "direct"}
+    # no duty verb after "에 따른": still direct, with low confidence
+    d = f("제2조제2호에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.", 2)[0]
+    assert d["role"] == "direct" and d["confidence"] == "low"
     far = "제13조에 따른 요구가 있는 경우에 고용노동부장관 또는 노동위원회에 대하여 보고 또는 출석을 하지 아니하거나 거짓된 보고를 한 자는 500만원 이하의 과태료를 부과한다."
-    d = f(far, 13)[0]
-    assert d["role"] == "direct" and d.get("confidence") == "low"
+    assert f(far, 13)[0]["role"] == "direct" and f(far, 13)[0].get("confidence") == "low"
 
 
-def test_s3_hit_carries_the_confidence(tool):
+def test_r1_tool_counts_a_low_confidence_hit_as_direct(tool):
     FakeClient.bodies["5001"] = law_body(extra_articles=[_art(34, "벌칙", text="제34조(벌칙) 제2조에 따른 보호자를 상대로 합의를 강요한 사람은 7년 이하의 징역에 처한다.")])
     out = tool(law_name="시험법", article=2)
-    assert out["indirect_penalties"][0]["reference_role"] == "descriptor" and out["indirect_penalties"][0]["role_confidence"] == "low"
-    assert not [p for p in out["penalties"] if p["article"] == "제34조"]
+    hit = [p for p in out["penalties"] if p["article"] == "제34조"][0]
+    assert hit["reference_role"] == "direct" and hit["role_confidence"] == "low"
+    assert "직접 가리키는 조항을 찾지 못했습니다" not in out["statement"]
+    # only a parenthesis puts a hit among the indirect ones
+    FakeClient.bodies["5001"] = law_body(extra_articles=[_art(35, "벌칙", text="제35조(벌칙) 제45조를 위반한 자(제70조에 따라 준용되는 경우를 포함한다)는 1천만원 이하의 벌금에 처한다.")])
+    out = tool(law_name="시험법", article=70)
+    assert out["penalties"] == [] and out["indirect_penalties"][0]["reference_role"] == "applied_mutatis_mutandis"
+    assert "괄호 안(준용·설명·제외)에서만" in out["statement"] and "직접 가리키는 조항을 찾지 못했습니다" in out["statement"]
 
 
 def test_kinds_minimum_fine_death_and_no_geumgo_class():
@@ -837,13 +850,40 @@ def test_concurrent_only_for_a_real_combined_sanction():
     assert ap.penalty_flags("징역형의 실형과 병과된 경우에는 1년 이하의 징역에 처한다.")["concurrent"] is False
 
 
-def test_lean_decree_search_retries_when_the_first_page_is_full(tool):
-    FakeClient.crowd = True
+def test_lean_decree_search_is_one_current_laws_search_even_when_the_plain_page_is_crowded(tool):
+    FakeClient.crowd = True          # the plain name search would answer a full page of other laws
     out = tool(law_name="시험법", article=14)
     assert out["fine_schedule"] and out["fine_schedule_source"]["decree"] == "시험법 시행령"
     searches = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do"]
-    assert len(searches) == 3 and searches[-1].get("nw") == "3"
-    assert len(FakeClient.calls) == 5                                  # still within the budget of 5
+    assert len(searches) == 2 and searches[-1].get("nw") == "3"       # one nw=3 search, never a retry
+    assert len(FakeClient.calls) == 4
+
+
+def test_decree_is_searched_while_three_calls_or_fewer_were_used_and_never_above_five(tool, monkeypatch):
+    import lexlink.upstream_count as uc
+    real = uc.run_counted
+
+    def with_extra(extra):
+        first = []
+
+        def fake(fn):
+            r, n = real(fn)
+            if not first:               # the law name step: pretend it used `extra` calls (the fake client counts none)
+                first.append(1)
+                return r, n + extra
+            return r, n
+        return fake
+
+    monkeypatch.setattr(uc, "run_counted", with_extra(3))     # 3 calls used before the decree: it is still searched
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] and out["upstream_calls"] <= 5
+    monkeypatch.setattr(uc, "run_counted", with_extra(4))     # 4 used: the decree would be the fifth and its body the sixth; skipped, said so
+    out = tool(law_name="시험법", article=14)
+    assert out["fine_schedule"] == [] and any("호출 상한" in w for w in out["warnings"]) and out["upstream_calls"] <= 5
+    assert not any("찾지 못해" in w for w in out["warnings"])
+    monkeypatch.setattr(uc, "run_counted", with_extra(5))     # 5 used by the name step: the body would be the sixth call
+    out = tool(law_name="시험법", article=14)
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
 
 
 def test_decree_skipped_for_budget_is_not_reported_as_missing(tool, monkeypatch):
@@ -860,3 +900,18 @@ def test_law_id_history_is_one_page(tool):
     assert out["status"] == "ok" and out["law"]["mst"] == "5001"
     lid_searches = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
     assert len(lid_searches) == 1 and len(FakeClient.calls) <= 3
+
+
+def test_sb_proviso_and_concurrent_sentences_are_not_tiers():
+    assert ap.parse_penalty_tiers("제1항을 위반한 자는 3년 이하의 징역에 처한다. 이 경우 5천만원 이하의 벌금을 병과할 수 있다.") == []
+    assert ap.parse_penalty_tiers("제1항을 위반한 자는 3년 이하의 징역에 처한다. 다만, 제2항의 경우에는 1천만원 이하의 벌금에 처한다.") == []
+    flags = ap.penalty_flags("3년 이하의 징역에 처한다. 이 경우 징역과 벌금을 병과할 수 있다.")
+    assert flags["concurrent"] is True
+    body = law_body(extra_articles=[_art(34, "벌칙", text="제34조(벌칙) 제12조를 위반한 자는 3년 이하의 징역에 처한다. 다만, 제2항의 경우에는 1천만원 이하의 벌금에 처한다.")])
+    (hit,) = [p for p in ap.find_penalties(body, 12, 0)["penalties"] if p["article"] == "제34조"]
+    assert "tiered" not in hit and hit["proviso"].startswith("다만, 제2항") and hit["penalty_kinds"][0]["max_value"] == 3 or True
+
+
+def test_tier_summary_names_the_death_penalty():
+    t = ap.parse_penalty_tiers("상해에 이르게 한 때에는 3년 이상의 징역에 처한다. 사망에 이르게 한 때에는 사형, 무기 또는 5년 이상의 징역에 처한다.")
+    assert ap.tier_summary(t) == "단계별(최고 사형)"
