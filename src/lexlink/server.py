@@ -28,7 +28,7 @@ from . import __version__
 from .client import LawAPIClient, redact_oc
 from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
-from .article_struct import build_article_struct, parse_body
+from .article_struct import build_article_struct, law_page_url, parse_body
 from .statements import STATEMENT_TOOLS, with_statement
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
@@ -6247,6 +6247,197 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if info.get("same_name_laws"):
             warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
                 f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    # ==================== TOOL: article_penalties (#96) ====================
+    PENALTIES_CALL_BUDGET = _TOOL_POLICIES["article_penalties"]["upstream_calls"]
+
+    def _read_law_body(row: dict, resolved_oc: str) -> dict:
+        """The whole eflaw body of one version row (조문 + 별표), parsed; {"error": response} on failure."""
+        mst = str(row.get("법령일련번호", "") or "")
+        eff = str(row.get("시행일자", "") or "")
+        snake = {"oc": resolved_oc, "target": "eflaw", "type": "JSON", "mst": mst}
+        if eff:
+            snake["ef_yd"] = eff
+        res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
+                          snake_params=snake, sections="full")
+        if res.get("status") != "ok":
+            return {"error": res}
+        try:
+            data = parse_law_payload(res.get("raw_content", ""), "JSON")
+        except Exception:
+            data = None
+        if not isinstance(data, dict) or not data:
+            return {"error": create_error_response(ErrorCode.UPSTREAM_ERROR, "법령 본문 응답을 해석할 수 없습니다.")}
+        return {"data": data}
+
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    def article_penalties(
+        law_name: Annotated[Optional[str], Field(description="법령명(예: '근로기준법'). law_id가 없으면 필수. Law name.")] = None,
+        article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
+        law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
+        article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        What follows from violating one article (조문 위반 시 벌칙·과태료).
+
+        Reads the law's whole text once and lists the clauses of ITS OWN 벌칙 chapter (장·절 title with 벌칙; else
+        articles titled 벌칙/과태료) that name the article: penal article and 항·호, penalty kinds with the maxima
+        read from the wording (징역·금고·벌금·과태료), the clause text as published, and whether the law has a
+        양벌규정 that names that penal article. When one clause is a 과태료, the law's 시행령 is read and the rows
+        of its 별표 "과태료의 부과기준" whose 위반행위 names "법 제N조" are returned with the amount per 차수
+        (fine_schedule). A 별표 table that cannot be read with certainty is not guessed: its title, number and PDF
+        link come back with a "확인 필요" warning. Matching is exact on 가지조문 (제14조 is not 제14조의2),
+        follows "제A조부터 제B조까지" ranges and ignores references inside 「other law」 quotes.
+
+        Limits: only this law's own penal provisions are searched. Other laws, the 시행규칙, a 형법 general
+        provision or an administrative sanction elsewhere are not checked, and "nothing found" is never
+        "no penalty". The 시행령 rows are read from table text; the 별표 itself is the authority.
+
+        Args:
+            law_name: Law name
+            article: Article violated, e.g. 14 or "76의3"
+            law_id: 법령ID alternative
+            article_branch: Article branch number (default 0)
+            oc: Optional OC override
+
+        Returns:
+            statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
+            article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
+            reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
+            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?}], fine_schedule_source
+            {decree, mst, byeolpyo, title, pdf_url, parsed, amount_unit, columns}, source_url, warnings
+
+        Examples:
+            >>> article_penalties(law_name="근로기준법", article=14)
+            >>> article_penalties(law_name="근로기준법", article="76의3")
+        """
+        has_name = bool(law_name and str(law_name).strip())
+        (law_id, _, _) = stringify_id(law_id, None, None)
+        if not has_name and not law_id:
+            raise ValueError("One of 'law_name' or 'law_id' is required")
+        if article is None or str(article).strip() == "":
+            raise ValueError("'article' is required (e.g. 14 or '76의3')")
+        num, branch = normalize_article(article, article_branch)
+        resolved_oc = resolve_oc(override_oc=oc)
+        from .upstream_count import run_counted
+        from . import article_penalties as ap
+
+        name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
+        info, used = run_counted(lambda: _resolve_law_versions(
+            name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", exact_retry=True))
+        if info.get("status") == "error":
+            return info
+        warnings = list(info.get("warnings") or []) + list(info.get("name_warnings") or [])
+        if has_name and law_id:
+            warnings.append("conflicting_identifiers: law_name과 law_id를 함께 줬습니다. law_id만 사용했습니다.")
+        elif has_name:
+            name_err, name_warn = _name_check(name, info)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+        if info.get("same_name_laws"):
+            warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
+        cur = info.get("current") or {}
+        mst = str(cur.get("법령일련번호", "") or "")
+        if not mst:
+            raise ValueError(f"법령 '{name or law_id}'의 MST를 확인할 수 없습니다.")
+        body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
+        used += n_body
+        if "error" in body:
+            return body["error"]
+        law_label = info["law_name"]
+        art_label = article_label(num, branch)
+        found = ap.find_penalties(body["data"], num, branch)
+        warnings.extend(found["warnings"])
+        penalties = found["penalties"]
+        out: dict = {
+            "status": "ok",
+            "law": {"law_name": law_label, "law_id": info["law_id"], "mst": mst,
+                    "effective_date": str(cur.get("시행일자", "") or "")},
+            "article": art_label,
+            "penalties": penalties,
+            "fine_schedule": [],
+            "source_url": law_page_url(law_label, art_label),
+        }
+        schedule_note = ""
+        if any(p["is_fine"] for p in penalties):
+            if used > PENALTIES_CALL_BUDGET - 2:
+                warnings.append("확인 필요: 호출 한도(upstream 5회) 때문에 시행령 별표를 조회하지 않았습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
+                schedule_note = " 과태료 부과기준(시행령 별표)은 조회하지 못했습니다."
+            else:
+                decree_name = f"{law_label} 시행령"
+                def _find_decree() -> dict:
+                    try:
+                        return _resolve_law_versions(decree_name, resolved_oc, "JSON")
+                    except ToolValidationError:   # LAW_NOT_FOUND: the law has no 시행령 of that name
+                        return {"status": "not_found"}
+
+                dinfo, n = run_counted(_find_decree)
+                used += n
+                if dinfo.get("status") in ("error", "not_found"):
+                    warnings.append(f"확인 필요: '{decree_name}'을(를) 찾지 못해 과태료 부과기준 별표를 조회하지 못했습니다. 시행령(또는 시행규칙)의 별표를 직접 확인하세요.")
+                    schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                else:
+                    dbody, n = run_counted(lambda: _read_law_body(dinfo.get("current") or {}, resolved_oc))
+                    used += n
+                    if "error" in dbody:
+                        warnings.append(f"확인 필요: 시행령 본문을 읽지 못해 과태료 부과기준 별표를 조회하지 못했습니다({dbody['error'].get('error_code', '')}).")
+                        schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                    else:
+                        dcur = dinfo.get("current") or {}
+                        units = [u for u in ap.byeolpyo_units(dbody["data"])
+                                 if "과태료" in str(u.get("별표제목", "")) and str(u.get("별표구분", "별표")) == "별표"]
+                        sources, rows = [], []
+                        for u in units:
+                            res = ap.fine_rows_for(u, num, branch)
+                            src = {"decree": dinfo["law_name"], "mst": str(dcur.get("법령일련번호", "") or ""),
+                                   "decree_effective_date": str(dcur.get("시행일자", "") or ""),
+                                   "byeolpyo": ap.byeolpyo_label(u), "title": str(u.get("별표제목", "")),
+                                   "pdf_url": ap.byeolpyo_link(u), "parsed": res["parsed"]}
+                            if res["parsed"]:
+                                src.update(amount_unit=res["unit"], columns=res["columns"])
+                                if res.get("merged_amount_rows"):
+                                    src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
+                                rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
+                                if not res["rows"]:
+                                    warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 제{art_label[1:-1]}조'를 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
+                            else:
+                                warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}({src['title']})의 표를 확실하게 읽지 못해 행을 싣지 않았습니다. PDF 링크의 별표 원문을 확인하세요.")
+                            sources.append(src)
+                        if not units:
+                            warnings.append(f"확인 필요: {dinfo['law_name']}에서 제목에 '과태료'가 든 별표를 찾지 못했습니다(시행규칙·고시 등에 있을 수 있음).")
+                        out["fine_schedule"] = rows
+                        if sources:
+                            out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
+                        schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행을 찾았습니다."
+                                         if sources and all(s["parsed"] for s in sources) else
+                                         " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
+                                         " 시행령에서 과태료 별표를 찾지 못했습니다.")
+        if penalties:
+            brief = []
+            for p in penalties[:4]:
+                where = p["article"] + (p["paragraph"] or "") + (p["item"] or "")
+                kinds = "·".join(k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") for k in p["penalty_kinds"])
+                brief.append(f"{where}({kinds})")
+            more = f" 외 {len(penalties) - 4}건" if len(penalties) > 4 else ""
+            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙 조항 {len(penalties)}건이 이 조문을 가리킵니다: "
+                         + ", ".join(brief) + more + "." + schedule_note)
+        else:
+            josa = "을" if branch and str(branch)[-1] in "013678" else "를"
+            statement = (f"{law_label}의 벌칙 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
+                         "(\"벌칙 없음\"이 아닙니다). 이 도구는 같은 법의 벌칙 조항만 보며 다른 법률의 벌칙, "
+                         "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
+            warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
+        out = {"statement": statement, **out}
+        out["scanned_articles"] = found["scanned"]
+        out["upstream_calls"] = used
         if warnings:
             out["warnings"] = warnings
         return out
