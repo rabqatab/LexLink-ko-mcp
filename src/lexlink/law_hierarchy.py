@@ -1,0 +1,229 @@
+"""Parsing for ``law_hierarchy`` (#97): the short 법령 체계도 from ``lawService.do?target=lsStmd``.
+
+Observed upstream shape (2026-12-13, 근로기준법/민법/형법/건축법/시행령·시행규칙 inputs)::
+
+    {"법령체계도": {"기본정보": {법령일련번호, 법령ID, 법령명, 법종구분{content}, 시행일자, 공포번호, 공포일자, 제개정구분},
+                   "관련법령": "" | {"conlaw": <law dict> | [<law dict>...]},
+                   "상하위법": "" | {"법률": <node>}}}
+
+    <node> = {"기본정보": <law or 행정규칙 or 자치법규 header>,
+              "시행령": <node> | [<node>...], "시행규칙": <node> | [<node>...],
+              "행정규칙": {"훈령"|"예규"|"고시"|"공고"|"기타": <node> | [<node>...]},
+              "자치법규": {"조례"|"규칙": <node> | [<node>...]}}
+
+A single child is a dict, several are a list. Child slots nest (시행령 -> 시행규칙 -> 행정규칙 ...).
+The slot names are positions, not types: for a 시행령 given as input the root sits under "법률" and its
+시행규칙 under "시행령". The role of a law node is therefore taken from its 법종구분 when present.
+Links in the upstream (본문상세링크) carry an OC value; they are never copied: item URLs are built
+from the serial numbers on OC-free www.law.go.kr pages.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+DEFAULT_MAX_ITEMS = 30
+MAX_ITEMS_CAP = 200
+
+_LAW_SLOTS = ("시행령", "시행규칙")
+_ADMRUL_KINDS_ORDER = ("훈령", "예규", "고시", "공고", "기타")
+_ORDIN_KINDS_ORDER = ("조례", "규칙")
+
+
+def law_url(mst: str) -> str:
+    return f"https://www.law.go.kr/lsInfoP.do?lsiSeq={mst}" if mst else ""
+
+
+def admrul_url(seq: str) -> str:
+    return f"https://www.law.go.kr/admRulInfoP.do?admRulSeq={seq}" if seq else ""
+
+
+def ordin_url(seq: str) -> str:
+    return f"https://www.law.go.kr/ordinInfoP.do?ordinSeq={seq}" if seq else ""
+
+
+def source_url(mst: str) -> str:
+    """OC-free page of the same 체계도 (the API URL needs OC and is never returned)."""
+    return f"https://www.law.go.kr/lsStmdInfoP.do?lsiSeq={mst}" if mst else ""
+
+
+def _s(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (dict, list)):
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() == "null" else s
+
+
+def _content(v: Any) -> str:
+    """법종구분 style field: {"content": "법률", "법종구분코드": ".."} (or a plain string)."""
+    if isinstance(v, dict):
+        return _s(v.get("content"))
+    return _s(v)
+
+
+def _as_list(v: Any) -> list:
+    if v is None or v == "":
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def law_item(h: dict) -> dict:
+    mst = _s(h.get("법령일련번호"))
+    kind = _content(h.get("법종구분"))
+    out = {"name": _s(h.get("법령명")), "id": _s(h.get("법령ID")), "mst": mst}
+    if kind:
+        out["kind"] = kind
+    out["effective_date"] = _s(h.get("시행일자"))
+    out["url"] = law_url(mst)
+    return out
+
+
+def admrul_item(h: dict, slot_kind: str) -> dict:
+    seq = _s(h.get("행정규칙일련번호"))
+    return {"name": _s(h.get("행정규칙명")), "id": _s(h.get("행정규칙ID")), "admrul_seq": seq,
+            "kind": _content(h.get("법종구분")) or slot_kind,
+            "effective_date": _s(h.get("시행일자")), "url": admrul_url(seq)}
+
+
+def ordin_item(h: dict, slot_kind: str) -> dict:
+    seq = _s(h.get("자치법규일련번호"))
+    return {"name": _s(h.get("자치법규명")), "id": _s(h.get("자치법규ID")), "ordin_seq": seq,
+            "kind": _content(h.get("법종구분")) or slot_kind,
+            "effective_date": _s(h.get("시행일자")), "url": ordin_url(seq)}
+
+
+def law_role(slot: str, h: dict) -> str:
+    """시행령/시행규칙 role of a law node: by 법종구분 when known (대통령령 -> 시행령, other *령/*규칙 -> 시행규칙)."""
+    kind = _content(h.get("법종구분"))
+    if kind == "대통령령":
+        return "시행령"
+    if kind and kind != "법률":
+        return "시행규칙"
+    return slot
+
+
+def parse(raw: Any) -> Optional[dict]:
+    """Return {"root", "levels", "related"} or None when there is no 체계도 at all.
+
+    root: law_item of the queried law ({} fields empty when upstream sent a blank header).
+    levels: ordered dict path -> list of items (each carries ``parent`` = name of the node it hangs under
+            and ``category``), in upstream order. path example: "시행령/시행규칙/행정규칙/훈령".
+    related: list of law_item for 관련법령.
+    """
+    if not isinstance(raw, dict):
+        return None
+    body = raw.get("법령체계도")
+    if not isinstance(body, dict):
+        return None
+    head = body.get("기본정보") if isinstance(body.get("기본정보"), dict) else {}
+    root = law_item(head)
+    root_kind = root.get("kind", "")
+    levels: dict = {}
+
+    def add(path: str, item: dict, parent: str, category: str) -> None:
+        item["parent"] = parent
+        item["category"] = category
+        levels.setdefault(path, []).append(item)
+
+    def walk(node: Any, path: str, parent_name: str) -> None:
+        for n in _as_list(node):
+            if not isinstance(n, dict):
+                continue
+            h = n.get("기본정보") if isinstance(n.get("기본정보"), dict) else {}
+            name = _s(h.get("법령명")) or _s(h.get("행정규칙명")) or _s(h.get("자치법규명")) or parent_name
+            for slot in _LAW_SLOTS:
+                for child in _as_list(n.get(slot)):
+                    if not isinstance(child, dict):
+                        continue
+                    ch = child.get("기본정보") if isinstance(child.get("기본정보"), dict) else {}
+                    role = law_role(slot, ch)
+                    cpath = f"{path}/{role}" if path else role
+                    add(cpath, law_item(ch), name, role)
+                    walk(child, cpath, _s(ch.get("법령명")))
+            _walk_group(n.get("행정규칙"), "행정규칙", _ADMRUL_KINDS_ORDER, admrul_item, path, name)
+            _walk_group(n.get("자치법규"), "자치법규", _ORDIN_KINDS_ORDER, ordin_item, path, name)
+
+    def _walk_group(group: Any, label: str, order: tuple, make, path: str, parent: str) -> None:
+        if not isinstance(group, dict):
+            return
+        for kind in list(order) + [k for k in group if k not in order]:
+            for entry in _as_list(group.get(kind)):
+                if not isinstance(entry, dict):
+                    continue
+                h = entry.get("기본정보") if isinstance(entry.get("기본정보"), dict) else {}
+                gpath = f"{path}/{label}/{kind}" if path else f"{label}/{kind}"
+                add(gpath, make(h, kind), parent, label)
+
+    tree = body.get("상하위법")
+    top = {}
+    if isinstance(tree, dict):
+        # The only top key is "법률": the top law of the whole system (for a 시행령 input that is its 법률).
+        for branch in tree.values():
+            for n in _as_list(branch):
+                if isinstance(n, dict):
+                    th = n.get("기본정보") if isinstance(n.get("기본정보"), dict) else {}
+                    if not top and th:
+                        top = law_item(th)
+                    walk({k: v for k, v in n.items()}, "", _s(th.get("법령명")) or root["name"])
+    related = []
+    rel = body.get("관련법령")
+    if isinstance(rel, dict):
+        for v in rel.values():
+            for r in _as_list(v):
+                if isinstance(r, dict) and _s(r.get("법령명")):
+                    related.append(law_item(r))
+    return {"root": root, "root_kind": root_kind, "top": top, "levels": levels, "related": related}
+
+
+def summarize(parsed: dict, max_items: int) -> dict:
+    """Counts (unique per id within a role), statement, tree levels (capped) and truncation info."""
+    root = parsed["root"]
+    levels = parsed["levels"]
+    uniq: dict = {}   # (category, kind) -> set of ids/names
+    for items in levels.values():
+        for it in items:
+            uniq.setdefault((it["category"], it.get("kind", "")), set()).add(it["id"] or it["name"])
+
+    def n(cat: str) -> int:
+        return len({x for (c, _k), ids in uniq.items() if c == cat for x in ids})
+
+    parts = []
+    for cat, kinds in (("시행령", None), ("시행규칙", None), ("행정규칙", _ADMRUL_KINDS_ORDER),
+                       ("자치법규", _ORDIN_KINDS_ORDER)):
+        total = n(cat)
+        if not total:
+            continue
+        if kinds:
+            sub = []
+            for k in list(kinds) + sorted({kk for (c, kk) in uniq if c == cat and kk not in kinds}):
+                cnt = len(uniq.get((cat, k), ()))
+                if cnt:
+                    sub.append(f"{k} {cnt}")
+            parts.append(f"{cat} {total}({'·'.join(sub)})")
+        else:
+            parts.append(f"{cat} {total}")
+    label = f"{root['name']}({parsed['root_kind'] or '법종구분 미상'})"
+    top = parsed.get("top") or {}
+    if top and top.get("id") and top["id"] != root["id"]:
+        label += f", 체계 최상위 {top['name']}"
+    statement = f"{label}: " + (", ".join(parts) if parts else "하위 법령 없음")
+
+    tree = []
+    truncated = []
+    for path, items in levels.items():
+        shown = []
+        for it in items[:max_items]:
+            it = {k: v for k, v in it.items() if k != "category"}
+            if root["id"] and it.get("id") == root["id"]:
+                it["queried"] = True
+            shown.append(it)
+        entry = {"level": path, "total": len(items), "items": shown}
+        if len(items) > len(shown):
+            entry["truncated"] = True
+            entry["omitted"] = len(items) - len(shown)
+            truncated.append({"level": path, "total": len(items), "shown": len(shown), "omitted": entry["omitted"]})
+        tree.append(entry)
+    return {"statement": statement, "tree": tree, "truncated_levels": truncated,
+            "counts": {c: n(c) for c in ("시행령", "시행규칙", "행정규칙", "자치법규") if n(c)}}

@@ -141,6 +141,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "article_amendment_diff": _p("law_history", "primary", "normal", 2, "두 버전 조문은 원문, 비교(diff)는 LexLink 계산 필드"),
     "law_info": _p("law", "primary", "normal", 3, "제개정이유·소관부처·연락부서만 반환(조문 제외). 업스트림은 법령 전체 조회로만 제개정이유를 주므로 민법 약 1.2MB를 읽음. 이유는 reason_max_chars(기본 3000)로 쪽 단위. law_name은 법령명 검색 1~2(재검색 포함) + 본문 1 = 최대 3회, id는 mst 확인 1 + 본문 1, mst는 1회"),
     "upcoming_changes": _p("law_history", "primary", "normal", 11, "법령명 검색 1~2(정확한 이름이 첫 검색에 없으면 현행 한정 재검색 1회 추가) + 이력 최대 3쪽(300행, 최신순; 넘으면 warnings) + article 지정 시 시행예정 버전당 2회, 최대 3버전(+6). 최대 11회. 응답: 버전당 본문 2500자·변경 20줄, 전체 본문 12000자로 제한"),
+    "law_hierarchy": _p("law", "primary", "normal", 3, "lsStmd 체계도(이름·ID·일련번호·시행일자만, 조문 없음). law_name은 법령명 검색 1(정확한 이름이 첫 검색에 없으면 재검색 +1) + lsStmd 1, law_id/mst는 1회. 업스트림 원본은 법령에 따라 11KB~1MB(건축법)이나 단계당 max_items(기본 30)로 잘라 반환"),
     "oldAndNew_search": _p("law_history", "primary", "normal", 1),
     "oldAndNew_service": _p("law_history", "derived", "normal", 1, "가공물, 원문 대조는 eflaw_service/law_as_of"),
     "lsJoHstInf_search": _p("law_history", "primary", "normal", 1, "id/display/jo로 줄임. reg_dt만 주면 기본 display=20에서 측정 97~141KB, id+기간 지정 시 40KB"),

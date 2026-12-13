@@ -52,6 +52,7 @@ from .tool_policy import policy_meta
 from .oc_context import contains_secret_oc as oc_contains_secret
 from . import guards, prec_extras
 from . import law_info as law_info_mod
+from . import law_hierarchy as law_hierarchy_mod
 from ._helpers import (
     LexLinkRequestMiddleware, install_sdk_log_masking,
     TOOL_ANNOTATIONS, stringify_id, handle_tool_error, ToolValidationError,
@@ -197,6 +198,7 @@ returns a table of contents (`lexlink_toc`); use `jo` for one article.
 - law_amendment_summary: See all revisions of a law in a date range
 - law_info: 제개정이유, 소관부처, 담당 부서·전화 of one revision
 - upcoming_changes: Revisions promulgated but not yet in force (optionally for one article)
+- law_hierarchy: Short 법령 체계도 (시행령·시행규칙·행정규칙·자치법규 names/ids; lighter than chain_law_system)
 - law_as_of: The law (or one article) as in force on a given date D, with MST/시행일/공포일 (사건일 기준 적용 법령)
 - article_amendment_diff: Compare how a specific article changed between two versions
 
@@ -6063,6 +6065,122 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             out["reason_applies_to_this_law"] = False
             out["reason_note"] = ("제개정구분이 타법개정/타법폐지입니다: 제개정이유는 이 법이 아니라 이 법을 고친 "
                                   "다른 법률의 것일 수 있습니다.")
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    # ==================== TOOL: law_hierarchy ====================
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    @with_logical_counter
+    def law_hierarchy(
+        law_name: Annotated[Optional[str], Field(description="법령명(정확한 명칭 권장). law_id/mst 중 하나가 없으면 필수. Law name.")] = None,
+        law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(현행본). Law ID.")] = None,
+        mst: Annotated[Optional[Union[str, int]], Field(description="법령일련번호(MST). 특정 개정본의 체계도. Revision serial number.")] = None,
+        max_items: Annotated[int, Field(ge=1, le=law_hierarchy_mod.MAX_ITEMS_CAP, description="단계(level)마다 돌려줄 최대 항목 수(기본 30). Items per level.")] = law_hierarchy_mod.DEFAULT_MAX_ITEMS,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        Short law hierarchy (법령 체계도): 법률 - 시행령 - 시행규칙 - 행정규칙 - 자치법규.
+
+        Reads law.go.kr lsStmd (one small call, unlike chain_law_system's lsDelegated delegation tree)
+        and returns a one-line statement, the law header, the tree as levels (path such as
+        "시행령/시행규칙/행정규칙/훈령", each with total and items [{name, id, mst | admrul_seq | ordin_seq,
+        kind, effective_date, url, parent}]), related_laws and an OC-free source_url. A level is cut to
+        max_items (default 30); truncated levels say how many were omitted. The tree lists names and
+        identifiers only (no article text and no per-article delegation: use chain_law_system or
+        lsDelegated_service for that). Level names are the roles (시행령 = 대통령령, 시행규칙 = 부령 등)
+        of the nodes, so a 시행령 given as input shows its 시행규칙 under "시행규칙".
+
+        Args:
+            law_name: Law name (e.g., "근로기준법"); resolved to the current law
+            law_id: 법령ID (current)
+            mst: 법령일련번호 of one revision (wins over law_id and law_name)
+            max_items: Items per level (1..200, default 30)
+            oc: Optional OC override
+
+        Returns:
+            status, statement, law {law_name, law_id, mst, law_type, effective_date}, tree
+            [{level, total, items, truncated?, omitted?}], counts, related_laws, source_url, truncation
+            (when cut), warnings. An unknown law is a NOT_FOUND error.
+
+        Examples:
+            >>> law_hierarchy(law_name="근로기준법")
+            >>> law_hierarchy(law_id="001872", max_items=10)
+        """
+        (law_id, mst, _) = stringify_id(law_id, mst, None)
+        has_name = bool(law_name and str(law_name).strip())
+        if not has_name and not law_id and not mst:
+            raise ValueError("One of 'law_name', 'law_id' or 'mst' is required")
+        resolved_oc = resolve_oc(override_oc=oc)
+        warnings: list = []
+        if sum(bool(x) for x in (mst, law_id, has_name)) > 1:
+            used = "mst" if mst else "law_id"
+            warnings.append(f"conflicting_identifiers: law_name/law_id/mst를 함께 줬습니다. 우선순위 mst > law_id > law_name에 따라 {used}만 사용했습니다.")
+        snake = {"oc": resolved_oc, "target": "lsStmd", "type": "JSON"}
+        if mst:
+            snake["mst"] = mst
+        elif law_id:
+            snake["id"] = law_id
+        else:
+            name = _clean_law_name(require_text(law_name, "law_name"))
+            resolved = _resolve_law_versions(name, resolved_oc, "JSON")
+            if resolved.get("status") == "error":
+                return resolved
+            name_err, name_warn = _name_check(name, resolved)
+            if name_err:
+                return name_err
+            warnings.extend(name_warn)
+            snake["id"] = resolved["law_id"]
+            if resolved.get("same_name_laws"):
+                warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                    f"{s['law_id']}({s['law_type']})" for s in resolved["same_name_laws"]))
+        result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
+                             response_type="JSON", sections="full")
+        if result.get("status") != "ok":
+            return result
+        try:
+            data = json.loads(result.get("raw_content") or "")
+        except ValueError:
+            data = None
+        parsed = law_hierarchy_mod.parse(data)
+        if parsed is None or not (parsed["root"]["name"] or parsed["root"]["id"]):
+            return create_error_response(
+                error_code=ErrorCode.NOT_FOUND,
+                message="법령 체계도를 찾지 못했습니다(빈 응답). No hierarchy for this law.",
+                hints=["law_name/law_id/mst를 확인하세요. 폐지·미시행 법령은 체계도가 없을 수 있습니다."],
+            )
+        root = parsed["root"]
+        summary = law_hierarchy_mod.summarize(parsed, max_items)
+        related = parsed["related"]
+        out = {
+            "status": "ok",
+            "statement": summary["statement"],
+            "law": {"law_name": root["name"], "law_id": root["id"], "mst": root["mst"],
+                    "law_type": parsed["root_kind"], "effective_date": root["effective_date"]},
+            "tree": summary["tree"],
+            "counts": summary["counts"],
+            "related_laws": related[:max_items],
+            "source_url": law_hierarchy_mod.source_url(root["mst"]),
+            "source": "lawService.do target=lsStmd (법령 체계도: 이름·식별자만, 조문별 위임은 chain_law_system)",
+        }
+        if len(related) > max_items:
+            out["related_laws_total"] = len(related)
+            warnings.append(f"related_laws: {len(related)}건 중 {max_items}건만 돌려줬습니다. max_items를 늘리세요.")
+        if summary["truncated_levels"]:
+            out["truncation"] = {"max_items": max_items, "levels": summary["truncated_levels"]}
+            warnings.append("truncated: " + ", ".join(
+                f"{t['level']} {t['total']}건 중 {t['shown']}건" for t in summary["truncated_levels"])
+                + ". max_items를 늘리면 더 볼 수 있습니다.")
+        top = parsed.get("top") or {}
+        if top and top.get("id") and top["id"] != root["id"]:
+            out["system_top_law"] = {k: top[k] for k in ("name", "id", "mst", "effective_date", "url") if k in top}
+            warnings.append(
+                f"not_top_of_system: '{root['name']}'은(는) {parsed['root_kind'] or '하위 법령'}입니다. tree는 체계 최상위 "
+                f"'{top['name']}' 기준 전체 체계이며, 조회한 법령은 항목의 queried=true로 표시했습니다.")
+        if not summary["tree"]:
+            out["note"] = "하위 법령(시행령·시행규칙·행정규칙·자치법규)이 체계도에 없습니다."
         if warnings:
             out["warnings"] = warnings
         return out

@@ -1,0 +1,242 @@
+"""Offline tests for law_hierarchy (#97) with a fake law.go.kr client and synthetic lsStmd fixtures.
+
+Shapes mirror what law.go.kr returned on 2026-12-13 (single child = dict, several = list, nested
+시행령/시행규칙/행정규칙/자치법규 slots, `관련법령` "" or {"conlaw": ...}); every value is synthetic.
+"""
+
+import json
+
+import pytest
+
+import lexlink.server as server_mod
+from lexlink import law_hierarchy as lh
+
+FAKE_OC_LINK = "/DRF/lawService.do?OC=test&target=law&MST=%s&type=XML&mobileYn="
+
+
+def _law(name, lid, mst, kind=None, eff="20260101"):
+    h = {"법령일련번호": mst, "법령ID": lid, "법령명": name, "시행일자": eff, "공포번호": "1", "공포일자": "20251201",
+         "본문상세링크": FAKE_OC_LINK % mst}
+    if kind:
+        h["법종구분"] = {"content": kind, "법종구분코드": "X"}
+    return h
+
+
+def _adm(name, aid, seq, kind, eff="20250101"):
+    return {"기본정보": {"행정규칙ID": aid, "행정규칙명": name, "발령일자": eff, "시행일자": eff, "발령번호": "1",
+                      "본문상세링크": "/DRF/lawService.do?OC=test&target=admrul", "행정규칙일련번호": seq,
+                      "법종구분": {"content": kind, "법종구분코드": "B"}}}
+
+
+def _ord(name, oid, seq, eff="20250101"):
+    return {"기본정보": {"자치법규ID": oid, "자치법규명": name, "공포일자": eff, "시행일자": eff, "공포번호": "1",
+                      "본문상세링크": "/DRF/ordinInfoR.do?OC=test&target=ordin", "자치법규일련번호": seq}}
+
+
+def _doc(root, tree="", related=""):
+    return {"법령체계도": {"기본정보": root, "관련법령": related, "상하위법": tree}}
+
+
+def _basic():
+    """법률 with one 시행령 (dict), whose single 시행규칙 (dict) has one 훈령 (dict); 법률-level 예규 list."""
+    top = {"기본정보": _law("가나법", "100001", "5001", "법률", "20261210"),
+           "시행령": {"기본정보": _law("가나법 시행령", "100002", "5002", "대통령령"),
+                    "시행규칙": {"기본정보": _law("가나법 시행규칙", "100003", "5003", "고용노동부령"),
+                              "행정규칙": {"훈령": _adm("가나 훈령", "11", "2100000000011", "훈령")}}},
+           "행정규칙": {"예규": [_adm("가나 예규 1", "21", "2100000000021", "예규"),
+                              _adm("가나 예규 2", "22", "2100000000022", "예규")],
+                     "고시": _adm("가나 고시", "31", "2100000000031", "고시")}}
+    return _doc(_law("가나법", "100001", "5001", "법률", "20261210"), {"법률": top})
+
+
+class FakeClient:
+    calls: list = []
+    doc: object = None          # dict -> JSON body; str -> raw body; Exception -> raised
+    search_rows: list = None
+
+    def __init__(self, *a, **k):
+        pass
+
+    def get(self, endpoint, params, response_type="JSON"):
+        FakeClient.calls.append((endpoint, dict(params)))
+        if endpoint == "/DRF/lawSearch.do":
+            rows = FakeClient.search_rows if FakeClient.search_rows is not None else [
+                {"현행연혁코드": "현행", "법령일련번호": "5001", "법령명한글": "가나법", "법령구분명": "법률",
+                 "법령ID": "100001", "시행일자": "20261210", "공포일자": "20260609", "공포번호": "1",
+                 "제개정구분명": "일부개정", "법령약칭명": ""}]
+            q = (params.get("query") or "").replace(" ", "")
+            rows = [r for r in rows if not q or q in r["법령명한글"].replace(" ", "")]
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+                {"LawSearch": {"target": "eflaw", "totalCnt": str(len(rows)), "page": 1, "law": rows}}, ensure_ascii=False)}
+        d = FakeClient.doc
+        if isinstance(d, dict) and d.get("status") == "error":
+            return d
+        raw = d if isinstance(d, str) else json.dumps(d, ensure_ascii=False)
+        return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": raw}
+
+
+@pytest.fixture
+def tool(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", FakeClient)
+    monkeypatch.setenv("OC", "test")
+    FakeClient.calls = []
+    FakeClient.doc = _basic()
+    FakeClient.search_rows = None
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    server = server_mod.create_server()
+    yield lambda **kw: server._tool_manager.get_tool("law_hierarchy").fn(**kw)
+    get_cache().invalidate()
+
+
+def _levels(out):
+    return {t["level"]: t for t in out["tree"]}
+
+
+def test_basic_tree_statement_and_two_calls(tool):
+    out = tool(law_name="가나법")
+    assert out["status"] == "ok"
+    assert out["statement"] == "가나법(법률): 시행령 1, 시행규칙 1, 행정규칙 4(훈령 1·예규 2·고시 1)"
+    assert out["law"] == {"law_name": "가나법", "law_id": "100001", "mst": "5001", "law_type": "법률", "effective_date": "20261210"}
+    lv = _levels(out)
+    assert list(lv) == ["시행령", "시행령/시행규칙", "시행령/시행규칙/행정규칙/훈령", "행정규칙/예규", "행정규칙/고시"]
+    assert lv["시행령"]["items"][0]["parent"] == "가나법" and lv["시행령"]["items"][0]["kind"] == "대통령령"
+    assert lv["시행령/시행규칙"]["items"][0]["parent"] == "가나법 시행령"
+    ex = lv["행정규칙/예규"]
+    assert ex["total"] == 2 and [i["admrul_seq"] for i in ex["items"]] == ["2100000000021", "2100000000022"]
+    assert ex["items"][0]["url"] == "https://www.law.go.kr/admRulInfoP.do?admRulSeq=2100000000021"
+    assert out["source_url"] == "https://www.law.go.kr/lsStmdInfoP.do?lsiSeq=5001"
+    assert out["related_laws"] == [] and "truncation" not in out and "warnings" not in out
+    ups = [c for c in FakeClient.calls]
+    assert len(ups) == 2 and ups[1][1]["target"] == "lsStmd" and ups[1][1]["ID"] == "100001"
+
+
+def test_id_and_mst_are_single_call(tool):
+    out = tool(law_id=100001)
+    assert out["status"] == "ok" and len(FakeClient.calls) == 1 and FakeClient.calls[0][1]["ID"] == "100001"
+    FakeClient.calls = []
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(mst="5001", law_id="100001")
+    assert len(FakeClient.calls) == 1 and FakeClient.calls[0][1]["MST"] == "5001" and "ID" not in FakeClient.calls[0][1]
+    assert any("conflicting_identifiers" in w for w in out["warnings"])
+
+
+def test_requires_an_identifier(tool):
+    out = tool()
+    assert out["status"] == "error" and out["error_code"] == "VALIDATION_ERROR" and not FakeClient.calls
+
+
+def test_dict_and_list_children_equivalent():
+    one = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+                                                      "시행령": {"기본정보": _law("가 시행령", "2", "2", "대통령령")}}})
+    many = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+                                                       "시행령": [{"기본정보": _law("가 시행령", "2", "2", "대통령령")},
+                                                                {"기본정보": _law("나 시행령", "3", "3", "대통령령")}]}})
+    a, b = lh.parse(one), lh.parse(many)
+    assert [i["id"] for i in a["levels"]["시행령"]] == ["2"]
+    assert [i["id"] for i in b["levels"]["시행령"]] == ["2", "3"]
+
+
+def test_empty_related_and_empty_tree(tool):
+    FakeClient.doc = _doc(_law("고립법", "9", "90", "법률"), "", "")
+    out = tool(law_id="9")
+    assert out["status"] == "ok" and out["tree"] == [] and out["related_laws"] == []
+    assert out["statement"] == "고립법(법률): 하위 법령 없음" and "note" in out
+
+
+def test_related_laws_dict_and_list(tool):
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), "", {"conlaw": _law("관련법", "7", "70", "법률")})
+    assert [r["name"] for r in tool(law_id="1")["related_laws"]] == ["관련법"]
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), "", {"conlaw": [_law("관련법", "7", "70"), _law("관련법2", "8", "80")]})
+    out = tool(law_id="1")
+    assert [r["id"] for r in out["related_laws"]] == ["7", "8"] and out["related_laws"][0]["url"].endswith("lsiSeq=70")
+
+
+def test_truncation_reports_omitted(tool):
+    rules = [_adm(f"고시 {i}", str(i), str(2100000000000 + i), "고시") for i in range(75)]
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+                                                                "행정규칙": {"고시": rules, "훈령": [_adm("훈", "900", "9000", "훈령")]}}})
+    out = tool(law_id="1", max_items=20)
+    lv = _levels(out)
+    assert lv["행정규칙/고시"]["total"] == 75 and len(lv["행정규칙/고시"]["items"]) == 20
+    assert lv["행정규칙/고시"]["omitted"] == 55 and lv["행정규칙/고시"]["truncated"] is True
+    assert "truncated" not in lv["행정규칙/훈령"]
+    assert out["truncation"] == {"max_items": 20, "levels": [
+        {"level": "행정규칙/고시", "total": 75, "shown": 20, "omitted": 55}]}
+    assert out["statement"] == "가(법률): 행정규칙 76(훈령 1·고시 75)"
+    assert any(w.startswith("truncated:") for w in out["warnings"])
+    # the default cap is applied without max_items
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    out = tool(law_id="1")
+    assert len(_levels(out)["행정규칙/고시"]["items"]) == lh.DEFAULT_MAX_ITEMS
+
+
+def test_ordinances_and_unknown_slot_kind(tool):
+    FakeClient.doc = _doc(_law("가", "1", "1", "법률"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+        "자치법규": {"조례": [_ord("가 조례", "o1", "3001"), _ord("나 조례", "o2", "3002")], "규칙": _ord("가 규칙", "o3", "3003")},
+        "행정규칙": {"기타": _adm("기타 규정", "5", "6005", "기타")}}})
+    out = tool(law_id="1")
+    assert out["statement"] == "가(법률): 행정규칙 1(기타 1), 자치법규 3(조례 2·규칙 1)"
+    lv = _levels(out)
+    assert lv["자치법규/조례"]["items"][0]["ordin_seq"] == "3001"
+    assert lv["자치법규/규칙"]["items"][0]["url"] == "https://www.law.go.kr/ordinInfoP.do?ordinSeq=3003"
+
+
+def test_시행령_input_marks_queried_and_top_law(tool):
+    root = _law("가나법 시행령", "100002", "5002", "대통령령")
+    doc = _basic()
+    doc["법령체계도"]["기본정보"] = root
+    FakeClient.doc = doc
+    out = tool(law_id="100002")
+    assert out["law"]["law_type"] == "대통령령"
+    assert out["statement"].startswith("가나법 시행령(대통령령), 체계 최상위 가나법: ")
+    assert out["system_top_law"]["id"] == "100001"
+    assert _levels(out)["시행령"]["items"][0]["queried"] is True
+    assert any(w.startswith("not_top_of_system") for w in out["warnings"])
+
+
+def test_role_comes_from_law_kind_not_slot():
+    # a 시행령 given as input: upstream puts its 시행규칙 under the "시행령" slot
+    doc = _doc(_law("가 시행령", "2", "2", "대통령령"), {"법률": {"기본정보": _law("가", "1", "1", "법률"),
+        "시행령": {"기본정보": _law("가 시행령", "2", "2", "대통령령"),
+                 "시행령": {"기본정보": _law("가 시행규칙", "3", "3", "법무부령")}}}})
+    p = lh.parse(doc)
+    assert [i["id"] for i in p["levels"]["시행령/시행규칙"]] == ["3"]
+
+
+def test_oc_link_never_copied(tool):
+    out = tool(law_name="가나법")
+    text = json.dumps(out, ensure_ascii=False)
+    assert "OC=" not in text and "test&target" not in text and "/DRF/" not in text and "본문상세링크" not in text
+    assert all(i["url"].startswith("https://www.law.go.kr/") for t in out["tree"] for i in t["items"])
+
+
+def test_upstream_error_passes_through(tool):
+    FakeClient.doc = {"status": "error", "error_code": "UPSTREAM_ERROR", "message": "boom"}
+    out = tool(law_id="1")
+    assert out["status"] == "error" and out["error_code"] == "UPSTREAM_ERROR"
+
+
+@pytest.mark.parametrize("body", ["", "not json", json.dumps({"법령체계도": {"기본정보": {"법령일련번호": "0", "법령ID": "", "법령명": "",
+                                                                                "시행일자": "null"}, "관련법령": "", "상하위법": ""}}),
+                                  json.dumps({"other": 1})])
+def test_empty_or_blank_hierarchy_is_structured_not_found(tool, body):
+    FakeClient.doc = body
+    out = tool(mst="1")
+    assert out["status"] == "error" and out["error_code"] == "NOT_FOUND"
+
+
+def test_unknown_name_is_law_not_found(tool):
+    out = tool(law_name="없는법")
+    assert out["status"] == "error" and out.get("reason") == "LAW_NOT_FOUND"
+    assert all(c[1].get("target") != "lsStmd" for c in FakeClient.calls)
+
+
+def test_policy_registered():
+    from lexlink.tool_policy import TOOL_POLICIES
+    p = TOOL_POLICIES["law_hierarchy"]
+    assert p["category"] == "law" and p["upstream_calls"] <= 3

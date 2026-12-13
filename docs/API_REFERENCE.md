@@ -136,6 +136,7 @@
 | `law_amendment_summary` | law_name | date_from=20100101, date_to, type=JSON, date_basis=announced |
 | `article_amendment_diff` | mst_old, mst_new, article | article_branch=0, type=JSON |
 | `law_info` | law_name 또는 id 또는 mst | reason_offset=0, reason_max_chars=3000 |
+| `law_hierarchy` | law_name 또는 law_id 또는 mst | max_items=30 |
 | `upcoming_changes` | 공포됐으나 아직 시행되지 않은 개정(`시행일자` > 오늘(Asia/Seoul), 시행일 빠른 순), **개정본(MST)당 한 항목**. `law_amendment_summary`와 같은 이력 조회(eflaw, 법령ID 필터, nw=1,2,3)에서 고른다. 항목: `mst`, `effective_dates`(오늘 이후 시행일자 전부; 단계 시행이면 여러 개), `effective_date`(가장 빠른 것), `date`(공포일), `announcement_no`, `type`, `days_until_effective`. 이미 현행인 MST에 이후 단계가 남았으면 `partially_in_force: true`와 `already_effective_dates`. `total_upcoming`은 개정본 수. `article`을 주면 각 개정본을 **공포일자·공포번호 기준 바로 앞 개정본**과 `article_amendment_diff` 로직으로 비교해 `article_diff {has_changes, summary, changes(최대 20줄, 줄당 400자), old_text/new_text(버전당 2500자, 전체 12000자; `*_chars`는 원래 길이, `truncated`/`note`)}`를 붙인다. 최대 3개 개정본만 비교하고 나머지는 `note`. 공포일·번호가 같거나 시행일 순서가 공포 순서와 어긋나면 `article_diff.skipped`(`ambiguous_promulgation_order`/`inconsistent_order`). 이름이 정확히(또는 약칭으로) 일치하지 않으면 다른 법령 대신 `VALIDATION_ERROR` + `reason: LAW_NOT_FOUND`(약칭이면 `warnings: resolved_name_differs`). 한계: 법령 단위 시행일자만 쓴다. 부칙이 조문별 시행일을 따로 정한 경우는 계산하지 않으니 `law_as_of(article=...)`로 확인한다. 아직 공포되지 않은 개정안은 업스트림에 없다. 없으면 `warning: no_upcoming`. 업스트림 호출 최대 11회(이름 검색 1~2 + 이력 3쪽 + 비교 6) |
 
 ### 체인 · 운영 (Chains, ops)
@@ -157,7 +158,7 @@
 | 구분 | 도구 수 | 비고 |
 |---|---|---|
 | 업스트림 API를 그대로 감싼 도구 | 54 | 신규 11개(`oldAndNew_*`, `thdCmp_*`, `lsJoHstInf_search`, `lsHstInf_search`, `delHst_search`, `lsAbrv_search`, `licbyl_search`, `lstrm_*`) 포함. `committee_*`(위원회 12개), `cgm_expc_*`(부처 39개), `special_decc_*`(심판원 4개)는 인자로 대상을 고르는 도구 |
-| LexLink 파생 도구 | 17 | `citation_verdicts`(앱 내부 호출 전용), `prec_status`, `law_constitutional_check`, `law_as_of`, `article_citation`, `check_precedent_odds`, `legal_resolver`, `simplify_article`, `law_amendment_summary`, `article_amendment_diff`, `law_info`, `upcoming_changes`, `chain_*` 4개, `cache_stats` |
+| LexLink 파생 도구 | 18 | `citation_verdicts`(앱 내부 호출 전용), `prec_status`, `law_constitutional_check`, `law_as_of`, `article_citation`, `check_precedent_odds`, `legal_resolver`, `simplify_article`, `law_amendment_summary`, `article_amendment_diff`, `law_info`, `upcoming_changes`, `law_hierarchy`, `chain_*` 4개, `cache_stats` |
 
 업스트림 카탈로그 195종 중 이 도구들이 다루지 않는 API는 각 절에 `NOT IMPLEMENTED`로 표시했습니다.
 
@@ -237,6 +238,7 @@ for t in asyncio.run(create_server().list_tools()):
 | `chain_full_research` | AI 검색, 법령, 판례 결과 분석, 해석례, 인용을 한 번에. `legal_resolver`의 `related_precedents`와 관련성 표시(`low_relevance`), `precedent_analysis.sample`을 그대로 전달 |
 | `chain_amendment_track` | 개정 이력과 조문 비교 |
 | `chain_dispute_prep` | 판례, 행정심판례, 헌재결정례, 특별행정심판례의 검색 결과 메타데이터(사건명·사건번호·일자·일련번호·링크)만 한 번에. 판시사항·본문은 없음(`content_note`; `*_service`로 조회). 같은 판결의 중복 id는 한 번만(`duplicates_removed`), 각 행의 `title_matches_query`와 `low_relevance:` 경고로 본문 검색 결과의 무관 여부를 가늠 |
+| `law_hierarchy` | 짧은 법령 체계도(lsStmd): `statement` 한 줄, `law`, `tree`(단계 `level` 경로 예 `시행령/시행규칙/행정규칙/훈령`, 단계마다 `total`과 `items` `{name, id, mst｜admrul_seq｜ordin_seq, kind, effective_date, url, parent}`), `counts`, `related_laws`, OC 없는 `source_url`. 단계마다 `max_items`(기본 30, 최대 200)로 자르고 `truncation`·`warnings`로 알린다. 시행령을 넣으면 `system_top_law`와 `queried`로 표시한다. 조문별 위임은 없다(그건 `chain_law_system`). 업스트림 호출: law_name 2회(이름 검색 1 + lsStmd 1), law_id·mst 1회 |
 | `chain_law_system` | 법령 체계: 위임 트리, `admin_rules`(`{name, id, article}`, 위임행정규칙 항목에서 추출), `linked_ordinances`(`lnkLsOrd` 기준)와 `linked_ordinances_total`. 실패는 빈 목록 대신 `warnings`. `SLIM_RESPONSE`에서 표시 건수가 줄면 `delegation_tree.note`/`truncated_notes`가 실제 표시 건수를 말함 |
 | `cache_stats` | 캐시와 resolver 통계 |
 
