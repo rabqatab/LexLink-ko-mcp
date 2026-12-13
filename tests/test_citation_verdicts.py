@@ -127,11 +127,16 @@ def test_regression_set_verdicts(tool):
 
     # 근로기준법 제52조 제1호 without 항: 제1호 exists under two 항
     assert r["s7"]["verdict"] == "ambiguous" and "unit_ambiguous" in r["s7"]["reasons"]
-    # the current 근로기준법 revision has several 시행일 but its 부칙 never names 제52조: law-level only
-    assert r["s7"]["checks"]["staged"]["law_level"] is True and r["s7"]["checks"]["staged"]["article"] is False
-    assert r["s7"]["checks"]["staged"]["scan_complete"] is True
-    assert "staged" not in r["s7"]["reasons"] and "staged_law_level_only" in r["s7"]["reasons"]
-    assert r["s7"]["checks"]["staged"]["note"] == "이 법에는 단계 시행 부칙이 있으나 이 조문은 언급되지 않음"
+    # the current 근로기준법 revision has several 시행일 and its 부칙 never names 제52조, but (#91) that is
+    # not proof: the recorded whole bodies are trimmed (no 조문), so law_as_of reads the article by JO and
+    # the later 시행일 20270610 is left uncompared within the declared call budget -> still "staged"
+    st7 = r["s7"]["checks"]["staged"]
+    assert st7["law_level"] is True and st7["article"] is False and st7["found"] is False
+    assert st7["scan_complete"] is True and st7["possible"] is True and st7["unresolved_scopes_count"] == 0
+    assert st7["effective_date_diff"]["later_dates"] == ["20270610"]
+    assert st7["effective_date_diff"]["not_compared"] == ["20270610"] and st7["diff_clear"] is False
+    assert "staged" in r["s7"]["reasons"] and "staged_law_level_only" not in r["s7"]["reasons"]
+    assert "note" not in st7
     assert len(r["s7"]["checks"]["unit"]["candidate_paragraphs"]) == 2
 
     # 근로기준법 제53조 on 2018-08-01: 부칙 sets 제53조제3항 to 2021-07-01

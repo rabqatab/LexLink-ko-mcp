@@ -886,3 +886,38 @@ def flip_back_rows(texts: list) -> list[tuple[int, str]]:
         else:
             out.append((i, "REVERTS_TO_EARLIER_WORDING"))
     return out
+
+
+def strip_amendment_tags(text: Optional[str]) -> str:
+    """Comparison form (``_norm``) without amendment tags (<개정 2026.6.10>, <신설 …>, <삭제 …>, <2026.6.10>)."""
+    t = (text or "").replace("〈", "<").replace("〉", ">")
+    return _norm(_TAG_RE.sub("", t))
+
+
+def article_diff_kind(base: Optional[str], later: Optional[str]) -> Optional[str]:
+    """How one article differs between the chosen 시행일 body and a later 시행일 body of the same MST
+    (issue #91), or None when it does not.
+
+    ``None`` text = the article is absent from that body. Whitespace never counts (``_norm``).
+    Amendment tags DO count: a tag-only difference ("tags_only") means 법제처 marked the article as
+    amended on that date, so it is reported as a change (conservative). Kinds: "appears" (absent or a
+    삭제 placeholder before, a real article later), "disappears" (absent later), "deleted" (a 삭제
+    placeholder later), "text" (wording differs without tags), "tags_only".
+    """
+    b_gone = base is None or is_deleted_article(base)
+    l_gone = later is None or is_deleted_article(later)
+    if b_gone and not l_gone:
+        return "appears"
+    if not b_gone and later is None:
+        return "disappears"
+    if not b_gone and l_gone:
+        return "deleted"
+    if base is None and later is None:
+        return None
+    if base is None or later is None:      # a 삭제 placeholder on one side, nothing on the other
+        return "disappears" if later is None else "appears"
+    if strip_amendment_tags(base) != strip_amendment_tags(later):
+        return "text"
+    if _norm(base) != _norm(later):
+        return "tags_only"
+    return None

@@ -951,15 +951,16 @@ def _judge_statute(si, d, ctx) -> dict:
     if not r.get("article"):
         return _unverif_result(reasons, "upstream_error", None, "law_as_of가 조문 본문 없이 응답했습니다.", checks)
 
-    # staged enforcement (app feedback): article-level 부칙 finding, or a law-level staged revision whose
-    # article scan is not complete. A complete scan that never names the article is law-level only.
+    # staged enforcement (app feedback; #91): "staged" unless the article is proven unaffected. Proof for a
+    # law-level staged revision = law_as_of's effective_date_diff compared the article at EVERY later 시행일
+    # of the selected MST with no change and no error, AND the 부칙 scan is complete (the diff cannot see
+    # dates without a 시행일 row, e.g. "대통령령으로 정하는 날"). Anything less stays "staged".
     staged_view = staged_checks(r)
     checks["staged"] = staged_view
-    if (staged_view["article"] or staged_view["unresolved_scopes"]
-            or (staged_view["law_level"] and not staged_view["scan_complete"])):
-        _add(reasons, "staged")
-    elif staged_view["law_level"]:
-        _add(reasons, "staged_law_level_only")
+    staged_reason_ = staged_reason(staged_view)
+    if staged_reason_:
+        _add(reasons, staged_reason_)
+    if staged_reason_ == "staged_law_level_only":
         staged_view["note"] = STAGED_LAW_LEVEL_ONLY_NOTE
 
     body = once(("body", mst, eff, jo), lambda: ctx["fetch_article_body"](mst, eff, jo))
@@ -1080,7 +1081,23 @@ def _judge_statute(si, d, ctx) -> dict:
     return complete(False)
 
 
-STAGED_LAW_LEVEL_ONLY_NOTE = "이 법에는 단계 시행 부칙이 있으나 이 조문은 언급되지 않음"
+STAGED_LAW_LEVEL_ONLY_NOTE = ("이 개정에는 시행일이 여럿이나, 이 조문을 기준일 이후의 시행일 본문 전부와 비교한 결과 "
+                              "바뀌지 않았고(이후 시행일이 없으면 비교할 날짜 없음) 부칙 검사도 이 조문을 따로 정한 "
+                              "규정을 찾지 못함")
+
+
+def staged_reason(v: dict) -> Optional[str]:
+    """"staged", "staged_law_level_only" or None for a ``staged_checks`` view (#91).
+
+    "staged": an article hit (부칙 regex or an uncomputable date), unresolved 부칙 scopes, a change found
+    by effective_date_diff, or a law-level staged revision without proof that this article is unaffected.
+    "staged_law_level_only": law-level only AND proof = a fully checked diff (every later 시행일 compared,
+    no change, no error) AND a complete 부칙 scan (the diff cannot see dates without a 시행일 row)."""
+    if v["article"] or v["unresolved_scopes"] or v["diff_changes_on"]:
+        return "staged"
+    if v["law_level"]:
+        return "staged_law_level_only" if (v["diff_clear"] and v["scan_complete"]) else "staged"
+    return None
 
 
 def staged_checks(r: dict) -> dict:
@@ -1088,15 +1105,34 @@ def staged_checks(r: dict) -> dict:
     date), law_level (the selected revision has several 시행일: mst_effective_dates, NOT
     partial_effect.possible, which law_as_of also sets on an article hit), scan_complete (law_as_of's
     partial_effect.article_scan.scan_complete, the single source; false when absent or when SLIM cut
-    the match list)."""
+    the match list).
+
+    Machine-readable fields (#91, always present): possible (partial_effect.possible), found
+    (article_scan.article_staged_enforcement_found), scan_complete, unresolved_scopes_count,
+    effective_date_diff (law_as_of's field passed through, None when absent), diff_changes_on and diff_clear
+    (the diff is checked, every later 시행일 was compared, no change and no error)."""
     pe = r.get("partial_effect") or {}
     scan = pe.get("article_scan") or {}
     date_unresolved = r.get("reason") == "ARTICLE_STAGED_DATE_UNRESOLVED"
     truncated = any(str(f).startswith("partial_effect.article_scan.") for f in (r.get("truncated_fields") or []))
+    diff = pe.get("effective_date_diff")
+    diff = diff if isinstance(diff, dict) else None
+    changes_on = list((diff or {}).get("changes_on") or [])
+    diff_clear = bool(
+        diff is not None and diff.get("checked") is True and not changes_on and not diff.get("errors")
+        and not diff.get("not_compared")
+        and set(diff.get("compared_dates") or []) == set(diff.get("later_dates") or []))
+    unresolved = scan.get("unresolved_scopes") or []
     return {
+        "possible": bool(pe.get("possible")),
+        "found": bool(scan.get("article_staged_enforcement_found")),
+        "unresolved_scopes_count": len(unresolved),
+        "effective_date_diff": diff,
+        "diff_changes_on": changes_on,
+        "diff_clear": diff_clear,
         "article": bool(scan.get("article_staged_enforcement_found") or date_unresolved),
         "law_level": len(pe.get("mst_effective_dates") or []) > 1,
-        "unresolved_scopes": scan.get("unresolved_scopes") or [],
+        "unresolved_scopes": unresolved,
         "scan_complete": (not truncated) and scan.get("scan_complete") is True,
         "date_unresolved": date_unresolved,
         "mst_effective_dates": pe.get("mst_effective_dates") or [],

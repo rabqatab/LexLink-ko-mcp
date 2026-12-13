@@ -877,6 +877,7 @@ def run_search(
     client_holder: list = []
 
     def fetch(params: dict) -> dict:
+        upstream_count.count_logical_call()   # cache hits included (#91 per-call budget)
         cached = cache.get(target, params)
         if cached is not None:
             return cached
@@ -1121,6 +1122,7 @@ def run_service(
 
     # The cache always holds the FULL upstream response; brief/summary/pages are derived from a copy.
     cache = get_cache()
+    upstream_count.count_logical_call()   # cache hits included (#91 per-call budget)
     cached_full = cache.get(target, upstream_params)
     if cached_full is None:
         client = get_client()
