@@ -58,26 +58,63 @@ def _prep(text: str) -> str:
     return _mask_quoted_laws(_AMEND_TAG_RE.sub(" ", text))
 
 
-def find_refs(text: Any, article: int, branch: int = 0) -> list[str]:
-    """References to 제``article``조[의``branch``] inside ``text`` (this law only)."""
+def _role(masked: str, start: int) -> str:
+    """How a reference stands in its sentence: "direct" (the duty or act the clause punishes), or, inside a
+    parenthesis, "applied_mutatis_mutandis" (…준용되는 경우를 포함한다), "exception" (…제외한다) or "descriptor"
+    (a parenthesis that describes the person or act)."""
+    i, depth = start - 1, 0
+    while i >= 0:
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                break
+            depth -= 1
+        i -= 1
+    if i < 0:
+        return "direct"
+    j, depth = start, 0
+    while j < len(masked):
+        if masked[j] == "(":
+            depth += 1
+        elif masked[j] == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        j += 1
+    group = masked[i:j + 1]
+    if "준용" in group:
+        return "applied_mutatis_mutandis"
+    return "exception" if "제외" in group else "descriptor"
+
+
+def find_refs_detailed(text: Any, article: int, branch: int = 0) -> list[dict]:
+    """[{ref, role}] for the references to 제``article``조[의``branch``] inside ``text`` (this law only)."""
     if not isinstance(text, str) or not text:
         return []
+    masked = _prep(text)
     out = []
-    for r in _iter_refs(_prep(text)):
+    for r in _iter_refs(masked):
         if not r["other_law"] and r["lo"] <= (article, branch) <= r["hi"]:
-            out.append(re.sub(r"\s+", " ", r["ref"]).strip())
+            out.append({"ref": re.sub(r"\s+", " ", r["ref"]).strip(), "role": _role(masked, r["start"])})
     return out
+
+
+def find_refs(text: Any, article: int, branch: int = 0) -> list[str]:
+    """References to 제``article``조[의``branch``] inside ``text`` (this law only)."""
+    return [d["ref"] for d in find_refs_detailed(text, article, branch)]
 
 
 _LAW_WORD_RE = re.compile(r"(이\s*법|이\s*영|시행령|시행규칙|규칙|법|영)\s*$")
 _CONNECTOR_RE = re.compile(r"\s*(?:,|ㆍ|·|및|또는|과|와|이나|나)?\s*")
 
 
-def find_law_refs(text: Any, article: int, branch: int = 0) -> list[str]:
-    """Like ``find_refs`` for a 시행령 별표 cell: only references to the 법 ("법 제14조", "법 제14조 또는
+def find_law_refs_detailed(text: Any, article: int, branch: int = 0) -> list[dict]:
+    """[{ref, role}] for a 시행령 별표 cell: only references to the 법 ("법 제14조", "법 제14조 또는
     제39조", "법 제23조제2항ㆍ제24조제3항ㆍ제29조") count, never "영 제14조" or a bare number. A reference
     inside parentheses ("(법 제26조제8항에 따라 준용되는 경우를 포함한다)") needs its own 법 and does not change
-    the law of the list around it."""
+    the law of the list around it. Spaces do not matter ("제25조의 2" reads as 제25조의2)."""
     if not isinstance(text, str) or not text:
         return []
     masked = _prep(text)
@@ -107,20 +144,31 @@ def find_law_refs(text: Any, article: int, branch: int = 0) -> list[str]:
                 outer = None
             who = outer
         if who == "법" and r["lo"] <= (article, branch) <= r["hi"]:
-            out.append(re.sub(r"\s+", " ", r["ref"]).strip())
+            out.append({"ref": re.sub(r"\s+", " ", r["ref"]).strip(), "role": _role(masked, r["start"])})
     return out
+
+
+def find_law_refs(text: Any, article: int, branch: int = 0) -> list[str]:
+    return [d["ref"] for d in find_law_refs_detailed(text, article, branch)]
 
 
 # ---------------------------------------------------------------------------
 # penalty kinds
 # ---------------------------------------------------------------------------
 
-_KINDS = ("징역", "금고", "벌금", "과태료", "과료", "구류")
+_KINDS = ("징역", "금고", "자격정지", "벌금", "과태료", "과료", "구류")
+_KIND_ALT = "징역|금고|자격정지|벌금|과태료|과료|구류"
 _AMOUNT = r"\d[\d,]*(?:\s*[억천백만]\s*\d*)*\s*원"
 _MAX_RE = re.compile(
     r"(?P<max>\d[\d,]*\s*년|" + _AMOUNT + r")\s*(?:이하의|이하로)\s*"
-    r"(?P<kind>징역|금고|벌금|과태료|과료|구류)(?P<also>\s*(?:또는|이나|,)\s*(?:징역|금고))?")
-_KIND_RE = re.compile("|".join(_KINDS))
+    r"(?P<kind>" + _KIND_ALT + r")(?P<also>\s*(?:또는|이나|,)\s*(?:징역|금고))?")
+# "5년 이상의 징역", "3년 이상 10년 이하의 징역", "무기 또는 5년 이상의 징역", "유기징역"
+_MIN_RE = re.compile(r"(?P<min>\d+\s*년)\s*이상(?:의|\s*\d+\s*년\s*이하의)\s*(?:유기\s*)?(?P<kind>징역|금고|자격정지)")
+_KIND_RE = re.compile("(?:" + _KIND_ALT + ")(?!형)")
+# a clause only imposes a sanction when it says so: "…에 처한다" or "과태료를 부과한다" (not "부과ㆍ징수",
+# "부과할 수 없다", "과태료 재판")
+_SANCTION_RE = re.compile(r"에\s*처(?:한다|함)|(?:과태료|과료)(?:를|을)\s*부과(?:한다|함)")
+_LIFE_RE = re.compile(r"(?<![가-힣])무기(?:\s*또는|\s*,|\s*징역|\s*금고)")
 
 
 def parse_amount_won(text: str) -> Optional[int]:
@@ -162,31 +210,49 @@ def parse_amount_won(text: str) -> Optional[int]:
     return total or None
 
 
+def penalty_flags(text: Any) -> dict:
+    """{life_imprisonment, concurrent} of a clause: 무기(징역·금고) is named; 병과 is mentioned."""
+    t = _prep(text) if isinstance(text, str) else ""
+    return {"life_imprisonment": bool(_LIFE_RE.search(t)), "concurrent": "병과" in t}
+
+
 def parse_penalty_kinds(text: Any) -> list[dict]:
-    """[{kind, max_text, max_value, unit}] found in ``text``; a kind named without a maximum
-    ("징역에 처한다", "무기 또는 5년 이상의 징역") has max_text None. Fixed kind order."""
+    """[{kind, max_text, max_value, unit, min_text, min_value}] of the sanction the text imposes, [] when it only
+    mentions a penalty kind ("과태료를 부과할 수 없다", "과태료 부과ㆍ징수", "벌금형과 병과"). A kind named
+    without a maximum ("징역에 처한다", "무기 또는 5년 이상의 징역") has max_text None. Fixed kind order."""
     if not isinstance(text, str) or not text:
         return []
     t = _prep(text)
     found: dict[str, dict] = {}
     spans = []
+
+    def new(kind: str) -> dict:
+        return found.setdefault(kind, {"kind": kind, "max_text": None, "max_value": None, "unit": None,
+                                       "min_text": None, "min_value": None})
+
     for m in _MAX_RE.finditer(t):
         spans.append(m.span())
         also = m.group("also") or ""
-        kinds = {m.group("kind")} | {k for k in ("징역", "금고") if k in also}
         mx = m.group("max")
         if mx.rstrip().endswith("년"):
             value, unit = int(re.sub(r"\D", "", mx)), "년"
         else:
             value, unit = parse_amount_won(mx), "원"
-        for kind in kinds:
-            if kind not in found or not found[kind]["max_text"]:
-                found[kind] = {"kind": kind, "max_text": re.sub(r"\s+", "", mx) + " 이하",
-                               "max_value": value, "unit": unit}
-    for m in _KIND_RE.finditer(t):
-        if any(a <= m.start() < b for a, b in spans):
-            continue
-        found.setdefault(m.group(0), {"kind": m.group(0), "max_text": None, "max_value": None, "unit": None})
+        for kind in {m.group("kind")} | {k for k in ("징역", "금고") if k in also}:
+            d = new(kind)
+            if not d["max_text"]:
+                d.update(max_text=re.sub(r"\s+", "", mx) + " 이하", max_value=value, unit=unit)
+    for m in _MIN_RE.finditer(t):
+        spans.append(m.span())
+        d = new(m.group("kind"))
+        d.update(min_text=re.sub(r"\s+", "", m.group("min")) + " 이상", min_value=int(re.sub(r"\D", "", m.group("min"))))
+        d["unit"] = d["unit"] or "년"
+    if _SANCTION_RE.search(t):
+        for m in _KIND_RE.finditer(t):
+            if not any(a <= m.start() < b for a, b in spans):
+                new(m.group(0))
+    elif not found:
+        return []
     order = {k: i for i, k in enumerate(_KINDS)}
     return sorted(found.values(), key=lambda d: order[d["kind"]])
 
@@ -319,17 +385,18 @@ def _clauses(u: dict, body: str) -> list[dict]:
     return res
 
 
-def _hit_kinds(clause: dict) -> list[dict]:
-    """Penalty kinds that apply to a clause: its own wording, else (for an 호) the 항 above it, else the article's
-    own line. A 항 without a penalty of its own (a 고발·소추 condition, a 준용) carries none."""
+def _hit_kinds(clause: dict) -> tuple[list[dict], str]:
+    """(penalty kinds, the text they were read from): the clause's own wording, else (for an 호) the 항 above it,
+    else the article's own line. A 항 without a sanction of its own (a 고발·소추 condition, 부과ㆍ징수, a
+    준용) carries none."""
     texts = [clause["text"]]
     if clause.get("is_item"):
         texts += [clause.get("header"), clause.get("article_header")]
     for text in texts:
         kinds = parse_penalty_kinds(text)
         if kinds:
-            return kinds
-    return []
+            return kinds, text
+    return [], ""
 
 
 def joint_liability(articles: list[dict], penal_number: int, penal_branch: int) -> dict:
@@ -349,36 +416,67 @@ def joint_liability(articles: list[dict], penal_number: int, penal_branch: int) 
             "note": f"{arts[0]['label']}({arts[0]['title']})가 있으나 조문 번호 없이 정해져 있어 이 조문에 적용되는지 확인이 필요합니다."}
 
 
+_NOT_A_SANCTION_TITLE_RE = re.compile(r"재판|부과[ㆍ·]?징수|특례|면제|감면|징수")
+CLAUSE_TEXT_MAX = 800
+_ROLE_ORDER = {"direct": 0, "applied_mutatis_mutandis": 1, "descriptor": 2, "exception": 3}
+
+
+def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, arts: list[dict], via: Optional[str] = None) -> dict:
+    role = min((r["role"] for r in refs), key=lambda x: _ROLE_ORDER[x])
+    is_fine = any(k["kind"] == "과태료" for k in kinds)
+    text = cl["text"]
+    hit = {
+        "article": art["label"], "article_title": art["title"],
+        "paragraph": cl["paragraph"], "item": cl["item"],
+        "penalty_kinds": kinds, "is_fine": is_fine, **penalty_flags(src),
+        "reference": ", ".join(dict.fromkeys(r["ref"] for r in refs)),
+        "reference_role": role,
+        "clause_text": text if len(text) <= CLAUSE_TEXT_MAX else text[:CLAUSE_TEXT_MAX] + "…",
+        "scope": art["scope"],
+    }
+    if len(text) > CLAUSE_TEXT_MAX:
+        hit["clause_text_truncated"] = True
+    header = via or cl.get("header")
+    if header and header != text:
+        hit["clause_header"] = header if len(header) <= CLAUSE_TEXT_MAX else header[:CLAUSE_TEXT_MAX] + "…"
+    if via:
+        hit["via_paragraph"] = True    # the 항 names the article, the sanction is in this 호
+    if not is_fine:
+        hit["joint_liability"] = joint_liability(arts, art["number"], art["branch"])
+    return hit
+
+
 def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
     """{penalties, scanned, chapter_found, warnings}: one dict per clause of the law's 벌칙 provisions that
-    points at the article and carries a penalty kind."""
+    points at the article and imposes a sanction. A 항 that names the article while the sanctions sit in its
+    호 ("…한 경우 다음 각 호에 따른다") yields those 호, each with its own kinds."""
     arts = penal_articles(data)
     warnings: list[str] = []
     penalties = []
     for art in arts:
         if "양벌" in art["title"] or (art["number"], art["branch"]) == (article, branch):
             continue   # the 양벌 article is reported through joint_liability
+        if _NOT_A_SANCTION_TITLE_RE.search(art["title"]):
+            continue   # 부과ㆍ징수, 재판, 특례 ...: procedure and exceptions, not a sanction
+        seen = set()
         for cl in art["units"]:
-            refs = find_refs(cl["text"], article, branch)
+            refs = find_refs_detailed(cl["text"], article, branch)
             if not refs:
                 continue
-            kinds = _hit_kinds(cl)
-            if not kinds:
-                continue   # a pointer that is not a penalty (고발, 준용 ...)
-            is_fine = any(k["kind"] == "과태료" for k in kinds)
-            hit = {
-                "article": art["label"], "article_title": art["title"],
-                "paragraph": cl["paragraph"], "item": cl["item"],
-                "penalty_kinds": kinds, "is_fine": is_fine,
-                "reference": ", ".join(dict.fromkeys(refs)),
-                "clause_text": cl["text"],
-                "scope": art["scope"],
-            }
-            if cl.get("header") and cl["header"] != cl["text"]:
-                hit["clause_header"] = cl["header"]
-            if not is_fine:
-                hit["joint_liability"] = joint_liability(arts, art["number"], art["branch"])
-            penalties.append(hit)
+            kinds, src = _hit_kinds(cl)
+            if kinds:
+                key = (cl["paragraph"], cl["item"])
+                if key not in seen:
+                    seen.add(key)
+                    penalties.append(_hit(art, cl, refs, kinds, src, arts))
+            elif not cl.get("is_item"):
+                for it in art["units"]:
+                    if it.get("is_item") and it["paragraph"] == cl["paragraph"] and it.get("header") == cl["text"]:
+                        ik = parse_penalty_kinds(it["text"])
+                        key = (it["paragraph"], it["item"])
+                        if ik and key not in seen:
+                            seen.add(key)
+                            penalties.append(_hit(art, it, refs, ik, it["text"], arts, via=cl["text"]))
     chapter_found = any(a["scope"] == "chapter" for a in arts)
     if not chapter_found:
         warnings.append("제목에 '벌칙'이 든 장·절을 찾지 못해 제목에 벌칙·과태료 등이 든 조문만 살폈습니다.")
@@ -391,8 +489,9 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
 # ---------------------------------------------------------------------------
 
 _BOX = "┌┬┐│├┼┤└┴┘─"
-_TOP_RE = re.compile(r"^\s*(?:[가-힣]|\d{1,2})\.\s")
+_TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2})\.\s")
 _SUB_RE = re.compile(r"^\s*(?:\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))\s")
+_BASIS_START_RE = re.compile(r"^(?:이\s*법|이\s*영|법|영|시행령|시행규칙)(?:\s|제)")
 
 
 def byeolpyo_units(data: dict) -> list[dict]:
@@ -414,6 +513,8 @@ def byeolpyo_text(unit: dict) -> str:
 
 def byeolpyo_label(unit: dict) -> str:
     no, br = _int(unit.get("별표번호")), _int(unit.get("별표가지번호"))
+    if not no and not br:      # upstream sometimes sends 0000: name it by its title
+        return "별표(" + _text(unit.get("별표제목"))[:30] + ")"
     return f"별표 {no}" + (f"의{br}" if br else "")
 
 
@@ -454,15 +555,30 @@ _WORD_END = "는은을를에의며,)"
 
 
 def _join(pieces: list[str]) -> str:
-    """Join the wrapped lines of one cell. The wrap can fall inside a word or at a space and the table does not
-    say which, so a space is put back only after a particle-like ending (는 은 을 를 에 의 며 , )); the text is for
-    reading, matching ignores spaces."""
+    """Join the wrapped lines of one cell for reading. The wrap can fall inside a word or at a space and the table
+    does not say which, so a space is put back only after a particle-like ending (는 은 을 를 에 의 며 , )) and never
+    before a digit or 조·항·호 (제25조의|2 stays 제25조의2). Not the published wording: matching uses the pieces
+    with all spaces removed."""
     out = ""
-    for i, t in enumerate(pieces):
-        if i and out and out[-1] in _WORD_END:
+    for t in pieces:
+        if out and out[-1] in _WORD_END and not re.match(r"[\d조항호목]", t):
             out += " "
         out += t
     return out
+
+
+def _depth(label: str) -> int:
+    if re.match(r"\d+\)", label):
+        return 1
+    if re.match(r"[가-힣]\)", label):
+        return 2
+    if label.startswith("("):
+        return 3
+    return 1       # "가." under a numbered row
+
+
+def _kind_of(label: str) -> str:
+    return "digit" if label[:1].isdigit() else "hangul"
 
 
 def parse_fine_table(lines: list[str]) -> Optional[dict]:
@@ -510,21 +626,39 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         return None
     if top_n is not None and not (vi == 0 and bi == 1 and amt == list(range(2, n)) and top_n == 3):
         return None
-    um = re.search(r"단위\s*:\s*([^)\s]+)", group + " " + " ".join(labels))
-
-    def piece(raw: str) -> str:
-        return raw.strip()
+    um = re.search(r"[(（]\s*(?:단위\s*[:：]?\s*)?([가-힣]*원)\s*[)）]|단위\s*[:：]\s*([^)\s]+)", group + " " + " ".join(labels))
+    unit = (um.group(1) or um.group(2)) if um else None
 
     rows: list[dict] = []
     parent: Optional[dict] = None
     sub: Optional[dict] = None
     need_new = True
     later_sep = False
+    top_kind: Optional[str] = None
+    basis_to: Optional[dict] = None
 
     def add_amounts(tgt: dict, c: list[str]) -> None:
         for i in amt:
             if c[i].strip():
                 tgt["amounts"][labels[i]] = tgt["amounts"].get(labels[i], "") + c[i].strip()
+
+    def add_basis(piece: str, starts_sub: bool) -> None:
+        """The 근거 cell wraps like any other: its pieces join the parent until a piece that opens with 법/영 while a
+        하위 행 is open (that sub-row's own 근거); a continuation such as "의2" on a 하위 행's first line is the
+        parent's."""
+        nonlocal basis_to
+        piece = piece.strip()
+        if not piece:
+            return
+        if sub is not None and _BASIS_START_RE.match(piece):
+            if "basis" in sub and basis_to is sub:
+                sub["basis"] += piece
+            else:
+                sub["basis"] = piece
+            basis_to = sub
+            return
+        tgt = basis_to if basis_to is not None else parent
+        tgt["basis"] = tgt.get("basis", "") + piece
 
     for idx, (s, c) in enumerate(drows):
         if c is None:
@@ -537,69 +671,106 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         if len(c) != n:   # merged amount cell: the one amount applies to every 차수 column
             c = c[:2] + [c[2]] * (n - 2)
         v = c[vi].strip()
-        if v and _SUB_RE.match(v) and parent is not None:
-            m = re.match(r"^\s*(\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v)
-            sub = {"label": m.group(1), "_p": [piece(c[vi])], "amounts": {}}
+        is_top = bool(v and _TOP_RE.match(v))
+        lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2})\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
+        label = lab.group(1) if lab else None
+        # a "가." under a numbered row is that row's sub-row, not a new top-level row
+        as_sub = parent is not None and top_kind is not None and is_top and _kind_of(label) != top_kind
+        if parent is not None and v and (_SUB_RE.match(v) or as_sub):
+            sub = {"label": label, "depth": _depth(label), "_p": [c[vi].strip()], "amounts": {}}
             parent["sub_rows"].append(sub)
             add_amounts(sub, c)
-            if bi is not None and c[bi].strip():
-                sub["basis"] = c[bi].strip()
             need_new = False
+            basis_to = parent
+            if bi is not None:
+                add_basis(c[bi], True)
             continue
-        if need_new or (v and _TOP_RE.match(v)):
+        if need_new or is_top:
             if not v:
                 return None
-            m = re.match(r"^\s*((?:[가-힣]|\d{1,2})\.)", v)
-            parent = {"label": m.group(1) if m else None, "_p": [piece(c[vi])],
-                      "basis": c[bi].strip() if bi is not None else "", "amounts": {}, "sub_rows": []}
+            parent = {"label": label, "_p": [c[vi].strip()], "basis": "", "amounts": {}, "sub_rows": []}
+            top_kind = top_kind or (_kind_of(label) if label else None)
             rows.append(parent)
-            sub, need_new = None, False
+            sub, need_new, basis_to = None, False, parent
+            if bi is not None:
+                parent["basis"] = c[bi].strip()
             add_amounts(parent, c)
             continue
         tgt = sub if sub is not None else parent       # a wrapped continuation of the open cell
         if tgt is None:
             return None
         if v:
-            tgt["_p"].append(piece(c[vi]))
-        if bi is not None and c[bi].strip():
-            if tgt is parent:
-                parent["basis"] += c[bi].strip()
-            else:
-                sub["basis"] = sub.get("basis", "") + c[bi].strip()
+            tgt["_p"].append(v)
+        if bi is not None:
+            add_basis(c[bi], False)
         add_amounts(tgt, c)
     if not rows or (not later_sep and any(r["label"] is None for r in rows)):
         return None
     for r in rows:
+        r["_raw"] = re.sub(r"\s+", "", "".join(r["_p"]))
         r["violation"] = _join(r.pop("_p"))
         for sr in r["sub_rows"]:
+            sr["_raw"] = re.sub(r"\s+", "", "".join(sr["_p"]))
             sr["violation"] = _join(sr.pop("_p"))
         if not r["sub_rows"]:
             del r["sub_rows"]
     return {"merged_amount_rows": any(len(c) == top_n for _, c in drows if c is not None and top_n and any(x.strip() for x in c)),
             "columns": {"violation": labels[vi], "basis": labels[bi] if bi is not None else None,
                         "amounts": [labels[i] for i in amt]},
-            "unit": um.group(1) if um else None, "rows": rows}
+            "unit": unit, "rows": rows}
+
+
+_BASIS_OK_RE = re.compile(r"제\d+조(?:의\d+)?(?:.*(?:[항호목]|[항호목]의\d+))?$")
+
+
+def _public(row: dict) -> dict:
+    out = {k: v for k, v in row.items() if k != "_raw"}
+    if "sub_rows" in out:
+        out["sub_rows"] = [{k: v for k, v in sr.items() if k != "_raw"} for sr in out["sub_rows"]]
+    return out
 
 
 def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
-    """{parsed, tables, parsed_tables, rows, unit, columns} for one 별표: its rows whose 위반행위 names 법 제N조.
+    """{parsed, tables, parsed_tables, rows, unit, columns, warnings} for one 별표: its rows whose 위반행위 names
+    법 제N조 (the row's own wording; when only a 하위 행 names it, that 하위 행 alone is returned under its parent).
     ``parsed`` is false unless every box table of the 별표 was read with certainty (and there is one)."""
-    tables = [parse_fine_table(t) for t in box_tables(byeolpyo_text(unit))]
+    text = byeolpyo_text(unit)
+    tables = [parse_fine_table(t) for t in box_tables(text)]
     parsed = [t for t in tables if t]
     out: dict = {"tables": len(tables), "parsed_tables": len(parsed), "rows": [], "unit": None, "columns": None,
-                 "parsed": bool(tables) and len(parsed) == len(tables)}
+                 "parsed": bool(tables) and len(parsed) == len(tables), "warnings": [],
+                 "has_remarks": bool(re.search(r"비고|일반기준", text))}
     if not out["parsed"]:
         return out
-    if not any(t["unit"] for t in parsed):
-        um = re.search(r"단위\s*[:：]\s*([^)\s]+)", byeolpyo_text(unit))
-        out["unit"] = um.group(1) if um else None
     for t in parsed:
         out["unit"] = out["unit"] or t["unit"]
         out["merged_amount_rows"] = out.get("merged_amount_rows", False) or t["merged_amount_rows"]
+    if not out["unit"]:
+        um = re.search(r"단위\s*[:：]\s*([^)\s]+)", text)
+        out["unit"] = um.group(1) if um else None
+    for t in parsed:
         out["columns"] = out["columns"] or t["columns"]
         for r in t["rows"]:
-            texts = [r["violation"]] + [s["violation"] for s in r.get("sub_rows", [])]
-            refs = [x for tx in texts for x in find_law_refs(tx, article, branch)]
-            if refs:
-                out["rows"].append({**r, "matched_reference": refs[0]})
+            hits = find_law_refs_detailed(r["_raw"], article, branch)
+            row = None
+            if hits:
+                row = _public(r)
+            else:
+                subs = [sr for sr in r.get("sub_rows", []) if find_law_refs_detailed(sr["_raw"], article, branch)]
+                if subs:
+                    hits = [h for sr in subs for h in find_law_refs_detailed(sr["_raw"], article, branch)]
+                    row = _public({**{k: v for k, v in r.items() if k != "sub_rows"}, "sub_rows": subs, "matched_in": "sub_row"})
+            if row is None:
+                continue
+            row["matched_reference"] = hits[0]["ref"]
+            row["reference_role"] = min((h["role"] for h in hits), key=lambda x: _ROLE_ORDER[x])
+            has_amount = bool(row["amounts"]) or any(sr["amounts"] for sr in row.get("sub_rows", []))
+            if not has_amount:
+                row["amounts_missing"] = True
+                out["warnings"].append(f"{(r['label'] or '')} 행에 읽은 금액이 없습니다(표 구조가 달라 읽지 못했을 수 있음).")
+            if not _BASIS_OK_RE.search(re.sub(r"\s+", "", row.get("basis", ""))):
+                row["basis_check"] = True
+                out["warnings"].append(f"{(r['label'] or '')} 행의 근거 법조문('{row.get('basis', '')}')을 확실하게 읽지 못했습니다.")
+            out["rows"].append(row)
+    out["rows"].sort(key=lambda r: _ROLE_ORDER[r["reference_role"]])
     return out

@@ -4705,7 +4705,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               include_repealed: bool = False,
                               max_pages: int = HISTORY_MAX_PAGES,
                               exact_retry: bool = False, use_law_cache: bool = False,
-                              _abbrev_lookup: bool = True) -> dict:
+                              _abbrev_lookup: bool = True, lean: bool = False) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         include_repealed: also look for laws with no 현행 row (retries with nw=1,2,3 and page 2).
@@ -4767,9 +4767,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
             stages: list = [({}, "first")]
+            if lean:   # one name search, no abbreviation lookup, no candidate search (a fixed upstream cost)
+                _abbrev_lookup = False
             if include_repealed:
                 stages.append(({"nw": "1,2,3"}, "not_full"))
-            stages += [({"nw": "3"}, "always" if exact_retry else "full")]
+            if not lean:
+                stages += [({"nw": "3"}, "always" if exact_retry else "full")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3", "page": 2}, "first_full"))
             last_full = False
@@ -4850,7 +4853,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         f"(법령ID {sub.get('law_id', '')})로 해석했습니다."] + list(sub.get("name_warnings") or [])
                     return sub
             if not rows:
-                cands = closest_law_candidates(searched_rows, law_name) or _name_only_candidates(law_name, resolved_oc)
+                cands = closest_law_candidates(searched_rows, law_name) or ([] if lean else _name_only_candidates(law_name, resolved_oc))
                 hints = ["정식 법령명(예: '저작권법', '근로기준법') 또는 6자리 법령ID로 다시 시도하세요. "
                          "비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
                 if cands:
@@ -6253,6 +6256,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     # ==================== TOOL: article_penalties (#96) ====================
     PENALTIES_CALL_BUDGET = _TOOL_POLICIES["article_penalties"]["upstream_calls"]
+    PENALTIES_LIST_MAX = 20   # penalties / indirect_penalties entries
+    INDIRECT_LIST_MAX = 10    # indirect_penalties entries
+    FINE_ROWS_MAX = 20        # fine_schedule rows
 
     def _read_law_body(row: dict, resolved_oc: str) -> dict:
         """The whole eflaw body of one version row (조문 + 별표), parsed; {"error": response} on failure."""
@@ -6356,18 +6362,29 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         art_label = article_label(num, branch)
         found = ap.find_penalties(body["data"], num, branch)
         warnings.extend(found["warnings"])
-        penalties = found["penalties"]
+        all_hits = found["penalties"]
+        # the clauses that punish/impose for the article itself first; parenthetical mentions (준용, 설명, 제외) apart
+        penalties = [h for h in all_hits if h["reference_role"] == "direct"]
+        indirect = [h for h in all_hits if h["reference_role"] != "direct"]
         out: dict = {
             "status": "ok",
             "law": {"law_name": law_label, "law_id": info["law_id"], "mst": mst,
                     "effective_date": str(cur.get("시행일자", "") or "")},
             "article": art_label,
-            "penalties": penalties,
+            "penalties": penalties[:PENALTIES_LIST_MAX],
             "fine_schedule": [],
             "source_url": law_page_url(law_label, art_label),
         }
         schedule_note = ""
-        if any(p["is_fine"] for p in penalties):
+        if len(penalties) > PENALTIES_LIST_MAX:
+            out["penalties_total"] = len(penalties)
+            warnings.append(f"penalties는 {PENALTIES_LIST_MAX}/{len(penalties)}건만 싣습니다. 나머지는 법 본문에서 확인하세요.")
+        if indirect:
+            out["indirect_penalties"] = indirect[:INDIRECT_LIST_MAX]
+            out["indirect_penalties_total"] = len(indirect)
+            if len(indirect) > INDIRECT_LIST_MAX:
+                warnings.append(f"indirect_penalties는 {INDIRECT_LIST_MAX}/{len(indirect)}건만 싣습니다.")
+        if any(p["is_fine"] for p in all_hits):
             if used > PENALTIES_CALL_BUDGET - 2:
                 warnings.append("확인 필요: 호출 한도(upstream 5회) 때문에 시행령 별표를 조회하지 않았습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
                 schedule_note = " 과태료 부과기준(시행령 별표)은 조회하지 못했습니다."
@@ -6375,7 +6392,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 decree_name = f"{law_label} 시행령"
                 def _find_decree() -> dict:
                     try:
-                        return _resolve_law_versions(decree_name, resolved_oc, "JSON")
+                        return _resolve_law_versions(decree_name, resolved_oc, "JSON", lean=True)
                     except ToolValidationError:   # LAW_NOT_FOUND: the law has no 시행령 of that name
                         return {"status": "not_found"}
 
@@ -6402,24 +6419,35 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                    "byeolpyo": ap.byeolpyo_label(u), "title": str(u.get("별표제목", "")),
                                    "pdf_url": ap.byeolpyo_link(u), "parsed": res["parsed"]}
                             if res["parsed"]:
-                                src.update(amount_unit=res["unit"], columns=res["columns"])
+                                src.update(amount_unit=res["unit"], columns=res["columns"],
+                                           violation_text_note="violation은 표의 줄바꿈을 이어 붙인 텍스트라 원문과 띄어쓰기가 다를 수 있습니다(조문 번호 비교는 공백을 무시한 원문으로 했습니다). 원문은 별표를 보세요.")
+                                if res["unit"] is None:
+                                    warnings.append(f"확인 필요: {src['byeolpyo']}의 금액 단위(만원 등)를 읽지 못했습니다. 별표 원문에서 단위를 확인하세요.")
+                                if res["has_remarks"]:
+                                    warnings.append(f"{src['byeolpyo']}에 일반기준·비고가 있습니다. 위반 횟수·감경·가중 기준은 별표의 일반기준과 비고를 확인하세요(이 도구는 싣지 않습니다).")
+                                warnings.extend(f"확인 필요: {src['byeolpyo']} {w}" for w in res["warnings"])
                                 if res.get("merged_amount_rows"):
                                     src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
                                 rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
                                 if not res["rows"]:
-                                    warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 제{art_label[1:-1]}조'를 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
+                                    warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
                             else:
                                 warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}({src['title']})의 표를 확실하게 읽지 못해 행을 싣지 않았습니다. PDF 링크의 별표 원문을 확인하세요.")
                             sources.append(src)
                         if not units:
                             warnings.append(f"확인 필요: {dinfo['law_name']}에서 제목에 '과태료'가 든 별표를 찾지 못했습니다(시행규칙·고시 등에 있을 수 있음).")
-                        out["fine_schedule"] = rows
+                        rows.sort(key=lambda r: {"direct": 0, "applied_mutatis_mutandis": 1, "descriptor": 2, "exception": 3}[r["reference_role"]])
+                        if len(rows) > FINE_ROWS_MAX:
+                            warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
+                            out["fine_schedule_total"] = len(rows)
+                        out["fine_schedule"] = rows[:FINE_ROWS_MAX]
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
                         schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행을 찾았습니다."
                                          if sources and all(s["parsed"] for s in sources) else
                                          " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
                                          " 시행령에서 과태료 별표를 찾지 못했습니다.")
+        tail_ind = (f" 그 밖에 준용·설명·제외 괄호 등으로 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
         if penalties:
             brief = []
             for p in penalties[:4]:
@@ -6427,12 +6455,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 kinds = "·".join(k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") for k in p["penalty_kinds"])
                 brief.append(f"{where}({kinds})")
             more = f" 외 {len(penalties) - 4}건" if len(penalties) > 4 else ""
-            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙 조항 {len(penalties)}건이 이 조문을 가리킵니다: "
-                         + ", ".join(brief) + more + "." + schedule_note)
+            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(penalties)}건이 이 조문을 직접 가리킵니다: "
+                         + ", ".join(brief) + more + "." + schedule_note + tail_ind)
         else:
             josa = "을" if branch and str(branch)[-1] in "013678" else "를"
-            statement = (f"{law_label}의 벌칙 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
-                         "(\"벌칙 없음\"이 아닙니다). 이 도구는 같은 법의 벌칙 조항만 보며 다른 법률의 벌칙, "
+            statement = (f"{law_label}의 벌칙·과태료 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
+                         "(\"벌칙 없음\"이 아닙니다)." + schedule_note + tail_ind + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
                          "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
         out = {"statement": statement, **out}
