@@ -900,22 +900,23 @@ SOURCE_TOTAL_CHARS_MAX = 20000
 
 
 def cap_lines(lines: list[str], max_lines: int = SOURCE_ROW_LINES_MAX,
-              max_chars: int = SOURCE_ROW_CHARS_MAX) -> tuple[list[str], bool]:
+              max_chars: int = SOURCE_ROW_CHARS_MAX, overhead: int = 0) -> tuple[list[str], bool]:
     """The leading lines that fit both caps (whole lines only, never cut inside a line) and whether any were left out."""
     out: list[str] = []
     n = 0
     for ln in lines:
-        if len(out) >= max_lines or n + len(ln) > max_chars:
+        if len(out) >= max_lines or n + len(ln) + overhead > max_chars:
             return out, True
         out.append(ln)
-        n += len(ln)
+        n += len(ln) + overhead
     return out, False
 
 
 _LINE_OVERHEAD = 3      # quotes and comma around a line in the serialized answer
 
 
-def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURCE_TOTAL_CHARS_MAX) -> None:
+def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURCE_TOTAL_CHARS_MAX,
+                       overhead: int = _LINE_OVERHEAD) -> None:
     """In place: keep the 별표 lines of the response (each source's header_lines, then every row's source_lines)
     within ``total`` characters (``total`` is what is left of the whole answer's size budget); what is cut is flagged (source_lines_truncated / header_lines_truncated)."""
     left = total
@@ -923,20 +924,20 @@ def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURC
         hl = src.get("header_lines")
         if hl is None:
             continue
-        kept, cut = cap_lines(hl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)))
+        kept, cut = cap_lines(hl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)), overhead)
         src["header_lines"] = kept
         if cut or src.get("header_lines_truncated"):
             src["header_lines_truncated"] = True
-        left -= sum(len(x) + _LINE_OVERHEAD for x in kept)
+        left -= sum(len(x) + overhead for x in kept)
     for r in rows:
         sl = r.get("source_lines")
         if sl is None:
             continue
-        kept, cut = cap_lines(sl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)))
+        kept, cut = cap_lines(sl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)), overhead)
         r["source_lines"] = kept
         if cut or r.get("source_lines_truncated"):
             r["source_lines_truncated"] = True
-        left -= sum(len(x) + _LINE_OVERHEAD for x in kept)
+        left -= sum(len(x) + overhead for x in kept)
 
 
 def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:

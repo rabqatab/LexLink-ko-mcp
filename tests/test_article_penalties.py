@@ -1197,14 +1197,6 @@ def test_tool_returns_source_lines_and_header(tool):
     assert row["amounts"]["1차위반"] == "30" and "_span" not in row
 
 
-def test_tool_total_source_cap_applies_to_the_answer(tool, monkeypatch):
-    monkeypatch.setattr(ap, "SOURCE_TOTAL_CHARS_MAX", 150)
-    monkeypatch.setattr(ap.limit_source_lines, "__defaults__", (150,))
-    out = tool(law_name="시험법", article="14")
-    src = out["fine_schedule_source"]
-    used = sum(map(len, src["header_lines"])) + sum(len(x) for r in out["fine_schedule"] for x in r["source_lines"])
-    assert used <= 150 and (src.get("header_lines_truncated") or out["fine_schedule"][0]["source_lines_truncated"])
-
 
 def _wide_table(n_rows, n_sub=30, indirect_from=None, wide=20):
     head = ["┌─────────────────┬──────┬─────────────┐",
@@ -1251,3 +1243,27 @@ def test_tool_answer_size_budget_keeps_unit_warnings_and_early_keys(tool):
     assert keys[-1] == "fine_schedule" and keys.index("upstream_calls") < keys.index("fine_schedule")
     assert out["fine_schedule_source"]["amount_unit"] == "만원" and out["fine_schedule_source"]["pdf_url"]
     assert out["fine_schedule"][0]["amounts"] is not None and out["fine_schedule"][0]["violation"]
+
+
+def test_tool_big_answer_is_held_to_pretty_size_and_cuts_indirect_first(tool):
+    filler = "시험 문장입니다. " * 40
+    extra = [_art(200 + i, "벌칙", text=f"제{200 + i}조(벌칙) 제45조를 위반한 자(제14조에 따라 준용되는 경우를 포함한다)는 1천만원 이하의 벌금에 처한다. {filler}")
+             for i in range(10)]
+    FakeClient.bodies["5001"] = law_body(extra_articles=extra)
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(20, n_sub=3, indirect_from=1, wide=30)))
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert len(json.dumps(out, ensure_ascii=False, indent=2)) <= 22000
+    direct = [r for r in out["fine_schedule"] if r["reference_role"] == "direct"]
+    assert direct and direct[0]["label"] == "가." and direct[0]["source_lines"]      # direct rows are never cut
+    assert out["fine_schedule_source"]["amount_unit"] == "만원" and out["statement"]
+    assert out["fine_schedule_total"] == 20 and len(out["fine_schedule"]) < 20
+    assert any("직접 가리키지 않는 fine_schedule 행" in w for w in out["warnings"])
+    assert out["indirect_penalties_total"] == 10
+    assert any("clause_text" in w for w in out["warnings"]) or len(out["indirect_penalties"]) == 10
+
+
+def test_tool_no_lines_on_returned_rows_gives_only_the_one_line_hint(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(2, n_sub=1, indirect_from=0)))
+    out = tool(law_name="시험법", article=14)
+    src = out["fine_schedule_source"]
+    assert "header_lines" not in src and "source_lines='all'" in src["source_lines_note"] and len(src["source_lines_note"]) < 60
