@@ -124,12 +124,18 @@ _HANG_KEYS = {"항번호", "항가지번호", "항내용", "호", "항제개정�
 _HO_KEYS = {"호번호", "호가지번호", "호내용", "목"}
 _MOK_KEYS = {"목번호", "목가지번호", "목내용"}
 _TOP_KEYS = {"법령키", "기본정보", "조문"}
-_UNREPRESENTED = re.compile(r"위헌|헌법불합치")
-_DECISION_RE = re.compile(r"(단순위헌|한정위헌|한정합헌|헌법불합치|위헌)[\s,]*(\d{4}\s*헌[가-힣A-Za-z]+\s*\d+)?[\s,]*(\d{4}\.\s*\d{1,2}\.\s*\d{1,2})?")
 
 
 def _filled(v: Any) -> bool:
     return not (v is None or v == "" or v == [] or v == {} or (isinstance(v, str) and not v.strip()))
+
+
+def _has_extra(v: Any) -> bool:
+    if isinstance(v, dict):
+        return any(k != "content" and _filled(x) for k, x in v.items()) or _has_extra(v.get("content"))
+    if isinstance(v, list):
+        return any(_has_extra(x) for x in v)
+    return False
 
 
 def unmapped_keys(data: Optional[dict]) -> list:
@@ -152,6 +158,8 @@ def unmapped_keys(data: Optional[dict]) -> list:
                     out.append(path)
                 continue
             out.extend(f"{path}.{k}" for k, v in x.items() if k not in allowed and _filled(v))
+            # a known text key whose value is a dict/list holding more than text (_text keeps only `content`)
+            out.extend(f"{path}.{k}" for k, v in x.items() if k in allowed and k not in ("항", "호", "목") and _has_extra(v))
             for key, (a, nx) in nxt.items():
                 if key in x:
                     walk(x[key], a, f"{path}.{key}", nx)
@@ -163,17 +171,31 @@ def unmapped_keys(data: Optional[dict]) -> list:
     return out
 
 
+_NOTICE_RE = re.compile(r"\[\s*(단순위헌|한정위헌|한정합헌|헌법불합치|위헌)\s*,\s*(.*?)\s*,\s*(\d{4}\.\s*\d{1,2}\.\s*\d{1,2})")
+_CASE_NO_RE = re.compile(r"\d{4}\s*헌[가-힣A-Za-z]+\s*\d+")
+
+
 def _decision_tags(notes: list) -> list:
-    """For each 조문참고자료 that mentions 위헌/헌법불합치: a short tag naming it as written (never a verdict)."""
-    tags = []
+    """One item per 헌재 결정 고지 written in the bracket form `[<결정유형>, <사건번호>, <날짜>, ...]` in a 조문참고자료,
+    e.g. "헌법불합치 2017헌바127(2019.4.11)". A note that only says an amendment followed a decision
+    ("...헌법재판소에서 위헌결정된 이 조를 개정함") has no such bracket and yields nothing. The decision
+    type is copied as written (한정합헌 stays 한정합헌); no verdict is added."""
+    items = []
     for n in notes:
-        if not _UNREPRESENTED.search(n):
-            continue
-        m = _DECISION_RE.search(n)
-        parts = [x.strip() for x in (m.groups() if m else ()) if x and x.strip()]
-        kind = parts[0] if parts else "위헌·헌법불합치 고지"
-        tags.append(f"[{' '.join(parts) if parts else kind} — 조문참고자료 참조]")
-    return tags
+        for m in _NOTICE_RE.finditer(n):
+            kind, mid, date = m.group(1), m.group(2), re.sub(r"\s+", "", m.group(3))
+            cases = _CASE_NO_RE.findall(mid)
+            case = re.sub(r"\s+", "", cases[0]) if cases else ""
+            more = f" 외 {len(cases) - 1}건 병합" if len(cases) > 1 else ""
+            items.append(f"{kind} {case}{more}({date})".replace("  ", " "))
+    return items
+
+
+def _decision_statement_tail(items: list) -> str:
+    if not items:
+        return ""
+    shown = "; ".join(items[:2]) + (f" 외 {len(items) - 2}건" if len(items) > 2 else "")
+    return f" [조문참고자료: {shown} 고지]"
 
 
 def _article_label(unit: dict) -> Optional[str]:
@@ -390,9 +412,7 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
         counts += f", 삭제 {len(deleted_units)}개"
     bits.append(counts)
     statement = ", ".join(bits)
-    tags = _decision_tags(notes)
-    if tags:
-        statement += " " + " ".join(tags)
+    statement += _decision_statement_tail(_decision_tags(notes))
 
     out = {"statement": statement, "article": article, "deleted_units": deleted_units,
            "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}

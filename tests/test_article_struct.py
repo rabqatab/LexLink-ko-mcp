@@ -328,7 +328,7 @@ def test_reference_notes_context_revision_and_law_extras():
     assert a["reference_notes"][0].startswith("[헌법불합치, 2099헌바1, 2099.1.2") and a["reference_notes"][1] == "[본조신설 2020.1.1]"
     assert a["context"] == ["제2장 합성의 죄", "제1절 총칙"]
     assert a["revision"] == {"type": "일부개정", "date_text": "2025.12.1"}
-    assert s["statement"].endswith("[헌법불합치 2099헌바1 2099.1.2 — 조문참고자료 참조]")
+    assert s["statement"].endswith("[조문참고자료: 헌법불합치 2099헌바1(2099.1.2) 고지]")
     assert s["law"]["ministry"] == "합성부" and s["law"]["amendment_type"] == "일부개정" and s["law"]["law_kind"] == "법률"
 
 
@@ -353,7 +353,7 @@ def test_default_response_keeps_the_notices(monkeypatch, name):
     fn = server_mod.create_server()._tool_manager.get_tool(name).fn
     r = fn(id="009999", jo=7)
     assert "raw_content" not in r
-    assert r["article"]["reference_notes"][0].startswith("[헌법불합치") and "헌법불합치 2099헌바1" in r["statement"]
+    assert r["article"]["reference_notes"][0].startswith("[헌법불합치") and "헌법불합치 2099헌바1(2099.1.2)" in r["statement"]
     assert r["article"]["context"][0] == "제2장 합성의 죄"
     assert fn(id="009999", jo=7, include_raw=True)["raw_content"] == _notes_raw()
     get_cache().invalidate()
@@ -377,3 +377,49 @@ def test_unmapped_upstream_field_keeps_raw_content(monkeypatch):
     r = server_mod.create_server()._tool_manager.get_tool("law_service").fn(id="009999", jo=7)
     assert r["raw_content"] == raw and "article" in r
     get_cache().invalidate()
+
+
+from lexlink.article_struct import _decision_tags, unmapped_keys  # noqa: E402
+
+
+@pytest.mark.unit
+def test_history_only_note_gets_no_statement_flag():
+    # shape of 공직선거법 15: an amendment that followed a decision, not a notice about the current text
+    n = ["[2004.3.12 법률 제7189호에 의하여 2001.7.19 헌법재판소에서 위헌결정된 이 조를 개정함]"]
+    assert _decision_tags(n) == []
+
+
+@pytest.mark.unit
+def test_mixed_history_and_notice_flags_only_the_notice():
+    n = ["[전문개정 2004.3.12][2004.3.12 법률 제7189호에 의하여 헌법재판소에서 위헌결정된 이 조를 개정함]",
+         "[단순위헌, 2099헌가1, 2099.1.29 합성법 제9조는 헌법에 위반된다]"]
+    assert _decision_tags(n) == ["단순위헌 2099헌가1(2099.1.29)"]
+
+
+@pytest.mark.unit
+def test_several_notices_are_all_named_and_long_lists_are_cut():
+    n = ["[헌법불합치, 2099헌바1, 2099헌바2(병합), 2099.1.2 ...]", "[한정합헌, 2098헌마3, 2098.5.6 ...]",
+         "[위헌, 2097헌가4, 2097.7.8 ...]"]
+    t = _decision_tags(n)
+    assert t == ["헌법불합치 2099헌바1 외 1건 병합(2099.1.2)", "한정합헌 2098헌마3(2098.5.6)", "위헌 2097헌가4(2097.7.8)"]
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["조문참고자료"] = n
+    st = build_article_struct(json.dumps(d, ensure_ascii=False), "JSON")["statement"]
+    assert st.endswith("[조문참고자료: 헌법불합치 2099헌바1 외 1건 병합(2099.1.2); 한정합헌 2098헌마3(2098.5.6) 외 1건 고지]")
+    assert "위헌 판단" not in st
+
+
+@pytest.mark.unit
+def test_history_only_article_statement_has_no_bracket():
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["조문참고자료"] = ["[2004.3.12 법률 제7189호에 의하여 헌법재판소에서 위헌결정된 이 조를 개정함]"]
+    s = build_article_struct(json.dumps(d, ensure_ascii=False), "JSON")
+    assert "조문참고자료" not in s["statement"] and s["article"]["reference_notes"][0].endswith("개정함]")
+
+
+@pytest.mark.unit
+def test_unmapped_keys_sees_nested_dict_inside_known_key():
+    d = json.loads(_notes_raw())
+    assert unmapped_keys(d) == []
+    d["법령"]["조문"]["조문단위"][-1]["조문제목"] = {"content": "합성", "새속성": "x"}
+    assert unmapped_keys(d) == ["조문단위.조문제목"]

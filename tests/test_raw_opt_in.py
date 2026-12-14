@@ -6,6 +6,7 @@ A default article answer must equal the include_raw=true answer minus `raw_conte
 LEXLINK_PARITY_REF set, the answers are also compared with that commit's (`git archive` export):
 include_raw=true must equal its answer, apart from the additive #102 fields."""
 import json
+import re
 import os
 import subprocess
 import sys
@@ -48,6 +49,8 @@ def _article_keys(res):
 def _strip_added(r):
     """The include_raw=true answer without the fields #102 added, to compare with an older commit."""
     r = json.loads(json.dumps(r))
+    if isinstance(r.get("statement"), str):
+        r["statement"] = re.sub(r" \[조문참고자료: .*\]$", "", r["statement"])
     for k in ADDED_ARTICLE:
         (r.get("article") or {}).pop(k, None)
     for k in ADDED_LAW:
@@ -57,7 +60,7 @@ def _strip_added(r):
 
 def test_default_article_answers_have_no_raw_but_keep_everything_else(new):
     keys = _article_keys(new["default"])
-    assert len(keys) == 4 * 2 * 3
+    assert len(keys) == 4 * 2 * 3 + 4
     for k in keys:
         d, r = new["default"][k], new["raw"][k]
         assert r["status"] == "ok" and "raw_content" in r
@@ -131,3 +134,11 @@ def test_slim_guard_measures_the_answer_without_raw(monkeypatch):
     assert "raw_content" not in default and not default.get("truncated") and size(default) < 20000
     assert with_raw.get("truncated") is True
     get_cache().invalidate()
+
+
+def test_notes_fixture_keeps_notices_by_default(new):
+    for name in ARTICLE_TOOLS:
+        d = new["default"][f"{name}|JSON|7|None"]
+        assert "raw_content" not in d
+        assert d["statement"].endswith("[조문참고자료: 헌법불합치 2099헌바1(2099.1.2) 고지]")
+        assert d["article"]["reference_notes"] and d["article"]["context"] == ["제2장 합성의 죄", "제1절 총칙"]

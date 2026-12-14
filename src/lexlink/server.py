@@ -1013,7 +1013,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         chr_cls_cd: Optional[str] = None,
         lm: Optional[str] = None,
         oc: Optional[str] = None,
-        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), i.e. the exact previous response. Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1058,8 +1058,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
                 `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
                 are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
-                does not carry (then raw_content is kept). true returns it, i.e. the previous response.
-                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1132,7 +1135,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         max_chars: Optional[int] = None,
         lang: Optional[str] = None,
         oc: Optional[str] = None,
-        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), i.e. the exact previous response. Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1169,9 +1172,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
-            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
-                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
-                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1227,7 +1236,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
-        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), i.e. the exact previous response. Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1260,9 +1269,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
-            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
-                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
-                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1322,7 +1337,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
-        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), i.e. the exact previous response. Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1351,9 +1366,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
-            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
-                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
-                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 

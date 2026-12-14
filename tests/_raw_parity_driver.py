@@ -16,7 +16,8 @@ FIX = HERE / "fixtures"
 import lexlink.server as server_mod  # noqa: E402
 from lexlink.cache import get_cache  # noqa: E402
 
-ARTICLES = {"084000": "law_001706_jo084000", "111200": "law_001706_jo111200", "000400": "law_001565_jo000400"}
+ARTICLES = {"084000": "law_001706_jo084000", "111200": "law_001706_jo111200", "000400": "law_001565_jo000400",
+            "000700": "law_service_jo_notes"}
 
 
 def _fx(name, t):
@@ -63,7 +64,9 @@ def run_fixture_cases(branch):
         res = {}
         for name in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
             for t in ("JSON", "XML"):
-                for jo, hang in ((840, None), (1112, None), (4, 1)):
+                for jo, hang in ((840, None), (1112, None), (4, 1), (7, None)):
+                    if jo == 7 and t == "XML":
+                        continue   # the 조문참고자료 fixture is JSON only
                     kw = {"id": "001706", "jo": jo, "type": t, **extra}
                     if name.endswith("josub") and hang:
                         kw["hang"] = hang
