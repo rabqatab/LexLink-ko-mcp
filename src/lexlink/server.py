@@ -6537,6 +6537,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
         article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
+        source_lines: Annotated[str, Field(description="fine_schedule 행에 별표 원문 줄을 붙일 범위: 'direct'(기본, 직접 가리키는 행만), 'all'(준용·설명·제외 행도), 'none'. Which rows carry 별표 source lines.")] = "direct",
         oc: Optional[str] = None,
         ctx: Context = None,
     ) -> dict:
@@ -6565,6 +6566,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             article: Article violated, e.g. 14 or "76의3"
             law_id: 법령ID alternative
             article_branch: Article branch number (default 0)
+            source_lines: "direct" (default: 별표 source lines only on rows that directly name the article), "all"
+                (also 준용·설명·제외 rows) or "none"
             oc: Optional OC override
 
         Returns:
@@ -6586,6 +6589,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if article is None or str(article).strip() == "":
             raise ValueError("'article' is required (e.g. 14 or '76의3')")
         num, branch = normalize_article(article, article_branch)
+        sl_mode = str(source_lines or "direct").strip().lower()
+        if sl_mode not in ("direct", "all", "none"):
+            raise ValueError("'source_lines' must be 'direct', 'all' or 'none'")
         resolved_oc = resolve_oc(override_oc=oc)
         from .upstream_count import run_counted
         from . import article_penalties as ap
@@ -6691,8 +6697,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 warnings.extend(f"확인 필요: {src['byeolpyo']} {w}" for w in res["warnings"])
                                 if res.get("merged_amount_rows"):
                                     src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
-                                src["header_lines"] = res["header_lines"]
-                                src["source_lines_note"] = "header_lines와 각 행의 source_lines는 별표 원문 줄(상자 그리기 문자 포함)입니다. 금액·근거는 이 원문으로 대조하세요."
+                                if sl_mode != "none":
+                                    src["header_lines"] = res["header_lines"]
+                                    src["source_lines_note"] = (
+                                        "header_lines와 각 행의 source_lines는 별표 원문 줄(상자 그리기 문자 포함)입니다. 금액·근거는 이 원문으로 대조하세요. "
+                                        "matched_in이 sub_row인 행은 부모 행 전체 줄을 받으므로 다른 하위 행의 금액도 포함될 수 있음."
+                                        + (" 직접 가리키지 않는 행(준용·설명·제외)에는 싣지 않았습니다(source_lines='all'로 요청)." if sl_mode == "direct" else "")
+                                        + " 응답이 커지면 원문 줄을 더 싣지 않고 source_lines_truncated로 표시합니다.")
+                                for r_ in res["rows"]:
+                                    if sl_mode == "none" or (sl_mode == "direct" and r_["reference_role"] != "direct"):
+                                        r_.pop("source_lines", None)
+                                        r_.pop("source_lines_truncated", None)
                                 rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
                                 if not res["rows"]:
                                     warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
@@ -6706,7 +6721,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
                             out["fine_schedule_total"] = len(rows)
                         out["fine_schedule"] = rows[:FINE_ROWS_MAX]
-                        ap.limit_source_lines(out["fine_schedule"], [s_ for s_ in sources if s_.get("header_lines") is not None])
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
                         def _n(role): return sum(1 for r in rows if r["reference_role"] == role)
@@ -6745,11 +6759,28 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                          "(\"벌칙 없음\"이 아닙니다)." + schedule_note + tail_ind + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
                          "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
-        out = {"statement": statement, **out}
         out["scanned_articles"] = found["scanned"]
         out["upstream_calls"] = used
         if warnings:
             out["warnings"] = warnings
+        # key order: what a size-cut tail would lose goes last (the big fine_schedule), the unit/columns/PDF link
+        # (fine_schedule_source) and warnings come early. Same keys as before, only their order changes.
+        first = ["status", "law", "article", "fine_schedule_source", "warnings"]
+        rest = [k for k in out if k not in first and k != "fine_schedule"]
+        out = {"statement": statement, **{k: out[k] for k in first if k in out},
+               **{k: out[k] for k in rest}, "fine_schedule": out["fine_schedule"]}
+        # the 별표 lines share a budget of the whole serialized answer (not only of their own characters)
+        srcs = out.get("fine_schedule_source")
+        srcs = srcs if isinstance(srcs, list) else [srcs] if srcs else []
+        if any(r.get("source_lines") is not None for r in out["fine_schedule"]) or any("header_lines" in x for x in srcs):
+            def _strip(o):
+                return {k: v for k, v in o.items() if k not in ("source_lines", "header_lines")}
+            body = {**out, "fine_schedule": [_strip(r) for r in out["fine_schedule"]],
+                    "fine_schedule_source": [_strip(x) for x in srcs] if isinstance(out.get("fine_schedule_source"), list)
+                    else (_strip(srcs[0]) if srcs else None)}
+            base = len(json.dumps(body, ensure_ascii=False))
+            ap.limit_source_lines(out["fine_schedule"], [x for x in srcs if "header_lines" in x],
+                                  total=max(0, ap.SOURCE_TOTAL_CHARS_MAX - base))
         return out
 
     # ==================== PHASE 9: CHAIN TOOLS & UTILITIES ====================

@@ -912,28 +912,31 @@ def cap_lines(lines: list[str], max_lines: int = SOURCE_ROW_LINES_MAX,
     return out, False
 
 
+_LINE_OVERHEAD = 3      # quotes and comma around a line in the serialized answer
+
+
 def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURCE_TOTAL_CHARS_MAX) -> None:
     """In place: keep the 별표 lines of the response (each source's header_lines, then every row's source_lines)
-    within ``total`` characters; what is cut is flagged (source_lines_truncated / header_lines_truncated)."""
+    within ``total`` characters (``total`` is what is left of the whole answer's size budget); what is cut is flagged (source_lines_truncated / header_lines_truncated)."""
     left = total
     for src in sources:
         hl = src.get("header_lines")
         if hl is None:
             continue
-        kept, cut = cap_lines(hl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, left))
+        kept, cut = cap_lines(hl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)))
         src["header_lines"] = kept
         if cut or src.get("header_lines_truncated"):
             src["header_lines_truncated"] = True
-        left -= sum(len(x) for x in kept)
+        left -= sum(len(x) + _LINE_OVERHEAD for x in kept)
     for r in rows:
         sl = r.get("source_lines")
         if sl is None:
             continue
-        kept, cut = cap_lines(sl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, left))
+        kept, cut = cap_lines(sl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, max(left, 0)))
         r["source_lines"] = kept
         if cut or r.get("source_lines_truncated"):
             r["source_lines_truncated"] = True
-        left -= sum(len(x) for x in kept)
+        left -= sum(len(x) + _LINE_OVERHEAD for x in kept)
 
 
 def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:

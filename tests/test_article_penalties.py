@@ -1204,3 +1204,50 @@ def test_tool_total_source_cap_applies_to_the_answer(tool, monkeypatch):
     src = out["fine_schedule_source"]
     used = sum(map(len, src["header_lines"])) + sum(len(x) for r in out["fine_schedule"] for x in r["source_lines"])
     assert used <= 150 and (src.get("header_lines_truncated") or out["fine_schedule"][0]["source_lines_truncated"])
+
+
+def _wide_table(n_rows, n_sub=30, indirect_from=None, wide=20):
+    head = ["┌─────────────────┬──────┬─────────────┐",
+            "│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)│",
+            "│                                  │            ├──┬──┬───────┤",
+            "│                                  │            │1차 │2차 │3차 이상      │",
+            "├─────────────────┼──────┼──┼──┼───────┤"]
+    body = []
+    for i in range(n_rows):
+        lab = chr(ord("가") + i)
+        indirect = indirect_from is not None and i >= indirect_from
+        v = f"{lab}. 법 제39조(법 제14조에 따른 경우는 제외한다)를 위반한 경우" if indirect else f"{lab}. 법 제14조를 위반한 경우"
+        body.append(f"│{v:<30}│법 제33조   │    │    │              │")
+        for k in range(1, n_sub + 1):
+            body.append(f"│ {k}) {'경우' * wide}{k:<5}│            │{k}   │{k}   │{k}            │")
+    return "\n".join(head + body + ["└─────────────────┴──────┴──┴──┴───────┘"])
+
+
+def test_tool_source_lines_modes_and_roles(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(3, n_sub=2, indirect_from=2)))
+    out = tool(law_name="시험법", article=14)
+    roles = {r["label"]: r["reference_role"] for r in out["fine_schedule"]}
+    assert set(roles.values()) == {"direct", "exception"} or len(set(roles.values())) == 2
+    for r in out["fine_schedule"]:
+        assert ("source_lines" in r) == (r["reference_role"] == "direct")
+    assert "직접 가리키지 않는 행" in out["fine_schedule_source"]["source_lines_note"]
+    assert "다른 하위 행의 금액도 포함될 수 있음" in out["fine_schedule_source"]["source_lines_note"]
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert all(r["source_lines"] for r in out["fine_schedule"])
+    out = tool(law_name="시험법", article=14, source_lines="none")
+    assert all("source_lines" not in r for r in out["fine_schedule"])
+    assert "header_lines" not in out["fine_schedule_source"] and out["fine_schedule_source"]["amount_unit"] == "만원"
+    bad = tool(law_name="시험법", article=14, source_lines="x")
+    assert bad.get("status") == "error" or "source_lines" in json.dumps(bad, ensure_ascii=False)
+
+
+def test_tool_answer_size_budget_keeps_unit_warnings_and_early_keys(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(8, n_sub=10, wide=30)))
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert len(json.dumps(out, ensure_ascii=False)) <= 20500
+    assert any(r["source_lines_truncated"] for r in out["fine_schedule"])
+    keys = list(out)
+    assert keys[0] == "statement" and keys.index("fine_schedule_source") < keys.index("penalties") < keys.index("fine_schedule")
+    assert keys[-1] == "fine_schedule" and keys.index("upstream_calls") < keys.index("fine_schedule")
+    assert out["fine_schedule_source"]["amount_unit"] == "만원" and out["fine_schedule_source"]["pdf_url"]
+    assert out["fine_schedule"][0]["amounts"] is not None and out["fine_schedule"][0]["violation"]
