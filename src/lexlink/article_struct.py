@@ -171,8 +171,12 @@ def unmapped_keys(data: Optional[dict]) -> list:
     return out
 
 
-_NOTICE_RE = re.compile(r"\[\s*(단순위헌|한정위헌|한정합헌|헌법불합치|위헌)\s*,\s*(.*?)\s*,\s*(\d{4}\.\s*\d{1,2}\.\s*\d{1,2})")
-_CASE_NO_RE = re.compile(r"\d{4}\s*헌[가-힣A-Za-z]+\s*\d+")
+_NOTICE_RE = re.compile(r"\[\s*(단순\s*위헌|한정\s*위헌|한정\s*합헌|헌법\s*불합치|위헌)(?:\s*결정)?\s*[,，]\s*([^\]]*)")
+_NOTICE_DATE_RE = re.compile(r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}")
+_CASE_NO_RE = re.compile(r"\d{2,4}\s*헌[가-힣A-Za-z]+\s*\d+")
+
+
+_CASE_CHAIN_RE = re.compile(r"(?:\s*" + _CASE_NO_RE.pattern + r"(?:\s*\(병합\))?\s*[,，]?)*")
 
 
 def _decision_tags(notes: list) -> list:
@@ -183,11 +187,17 @@ def _decision_tags(notes: list) -> list:
     items = []
     for n in notes:
         for m in _NOTICE_RE.finditer(n):
-            kind, mid, date = m.group(1), m.group(2), re.sub(r"\s+", "", m.group(3))
-            cases = _CASE_NO_RE.findall(mid)
-            case = re.sub(r"\s+", "", cases[0]) if cases else ""
-            more = f" 외 {len(cases) - 1}건 병합" if len(cases) > 1 else ""
-            items.append(f"{kind} {case}{more}({date})".replace("  ", " "))
+            kind, body = re.sub(r"\s+", "", m.group(1)), m.group(2)
+            lead = _CASE_CHAIN_RE.match(body)   # only the case numbers right after the type, not ones cited later
+            cases = [re.sub(r"\s+", "", c) for c in _CASE_NO_RE.findall(lead.group(0) if lead else "")]
+            d = _NOTICE_DATE_RE.search(body)
+            date = re.sub(r"\s+", "", d.group(0)) if d else ""
+            if not cases and not date:
+                continue
+            item = kind + (f" {cases[0]}" if cases else "")
+            if len(cases) > 1:
+                item += f" 외 {len(cases) - 1}건 병합"
+            items.append(item + (f"({date})" if date else ""))
     return items
 
 
