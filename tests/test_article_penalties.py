@@ -2,6 +2,7 @@
 eflaw lawService bodies (조문 with 항/호, 별표단위 with a box-drawing table)."""
 
 import json
+import re
 
 import pytest
 
@@ -454,6 +455,7 @@ def test_tool_fine_reads_the_decree_table(tool):
     assert src["decree"] == "시험법 시행령" and src["parsed"] is True and src["amount_unit"] == "만원"
     assert src["pdf_url"] == "https://www.law.go.kr/LSW/flDownload.do?flSeq=1"
     assert "시행령 별표 2" in out["statement"] and "1개 행" in out["statement"]
+    assert "응답에는" not in out["statement"] and "1개 행(직접 1행" in out["statement"]
     assert len(service_calls()) == 2
     assert out["upstream_calls"] <= TOOL_POLICIES["article_penalties"]["upstream_calls"] == 5
     assert "OC" not in json.dumps(out) or "test" not in json.dumps(out)
@@ -1084,3 +1086,188 @@ def test_round7_lookback_stops_at_the_previous_mok_and_sentence_end():
     t13 = ("13. 다음 각 목의 서류 중 중요사항에 관하여 거짓의 기재 또는 표시를 하거나 기재하지 아니한 자 "
            "가. 제119조에 따른 증권신고서 나. 제122조에 따른 정정신고서 다. 제123조에 따른 투자설명서")
     assert [_role_of(t13, n) for n in (119, 122, 123)] == [("direct", None)] * 3
+
+
+# ---------------------------------------------------------------------------
+# source_lines (#104): the verbatim 별표 lines each row occupies
+# ---------------------------------------------------------------------------
+
+def _sq(s):
+    return re.sub(r"\s+", "", s)
+
+
+def _col(lines, i):
+    out = []
+    for ln in lines:
+        c = ap._raw_cells(ln)
+        if c is not None and len(c) > i:
+            out.append(c[i])
+    return _sq("".join(out))
+
+
+def _numbers(amounts):
+    return {re.sub(r"[^\d,]", "", v) for v in amounts.values() if re.search(r"\d", v)}
+
+
+def _assert_contained(row):
+    lines = row["source_lines"]
+    assert lines and not row["source_lines_truncated"]
+    flat = _sq("".join(lines))
+    assert _sq(row["violation"]) in _col(lines, 0)
+    assert _sq(row["basis"]) in _col(lines, 1)
+    for n in _numbers(row["amounts"]):
+        assert n in flat
+    for sr in row.get("sub_rows", []):
+        assert _sq(sr["violation"]) in _col(lines, 0)
+        for n in _numbers(sr["amounts"]):
+            assert n in flat
+
+
+@pytest.mark.parametrize("table,articles", [
+    (REAL_SHAPE, [13, 14, 39]),          # 근로기준법 별표 7 shape: wrapped cells, sub-rows
+    (MERGED_TABLE, [14, 39]),            # 개인정보 보호법 별표 2 shape: merged amount cell
+    (BASIS_SPLIT, [8, 86, (25, 2)]),          # 주민등록법 별표 4 shape: 근거 split over lines
+    (NUMBERED, [5, 6]),                  # 도로교통법 별표 7 shape: numbered rows with 가./나. sub-rows
+    (SEP_TABLE, [14, 39, 45]),           # a row separator between rows
+])
+def test_source_lines_contain_violation_basis_and_amounts(table, articles):
+    for art in articles:
+        art, br = art if isinstance(art, tuple) else (art, 0)
+        res = ap.fine_rows_for(unit(table), art, br)
+        assert res["rows"], (art,)
+        for row in res["rows"]:
+            _assert_contained(row)
+        assert res["header_lines"] and res["header_lines"][0].startswith("┌")
+        assert any("위반행위" in h for h in res["header_lines"])
+
+
+def test_source_lines_are_the_rows_own_lines_not_the_neighbours():
+    (row,) = ap.fine_rows_for(unit(REAL_SHAPE), 14, 0)["rows"]
+    assert len(row["source_lines"]) == 2 and "법 제14조" in row["source_lines"][0]
+    assert not any("제39조" in ln or "제13조" in ln for ln in row["source_lines"])
+    assert "sub_rows" not in row and all(ln.startswith("│") for ln in row["source_lines"])
+    (p,) = ap.fine_rows_for(unit(REAL_SHAPE), 13, 0)["rows"]        # the parent with its 하위 행
+    assert any("1)" in ln for ln in p["source_lines"]) and any("2)" in ln for ln in p["source_lines"])
+    assert not any("법 제14조" in ln for ln in p["source_lines"])
+    (m,) = ap.fine_rows_for(unit(MERGED_TABLE), 14, 0)["rows"]
+    assert any("2,000" in ln for ln in m["source_lines"])
+
+
+def _long_table(n_sub, wide=0):
+    body = ["┌─────────────────┬──────┬─────────────┐",
+            "│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)│",
+            "│                                  │            ├──┬──┬───────┤",
+            "│                                  │            │1차 │2차 │3차 이상      │",
+            "├─────────────────┼──────┼──┼──┼───────┤",
+            "│가. 법 제14조를 위반한 경우       │법 제33조   │    │    │              │"]
+    for i in range(1, n_sub + 1):
+        body.append(f"│ {i}) 경우 {'가' * wide}{i}                │            │{i}   │{i}   │{i}            │")
+    body.append("└─────────────────┴──────┴──┴──┴───────┘")
+    return "\n".join(body)
+
+
+def test_source_lines_truncation_caps():
+    # 40 lines per row
+    (row,) = ap.fine_rows_for(unit(_long_table(60)), 14, 0)["rows"]
+    assert len(row["source_lines"]) == 40 and row["source_lines_truncated"] is True
+    assert row["source_lines"][0].startswith("│가. 법 제14조")
+    (row,) = ap.fine_rows_for(unit(_long_table(30)), 14, 0)["rows"]
+    assert len(row["source_lines"]) == 31 and row["source_lines_truncated"] is False
+    # 4,000 chars per row (whole lines only)
+    (row,) = ap.fine_rows_for(unit(_long_table(30, wide=150)), 14, 0)["rows"]
+    assert row["source_lines_truncated"] is True and sum(map(len, row["source_lines"])) <= 4000
+    assert len(row["source_lines"]) < 31
+    # 20,000 chars in all, header lines first
+    rows = [{"source_lines": ["x" * 3000] * 1} for _ in range(10)]
+    src = {"header_lines": ["h" * 100]}
+    ap.limit_source_lines(rows, [src])
+    assert sum(len(ln) for r in rows for ln in r["source_lines"]) + 100 <= 20000
+    assert [bool(r["source_lines"]) for r in rows[:6]] == [True] * 6 and rows[6]["source_lines"] == []
+    assert rows[6]["source_lines_truncated"] is True and rows[0].get("source_lines_truncated") is None
+    assert "header_lines_truncated" not in src
+
+
+def test_tool_returns_source_lines_and_header(tool):
+    out = tool(law_name="시험법", article="14")
+    (row,) = out["fine_schedule"]
+    src = out["fine_schedule_source"]
+    assert row["source_lines_truncated"] is False and any("2차" in h or "1차" in h for h in src["header_lines"])
+    assert "법 제14조" in row["source_lines"][0] and "source_lines" in src["source_lines_note"]
+    assert "30" in row["source_lines"][0] and "100" in row["source_lines"][0]
+    # additive: the existing fields are unchanged
+    assert row["amounts"]["1차위반"] == "30" and "_span" not in row
+
+
+
+def _wide_table(n_rows, n_sub=30, indirect_from=None, wide=20):
+    head = ["┌─────────────────┬──────┬─────────────┐",
+            "│위반행위                          │근거 법조문 │과태료 금액(단위: 만원)│",
+            "│                                  │            ├──┬──┬───────┤",
+            "│                                  │            │1차 │2차 │3차 이상      │",
+            "├─────────────────┼──────┼──┼──┼───────┤"]
+    body = []
+    for i in range(n_rows):
+        lab = chr(ord("가") + i)
+        indirect = indirect_from is not None and i >= indirect_from
+        v = f"{lab}. 법 제39조(법 제14조에 따른 경우는 제외한다)를 위반한 경우" if indirect else f"{lab}. 법 제14조를 위반한 경우"
+        body.append(f"│{v:<30}│법 제33조   │    │    │              │")
+        for k in range(1, n_sub + 1):
+            body.append(f"│ {k}) {'경우' * wide}{k:<5}│            │{k}   │{k}   │{k}            │")
+    return "\n".join(head + body + ["└─────────────────┴──────┴──┴──┴───────┘"])
+
+
+def test_tool_source_lines_modes_and_roles(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(3, n_sub=2, indirect_from=2)))
+    out = tool(law_name="시험법", article=14)
+    roles = {r["label"]: r["reference_role"] for r in out["fine_schedule"]}
+    assert set(roles.values()) == {"direct", "exception"} or len(set(roles.values())) == 2
+    for r in out["fine_schedule"]:
+        assert ("source_lines" in r) == (r["reference_role"] == "direct")
+    assert "직접 가리키지 않는 행" in out["fine_schedule_source"]["source_lines_note"]
+    assert "다른 하위 행의 금액도 포함될 수 있음" in out["fine_schedule_source"]["source_lines_note"]
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert all(r["source_lines"] for r in out["fine_schedule"])
+    out = tool(law_name="시험법", article=14, source_lines="none")
+    assert all("source_lines" not in r for r in out["fine_schedule"])
+    assert "header_lines" not in out["fine_schedule_source"] and out["fine_schedule_source"]["amount_unit"] == "만원"
+    bad = tool(law_name="시험법", article=14, source_lines="x")
+    assert bad.get("status") == "error" or "source_lines" in json.dumps(bad, ensure_ascii=False)
+
+
+def test_tool_answer_size_budget_keeps_unit_warnings_and_early_keys(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(8, n_sub=10, wide=30)))
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert len(json.dumps(out, ensure_ascii=False)) <= 20500
+    assert any(r["source_lines_truncated"] for r in out["fine_schedule"])
+    keys = list(out)
+    assert keys[0] == "statement" and keys.index("fine_schedule_source") < keys.index("penalties") < keys.index("fine_schedule")
+    assert keys[-1] == "fine_schedule" and keys.index("upstream_calls") < keys.index("fine_schedule")
+    assert out["fine_schedule_source"]["amount_unit"] == "만원" and out["fine_schedule_source"]["pdf_url"]
+    assert out["fine_schedule"][0]["amounts"] is not None and out["fine_schedule"][0]["violation"]
+
+
+def test_tool_big_answer_is_held_to_pretty_size_and_cuts_indirect_first(tool):
+    filler = "시험 문장입니다. " * 40
+    extra = [_art(200 + i, "벌칙", text=f"제{200 + i}조(벌칙) 제45조를 위반한 자(제14조에 따라 준용되는 경우를 포함한다)는 1천만원 이하의 벌금에 처한다. {filler}")
+             for i in range(10)]
+    FakeClient.bodies["5001"] = law_body(extra_articles=extra)
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(20, n_sub=3, indirect_from=1, wide=30)))
+    out = tool(law_name="시험법", article=14, source_lines="all")
+    assert len(json.dumps(out, ensure_ascii=False, indent=2)) <= 22000
+    direct = [r for r in out["fine_schedule"] if r["reference_role"] == "direct"]
+    assert direct and direct[0]["label"] == "가." and direct[0]["source_lines"]      # direct rows are never cut
+    assert out["fine_schedule_source"]["amount_unit"] == "만원" and out["statement"]
+    assert out["fine_schedule_total"] == 20 and len(out["fine_schedule"]) < 20
+    assert any("직접 가리키지 않는 fine_schedule 행" in w for w in out["warnings"])
+    assert out["indirect_penalties_total"] == 10
+    n = out["fine_schedule_total"]
+    assert f"{n}개 행(응답에는 {len(out['fine_schedule'])}개; " in out["statement"]
+    assert "응답에는" in out["statement"] or "응답 크기 때문에 생략" in out["statement"]
+    assert any("clause_text" in w for w in out["warnings"]) or len(out["indirect_penalties"]) == 10
+
+
+def test_tool_no_lines_on_returned_rows_gives_only_the_one_line_hint(tool):
+    FakeClient.bodies["5002"] = decree_body(unit(_wide_table(2, n_sub=1, indirect_from=0)))
+    out = tool(law_name="시험법", article=14)
+    src = out["fine_schedule_source"]
+    assert "header_lines" not in src and "source_lines='all'" in src["source_lines_note"] and len(src["source_lines_note"]) < 60

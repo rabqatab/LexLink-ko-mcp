@@ -6510,6 +6510,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     PENALTIES_LIST_MAX = 20   # penalties / indirect_penalties entries
     INDIRECT_LIST_MAX = 10    # indirect_penalties entries
     FINE_ROWS_MAX = 20        # fine_schedule rows
+    PENALTIES_TARGET_CHARS = 22000   # pretty-JSON size the answer is held to (the app cuts at 24,000)
 
     def _read_law_body(row: dict, resolved_oc: str) -> dict:
         """The whole eflaw body of one version row (조문 + 별표), parsed; {"error": response} on failure."""
@@ -6537,6 +6538,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
         article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
+        source_lines: Annotated[str, Field(description="별표 원문 줄: direct(기본, 직접 행만)|all|none")] = "direct",
         oc: Optional[str] = None,
         ctx: Context = None,
     ) -> dict:
@@ -6555,20 +6557,24 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Limits: only this law's own penal provisions are searched. Other laws, the 시행규칙, a 형법 general
         provision or an administrative sanction elsewhere are not checked, and "nothing found" is never
         "no penalty". The 시행령 rows are read from table text; the 별표 itself is the authority.
+        fine_schedule rows carry source_lines, the verbatim 별표 lines (box characters included) of the row and its
+        하위 행, and fine_schedule_source.header_lines the column titles: 금액은 source_lines 원문으로 대조할 수 있음
+        (capped; source_lines_truncated marks a cut).
 
         Args:
             law_name: Law name
             article: Article violated, e.g. 14 or "76의3"
             law_id: 법령ID alternative
             article_branch: Article branch number (default 0)
+            source_lines: direct (기본은 직접 행만) | all | none
             oc: Optional OC override
 
         Returns:
             statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
             article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
             reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
-            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?}], fine_schedule_source
-            {decree, mst, byeolpyo, title, pdf_url, parsed, amount_unit, columns}, source_url, warnings
+            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines, source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
+            amount_unit, columns, header_lines}, source_url, warnings
 
         Examples:
             >>> article_penalties(law_name="근로기준법", article=14)
@@ -6581,6 +6587,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if article is None or str(article).strip() == "":
             raise ValueError("'article' is required (e.g. 14 or '76의3')")
         num, branch = normalize_article(article, article_branch)
+        sl_mode = str(source_lines or "direct").strip().lower()
+        if sl_mode not in ("direct", "all", "none"):
+            raise ValueError("'source_lines' must be 'direct', 'all' or 'none'")
         resolved_oc = resolve_oc(override_oc=oc)
         from .upstream_count import run_counted
         from . import article_penalties as ap
@@ -6631,6 +6640,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "source_url": law_page_url(law_label, art_label),
         }
         schedule_note = ""
+        n_found_rows = 0
         if len(penalties) > PENALTIES_LIST_MAX:
             out["penalties_total"] = len(penalties)
             warnings.append(f"penalties는 {PENALTIES_LIST_MAX}/{len(penalties)}건만 싣습니다. 나머지는 법 본문에서 확인하세요.")
@@ -6686,6 +6696,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 warnings.extend(f"확인 필요: {src['byeolpyo']} {w}" for w in res["warnings"])
                                 if res.get("merged_amount_rows"):
                                     src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
+                                for r_ in res["rows"]:
+                                    if sl_mode == "none" or (sl_mode == "direct" and r_["reference_role"] != "direct"):
+                                        r_.pop("source_lines", None)
+                                        r_.pop("source_lines_truncated", None)
+                                if any("source_lines" in r_ for r_ in res["rows"]):
+                                    src["header_lines"] = res["header_lines"]
+                                    src["source_lines_note"] = (
+                                        "header_lines와 각 행의 source_lines는 별표 원문 줄(상자 그리기 문자 포함)입니다. 금액·근거는 이 원문으로 대조하세요. "
+                                        "matched_in이 sub_row인 행은 부모 행 전체 줄을 받으므로 다른 하위 행의 금액도 포함될 수 있음."
+                                        + (" 직접 가리키지 않는 행(준용·설명·제외)에는 싣지 않았습니다(source_lines='all'로 요청)." if sl_mode == "direct" else "")
+                                        + " 응답이 커지면 원문 줄을 더 싣지 않고 source_lines_truncated로 표시합니다.")
+                                elif sl_mode == "direct" and res["rows"]:
+                                    src["source_lines_note"] = "준용 행 원문은 source_lines='all'로 요청하세요."
                                 rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
                                 if not res["rows"]:
                                     warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
@@ -6699,6 +6722,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
                             out["fine_schedule_total"] = len(rows)
                         out["fine_schedule"] = rows[:FINE_ROWS_MAX]
+                        n_found_rows = len(rows)
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
                         def _n(role): return sum(1 for r in rows if r["reference_role"] == role)
@@ -6737,11 +6761,81 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                          "(\"벌칙 없음\"이 아닙니다)." + schedule_note + tail_ind + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
                          "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
-        out = {"statement": statement, **out}
         out["scanned_articles"] = found["scanned"]
         out["upstream_calls"] = used
         if warnings:
             out["warnings"] = warnings
+        # the answer is held to about PENALTIES_TARGET_CHARS of pretty JSON (the wire format; the app cuts at 24,000):
+        # tail first, 간접 fine_schedule rows, then clause_text of 간접 penalties, then 간접 penalties. Direct rows,
+        # statement, unit and warnings are never cut.
+        def _pretty(o) -> int:
+            return len(json.dumps(o, ensure_ascii=False, indent=2, default=str))
+
+        srcs = out.get("fine_schedule_source")
+        srcs = srcs if isinstance(srcs, list) else [srcs] if srcs else []
+
+        def _stmt() -> str:      # the counts in the statement are the found ones and, when cut, the ones in the answer
+            st = statement
+            shown = len(out["fine_schedule"])
+            if n_found_rows and shown < n_found_rows:
+                head = f"{n_found_rows}개 행("
+                assert head in st
+                st = st.replace(head, head + (f"응답에는 {shown}개; " if shown else "응답 크기 때문에 싣지 않음; "), 1)
+            ind_shown = len(out.get("indirect_penalties") or [])
+            if indirect and ind_shown < len(indirect):
+                old = f"조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다."
+                new = (f"조항 {len(indirect)}건(응답에는 {ind_shown}건)은 indirect_penalties에 따로 있습니다." if ind_shown
+                       else f"조항 {len(indirect)}건은 응답 크기 때문에 생략했습니다(indirect_penalties_total에 건수).")
+                st = st.replace(old, new, 1)
+            return st
+
+        def _bare() -> dict:      # the answer without 별표 lines (they are budgeted last)
+            def _strip(o):
+                return {k: v for k, v in o.items() if k not in ("source_lines", "header_lines")}
+            fs = out.get("fine_schedule_source")
+            return {**out, "statement": _stmt(), "fine_schedule": [_strip(r) for r in out["fine_schedule"]],
+                    **({"fine_schedule_source": [_strip(x) for x in fs] if isinstance(fs, list) else _strip(fs)} if fs else {})}
+
+        n_rows = len(out["fine_schedule"])
+        cut_rows = cut_clause = cut_ind = 0
+        def _reserve() -> int:      # the keys a row/source keeps even when its lines are cut to nothing
+            return 90 * sum("source_lines" in r for r in out["fine_schedule"]) + 60 * sum("header_lines" in x for x in srcs)
+
+        while _pretty(_bare()) + _reserve() > PENALTIES_TARGET_CHARS:
+            ind = out.get("indirect_penalties") or []
+            if any(r["reference_role"] != "direct" for r in out["fine_schedule"]):
+                i = max(i for i, r in enumerate(out["fine_schedule"]) if r["reference_role"] != "direct")
+                out["fine_schedule"].pop(i)
+                cut_rows += 1
+            elif any(h.get("clause_text") for h in ind):
+                h = [h for h in ind if h.get("clause_text")][-1]
+                h["clause_text"] = ""
+                h["clause_text_omitted"] = True
+                cut_clause += 1
+            elif ind:
+                ind.pop()
+                cut_ind += 1
+            else:
+                break
+        if cut_rows:
+            out.setdefault("fine_schedule_total", n_rows)
+            warnings.append(f"응답 크기 때문에 직접 가리키지 않는 fine_schedule 행 {cut_rows}건을 뺐습니다(전체 {out['fine_schedule_total']}행). 별표를 직접 확인하세요.")
+        if cut_clause:
+            warnings.append(f"응답 크기 때문에 indirect_penalties {cut_clause}건의 clause_text를 뺐습니다(clause_text_omitted). 법 본문에서 확인하세요.")
+        if cut_ind:
+            warnings.append(f"응답 크기 때문에 indirect_penalties {cut_ind}건을 뺐습니다(indirect_penalties_total은 전체 건수). 법 본문에서 확인하세요.")
+        if warnings:
+            out["warnings"] = warnings
+        # key order: what a size-cut tail would lose goes last (the big fine_schedule), the unit/columns/PDF link
+        # (fine_schedule_source) and warnings come early. Same keys as before, only their order changes.
+        first = ["status", "law", "article", "fine_schedule_source", "warnings"]
+        rest = [k for k in out if k not in first and k != "fine_schedule"]
+        out = {"statement": _stmt(), **{k: out[k] for k in first if k in out},
+               **{k: out[k] for k in rest}, "fine_schedule": out["fine_schedule"]}
+        if any(r.get("source_lines") is not None for r in out["fine_schedule"]) or any("header_lines" in x for x in srcs):
+            ap.limit_source_lines(out["fine_schedule"], [x for x in srcs if "header_lines" in x],
+                                  total=max(0, PENALTIES_TARGET_CHARS - _pretty(_bare()) - _reserve()),
+                                  overhead=12)
         return out
 
     # ==================== PHASE 9: CHAIN TOOLS & UTILITIES ====================
