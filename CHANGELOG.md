@@ -9,7 +9,9 @@ All notable changes to LexLink are documented here in both English and Korean.
 ### Unreleased
 
 #### `raw_content` is opt-in on article answers (issue #102)
-- `law_josub`, `eflaw_josub`, and `law_service` / `eflaw_service` with `jo` no longer include `raw_content` by default: it is the upstream JSON/XML as an escaped string, and the same text is already in `article`, `statement`, `deleted_units`, `source_url`, `law` (#64, #93). New optional parameter `include_raw` (boolean, default false, same name on all four tools); `include_raw=true` returns exactly the previous response.
+- `law_josub`, `eflaw_josub`, and `law_service` / `eflaw_service` with `jo` no longer include `raw_content` by default (it is the upstream body as an escaped string). New optional parameter `include_raw` (boolean, default false, same name on all four tools); `include_raw=true` returns exactly the previous response.
+- What only `raw_content` carried is now in additive structured fields, so nothing is lost by default: `article.reference_notes` (조문참고자료 verbatim, incl. 헌재 위헌/헌법불합치 notices and 본조신설/전문개정 notes), `article.context` (편/장/절 headings just before the article), `article.revision` (`type`, `date_text` from 조문제개정유형/조문제개정일자문자열) and `revision` on a 항, and `law.ministry`, `law.amendment_type`, `law.law_kind`. A notice naming 위헌 or 헌법불합치 is also flagged at the end of `statement`, e.g. `[헌법불합치 2018헌바115 2022.10.27 — 조문참고자료 참조]` (only that the original text has it; no verdict). Only the full 기본정보 and fields unknown to the structured view stay raw-only: if the upstream article carries a non-empty field the structured view does not map, `raw_content` is kept.
+- The raw drop happens before the SLIM_RESPONSE size guard, so SLIM measures what is sent (소득세법 제52조 `law_service`: 14,661 bytes cut with `truncated` before; 10,167 bytes whole now). `include_raw=true` behaves as before.
 - Only a successful article answer that carries the structured `article` is slimmed. Whole-law, TOC (`lexlink_toc`), paged/size-limited views, search answers and error answers keep `raw_content` / their shape unchanged, as do `_meta["lexlink/policy"]` and the error message prefixes. Tools that read articles internally (`citation_verdicts`, `law_as_of`, `article_citation`, ...) still use the full upstream body.
 - Measured 2026-12-14 (JSON, bytes of the response): 민법 제840조 5,055 -> 1,766 (`law_josub`), 근로기준법 제23조 4,059 -> 1,631, 형법 제250조 3,466 -> 1,076.
 - Deploy note: LexAgent 0.1.1 reads `raw_content`; deploy to production after 0.1.2 is confirmed installed.
@@ -873,7 +875,9 @@ All notable changes to LexLink are documented here in both English and Korean.
 ### 미배포 (Unreleased)
 
 #### 조문 단위 응답의 `raw_content`는 요청할 때만 (이슈 #102)
-- `law_josub`, `eflaw_josub`, `jo`를 준 `law_service`/`eflaw_service`는 기본 응답에 `raw_content`를 담지 않는다. 업스트림 JSON/XML을 이스케이프한 문자열이고, 같은 본문을 `article`, `statement`, `deleted_units`, `source_url`, `law`(#64, #93)가 이미 준다. 선택 인자 `include_raw`(boolean, 기본 false, 네 도구 같은 이름)를 `true`로 주면 예전 응답과 같다.
+- `law_josub`, `eflaw_josub`, `jo`를 준 `law_service`/`eflaw_service`는 기본 응답에 `raw_content`(업스트림 본문을 이스케이프한 문자열)를 담지 않는다. 선택 인자 `include_raw`(boolean, 기본 false, 네 도구 같은 이름)를 `true`로 주면 예전 응답과 같다.
+- `raw_content`에만 있던 정보는 구조화 필드(추가)로 옮겼다: `article.reference_notes`(조문참고자료 원문 목록; 헌재 위헌·헌법불합치 고지, 본조신설·전문개정 주석 포함), `article.context`(조문 바로 앞 편·장·절 제목), `article.revision`(`type`, `date_text`: 조문제개정유형·조문제개정일자문자열)과 항의 `revision`, `law.ministry`, `law.amendment_type`, `law.law_kind`. 위헌·헌법불합치 고지가 있으면 `statement` 끝에 `[헌법불합치 2018헌바115 2022.10.27 — 조문참고자료 참조]`처럼 표시한다(원문에 있다는 사실만, 판정 아님). 기본정보 전체와 구조화 필드가 모르는 필드만 raw 전용으로 남고, 업스트림 조문에 구조화 필드가 옮기지 못한 비어 있지 않은 필드가 있으면 `raw_content`를 남긴다.
+- raw 제거는 SLIM_RESPONSE 크기 제한보다 먼저 이루어져 실제로 나가는 크기를 잰다(소득세법 제52조 `law_service`: 전: 14,661바이트로 잘리고 `truncated`, 후: 10,167바이트 전체). `include_raw=true`는 예전과 같다.
 - 구조화 필드 `article`이 붙은 성공 응답만 줄어든다. 전문, 목차(`lexlink_toc`), 쪽 넘김·크기 제한 응답, 검색 응답, 오류 응답은 `raw_content`와 모양이 그대로이고 `_meta["lexlink/policy"]`, 오류 메시지 접두어도 같다. `citation_verdicts`, `law_as_of`, `article_citation` 등 내부에서 조문을 읽는 도구는 계속 원본 전체를 쓴다.
 - 2026-12-14 실측(JSON, 응답 바이트): 민법 제840조 5,055 -> 1,766(`law_josub`), 근로기준법 제23조 4,059 -> 1,631, 형법 제250조 3,466 -> 1,076.
 - 배포 조건: LexAgent 0.1.1은 `raw_content`를 읽으므로 0.1.2 설치를 확인한 뒤 운영에 반영한다.

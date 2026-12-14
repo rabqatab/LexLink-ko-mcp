@@ -258,7 +258,8 @@ def test_law_object_json_and_xml():
     j = _struct("law_001706_jo084000", "JSON")["law"]
     assert j == _struct("law_001706_jo084000", "XML")["law"]
     assert j["law_name"] == "민법" and j["law_id"] == "001706" and j["effective_date"] == "2026-03-17"
-    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date", "promulgation_date", "promulgation_no"}
+    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date", "promulgation_date", "promulgation_no",
+                     "ministry", "amendment_type", "law_kind"}
     assert build_article_struct(_raw("law_001706_jo084000", "JSON"), "JSON", mst="288701")["law"]["mst"] == "288701"
 
 
@@ -267,7 +268,7 @@ def test_law_object_json_and_xml():
 def test_tools_carry_law_object(tool, name):
     r = tool(name, id="001706", jo=840)
     assert set(r["law"]) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date",
-                             "promulgation_date", "promulgation_no"}
+                             "promulgation_date", "promulgation_no", "ministry", "amendment_type", "law_kind"}
     assert r["law"]["law_name"] == "민법" and r["law"]["law_id"] == "001706" and r["law"]["mst"] is None
     assert r["law"]["promulgation_date"] == "2026-03-17" and r["law"]["promulgation_no"] == "21454"
 
@@ -312,3 +313,67 @@ def test_law_tool_future_version_prints_version_date_not_unit_date():
     d = _staged("20270610", "20261210")          # changed unit: 조문시행일자 older than the future version
     s = build_article_struct(json.dumps(d), "JSON", today="2026-12-13", law_target=True)
     assert "2027-06-10 시행 판(오늘 기준 시행 전 판" in s["statement"] and "2026-12-10" not in s["statement"]
+
+
+# ---------- #102: what only raw_content carried is now in the structured fields ----------
+
+def _notes_raw():
+    return (FIX / "law_service_jo_notes.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_reference_notes_context_revision_and_law_extras():
+    s = build_article_struct(_notes_raw(), "JSON", jo_code="000700")
+    a = s["article"]
+    assert a["reference_notes"][0].startswith("[헌법불합치, 2099헌바1, 2099.1.2") and a["reference_notes"][1] == "[본조신설 2020.1.1]"
+    assert a["context"] == ["제2장 합성의 죄", "제1절 총칙"]
+    assert a["revision"] == {"type": "일부개정", "date_text": "2025.12.1"}
+    assert s["statement"].endswith("[헌법불합치 2099헌바1 2099.1.2 — 조문참고자료 참조]")
+    assert s["law"]["ministry"] == "합성부" and s["law"]["amendment_type"] == "일부개정" and s["law"]["law_kind"] == "법률"
+
+
+@pytest.mark.unit
+def test_no_notes_means_no_new_article_keys():
+    a = _struct("law_001706_jo084000")["article"]
+    assert not {"reference_notes", "context", "revision"} & set(a)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["law_service", "eflaw_service"])
+def test_default_response_keeps_the_notices(monkeypatch, name):
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": _notes_raw()}
+    get_cache().invalidate()
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    fn = server_mod.create_server()._tool_manager.get_tool(name).fn
+    r = fn(id="009999", jo=7)
+    assert "raw_content" not in r
+    assert r["article"]["reference_notes"][0].startswith("[헌법불합치") and "헌법불합치 2099헌바1" in r["statement"]
+    assert r["article"]["context"][0] == "제2장 합성의 죄"
+    assert fn(id="009999", jo=7, include_raw=True)["raw_content"] == _notes_raw()
+    get_cache().invalidate()
+
+
+@pytest.mark.unit
+def test_unmapped_upstream_field_keeps_raw_content(monkeypatch):
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["새로생긴키"] = "구조화 필드에 없는 값"
+    raw = json.dumps(d, ensure_ascii=False)
+
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+    get_cache().invalidate()
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    r = server_mod.create_server()._tool_manager.get_tool("law_service").fn(id="009999", jo=7)
+    assert r["raw_content"] == raw and "article" in r
+    get_cache().invalidate()

@@ -31,6 +31,11 @@ ALLOWED_DIFFS = {("initialize", "capabilities", "experimental")}
 EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties"]
 ALLOWED_DIFFS = ALLOWED_DIFFS | {("initialize", "instructions")}
 
+# #102: the four article tools gained the optional `include_raw` parameter (and its description line).
+for _t in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
+    ALLOWED_DIFFS |= {("tools/list", "tools", _t, "inputSchema", "properties", "include_raw"),
+                      ("tools/list", "tools", _t, "description")}
+
 
 def _diff(a, b, path=()):
     if path in ALLOWED_DIFFS:
