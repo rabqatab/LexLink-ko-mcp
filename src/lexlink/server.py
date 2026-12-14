@@ -6640,6 +6640,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "source_url": law_page_url(law_label, art_label),
         }
         schedule_note = ""
+        n_found_rows = 0
         if len(penalties) > PENALTIES_LIST_MAX:
             out["penalties_total"] = len(penalties)
             warnings.append(f"penalties는 {PENALTIES_LIST_MAX}/{len(penalties)}건만 싣습니다. 나머지는 법 본문에서 확인하세요.")
@@ -6721,6 +6722,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
                             out["fine_schedule_total"] = len(rows)
                         out["fine_schedule"] = rows[:FINE_ROWS_MAX]
+                        n_found_rows = len(rows)
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
                         def _n(role): return sum(1 for r in rows if r["reference_role"] == role)
@@ -6772,11 +6774,26 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         srcs = out.get("fine_schedule_source")
         srcs = srcs if isinstance(srcs, list) else [srcs] if srcs else []
 
+        def _stmt() -> str:      # the counts in the statement are the found ones and, when cut, the ones in the answer
+            st = statement
+            shown = len(out["fine_schedule"])
+            if n_found_rows and shown < n_found_rows:
+                head = f"{n_found_rows}개 행("
+                assert head in st
+                st = st.replace(head, head + (f"응답에는 {shown}개; " if shown else "응답 크기 때문에 싣지 않음; "), 1)
+            ind_shown = len(out.get("indirect_penalties") or [])
+            if indirect and ind_shown < len(indirect):
+                old = f"조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다."
+                new = (f"조항 {len(indirect)}건(응답에는 {ind_shown}건)은 indirect_penalties에 따로 있습니다." if ind_shown
+                       else f"조항 {len(indirect)}건은 응답 크기 때문에 생략했습니다(indirect_penalties_total에 건수).")
+                st = st.replace(old, new, 1)
+            return st
+
         def _bare() -> dict:      # the answer without 별표 lines (they are budgeted last)
             def _strip(o):
                 return {k: v for k, v in o.items() if k not in ("source_lines", "header_lines")}
             fs = out.get("fine_schedule_source")
-            return {**out, "statement": statement, "fine_schedule": [_strip(r) for r in out["fine_schedule"]],
+            return {**out, "statement": _stmt(), "fine_schedule": [_strip(r) for r in out["fine_schedule"]],
                     **({"fine_schedule_source": [_strip(x) for x in fs] if isinstance(fs, list) else _strip(fs)} if fs else {})}
 
         n_rows = len(out["fine_schedule"])
@@ -6813,7 +6830,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # (fine_schedule_source) and warnings come early. Same keys as before, only their order changes.
         first = ["status", "law", "article", "fine_schedule_source", "warnings"]
         rest = [k for k in out if k not in first and k != "fine_schedule"]
-        out = {"statement": statement, **{k: out[k] for k in first if k in out},
+        out = {"statement": _stmt(), **{k: out[k] for k in first if k in out},
                **{k: out[k] for k in rest}, "fine_schedule": out["fine_schedule"]}
         if any(r.get("source_lines") is not None for r in out["fine_schedule"]) or any("header_lines" in x for x in srcs):
             ap.limit_source_lines(out["fine_schedule"], [x for x in srcs if "header_lines" in x],

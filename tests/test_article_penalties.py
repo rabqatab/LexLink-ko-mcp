@@ -455,6 +455,7 @@ def test_tool_fine_reads_the_decree_table(tool):
     assert src["decree"] == "시험법 시행령" and src["parsed"] is True and src["amount_unit"] == "만원"
     assert src["pdf_url"] == "https://www.law.go.kr/LSW/flDownload.do?flSeq=1"
     assert "시행령 별표 2" in out["statement"] and "1개 행" in out["statement"]
+    assert "응답에는" not in out["statement"] and "1개 행(직접 1행" in out["statement"]
     assert len(service_calls()) == 2
     assert out["upstream_calls"] <= TOOL_POLICIES["article_penalties"]["upstream_calls"] == 5
     assert "OC" not in json.dumps(out) or "test" not in json.dumps(out)
@@ -1259,6 +1260,9 @@ def test_tool_big_answer_is_held_to_pretty_size_and_cuts_indirect_first(tool):
     assert out["fine_schedule_total"] == 20 and len(out["fine_schedule"]) < 20
     assert any("직접 가리키지 않는 fine_schedule 행" in w for w in out["warnings"])
     assert out["indirect_penalties_total"] == 10
+    n = out["fine_schedule_total"]
+    assert f"{n}개 행(응답에는 {len(out['fine_schedule'])}개; " in out["statement"]
+    assert "응답에는" in out["statement"] or "응답 크기 때문에 생략" in out["statement"]
     assert any("clause_text" in w for w in out["warnings"]) or len(out["indirect_penalties"]) == 10
 
 
