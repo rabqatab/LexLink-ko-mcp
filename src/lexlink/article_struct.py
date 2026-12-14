@@ -94,6 +94,9 @@ def _normalize_article(unit: dict) -> dict:
         if not isinstance(h, dict):
             continue
         p = _unit(_hang_label(h), _text(h.get("항내용")))
+        rev = {k: v for k, v in (("type", _text(h.get("항제개정유형"))), ("date_text", _text(h.get("항제개정일자문자열")))) if v}
+        if rev:
+            p["revision"] = rev
         items = []
         for x in _as_list(h.get("호")):
             if not isinstance(x, dict):
@@ -110,6 +113,99 @@ def _normalize_article(unit: dict) -> dict:
             wrapper = {"호": direct}
             return _normalize_article({**{k: v for k, v in unit.items() if k != "호"}, "항": wrapper})
     return {"paragraphs": paragraphs}
+
+
+# Keys of a 조문단위 / 항 / 호 / 목 object that the structured article carries (text, labels, notes,
+# revision) or that only hold bookkeeping (키, 변경여부, 이동). A non-empty key outside these means
+# raw_content holds something the structured fields do not (#102 safeguard).
+_UNIT_KEYS = {"조문번호", "조문가지번호", "조문시행일자", "조문변경여부", "조문이동이전", "조문이동이후", "조문키", "조문내용",
+              "조문제목", "조문여부", "항", "호", "조문참고자료", "조문제개정유형", "조문제개정일자문자열"}
+_HANG_KEYS = {"항번호", "항가지번호", "항내용", "호", "항제개정유형", "항제개정일자문자열"}
+_HO_KEYS = {"호번호", "호가지번호", "호내용", "목"}
+_MOK_KEYS = {"목번호", "목가지번호", "목내용"}
+_TOP_KEYS = {"법령키", "기본정보", "조문"}
+
+
+def _filled(v: Any) -> bool:
+    return not (v is None or v == "" or v == [] or v == {} or (isinstance(v, str) and not v.strip()))
+
+
+def _has_extra(v: Any) -> bool:
+    if isinstance(v, dict):
+        return any(k != "content" and _filled(x) for k, x in v.items()) or _has_extra(v.get("content"))
+    if isinstance(v, list):
+        return any(_has_extra(x) for x in v)
+    return False
+
+
+def unmapped_keys(data: Optional[dict]) -> list:
+    """Non-empty keys of the article payload that article/law do not carry (empty list: nothing is lost
+    by dropping raw_content). Looks at the top level, 조문, every 조문단위 and its 항/호/목."""
+    if not isinstance(data, dict) or len(data) != 1:
+        return ["<root>"]
+    root = next(iter(data.values()))
+    if not isinstance(root, dict):
+        return ["<root>"]
+    out = [f"법령.{k}" for k, v in root.items() if k not in _TOP_KEYS and _filled(v)]
+    jo = root.get("조문")
+    if isinstance(jo, dict):
+        out += [f"조문.{k}" for k, v in jo.items() if k != "조문단위" and _filled(v)]
+
+    def walk(node, allowed, path, nxt):
+        for x in _as_list(node):
+            if not isinstance(x, dict):
+                if _filled(x):
+                    out.append(path)
+                continue
+            out.extend(f"{path}.{k}" for k, v in x.items() if k not in allowed and _filled(v))
+            # a known text key whose value is a dict/list holding more than text (_text keeps only `content`)
+            out.extend(f"{path}.{k}" for k, v in x.items() if k in allowed and k not in ("항", "호", "목") and _has_extra(v))
+            for key, (a, nx) in nxt.items():
+                if key in x:
+                    walk(x[key], a, f"{path}.{key}", nx)
+
+    mok = {}
+    ho = {"목": (_MOK_KEYS, mok)}
+    hang = {"호": (_HO_KEYS, ho)}
+    walk(_find_units(data), _UNIT_KEYS, "조문단위", {"항": (_HANG_KEYS, hang), "호": (_HO_KEYS, ho)})
+    return out
+
+
+_NOTICE_RE = re.compile(r"\[\s*(단순\s*위헌|한정\s*위헌|한정\s*합헌|헌법\s*불합치|위헌)(?:\s*결정)?\s*[,，]\s*([^\]]*)")
+_NOTICE_DATE_RE = re.compile(r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}")
+_CASE_NO_RE = re.compile(r"\d{2,4}\s*헌[가-힣A-Za-z]+\s*\d+")
+
+
+_CASE_CHAIN_RE = re.compile(r"(?:\s*" + _CASE_NO_RE.pattern + r"(?:\s*\(병합\))?\s*[,，]?)*")
+
+
+def _decision_tags(notes: list) -> list:
+    """One item per 헌재 결정 고지 written in the bracket form `[<결정유형>, <사건번호>, <날짜>, ...]` in a 조문참고자료,
+    e.g. "헌법불합치 2017헌바127(2019.4.11)". A note that only says an amendment followed a decision
+    ("...헌법재판소에서 위헌결정된 이 조를 개정함") has no such bracket and yields nothing. The decision
+    type is copied as written (한정합헌 stays 한정합헌); no verdict is added."""
+    items = []
+    for n in notes:
+        for m in _NOTICE_RE.finditer(n):
+            kind, body = re.sub(r"\s+", "", m.group(1)), m.group(2)
+            lead = _CASE_CHAIN_RE.match(body)   # only the case numbers right after the type, not ones cited later
+            cases = [re.sub(r"\s+", "", c) for c in _CASE_NO_RE.findall(lead.group(0) if lead else "")]
+            d = _NOTICE_DATE_RE.search(body)
+            date = re.sub(r"\s+", "", d.group(0)) if d else ""
+            if not cases and not date:
+                continue
+            item = kind + (f" {cases[0]}" if cases else "")
+            if len(cases) > 1:
+                item += f" 외 {len(cases) - 1}건 병합"
+            items.append(item + (f"({date})" if date else ""))
+    return items
+
+
+def _decision_statement_tail(items: list) -> str:
+    if not items:
+        return ""
+    shown = "; ".join(items[:2]) + (f" 외 {len(items) - 2}건" if len(items) > 2 else "")
+    return f" [조문참고자료: {shown} 고지]"
 
 
 def _article_label(unit: dict) -> Optional[str]:
@@ -284,6 +380,23 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
         article["deleted_on"] = art_deleted_on
     if unit_label:
         article["unit"] = unit_label
+    # #102: what only raw_content carried for this article
+    notes = [t for t in (_text(x) for x in _as_list(unit.get("조문참고자료"))) if t]
+    if notes:
+        article["reference_notes"] = notes
+    idx = next((i for i, u in enumerate(units) if u is unit), 0)
+    ctx = []
+    for u in reversed(units[:idx]):   # the 편/장/절/관 heading units right before the article
+        if str(u.get("조문여부") or "조문").strip() == "조문":
+            break
+        if _text(u.get("조문내용")):
+            ctx.insert(0, _text(u.get("조문내용")))
+    if ctx:
+        article["context"] = ctx
+    rev = {k: v for k, v in (("type", _text(unit.get("조문제개정유형"))),
+                             ("date_text", _text(unit.get("조문제개정일자문자열")))) if v}
+    if rev:
+        article["revision"] = rev
 
     head = " ".join(x for x in (law_name, label) if x)
     if title:
@@ -309,13 +422,16 @@ def build_article_struct(raw_content: Optional[str], response_type: str,
         counts += f", 삭제 {len(deleted_units)}개"
     bits.append(counts)
     statement = ", ".join(bits)
+    statement += _decision_statement_tail(_decision_tags(notes))
 
     out = {"statement": statement, "article": article, "deleted_units": deleted_units,
            "source_url": _source_url(law_name, label, mst, ef_yd or _raw_date(info.get("시행일자")))}
     law_mst = _text(info.get("법령일련번호")) or (str(mst) if mst and str(mst).isdigit() else None)
     out["law"] = {"law_name": law_name, "law_id": _text(info.get("법령ID")) or None, "mst": law_mst or None,
                   "effective_date": version_date, "text_effective_date": text_effective,
-                  "promulgation_date": _fmt_date(info.get("공포일자")), "promulgation_no": _text(info.get("공포번호")) or None}
+                  "promulgation_date": _fmt_date(info.get("공포일자")), "promulgation_no": _text(info.get("공포번호")) or None,
+                  "ministry": _text(info.get("소관부처")) or None, "amendment_type": _text(info.get("제개정구분")) or None,
+                  "law_kind": _text(info.get("법종구분")) or None}
     if ef_yd and not law_target and text_effective and version_date and text_effective != version_date:
         want = _fmt_date(ef_yd) or version_date
         call = f"eflaw_service({'mst=' + law_mst + ', ' if law_mst else ''}ef_yd={_raw_date(ef_yd) or ef_yd})"

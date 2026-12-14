@@ -28,7 +28,7 @@ from . import __version__
 from .client import LawAPIClient, redact_oc
 from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
-from .article_struct import build_article_struct, law_page_url, parse_body
+from .article_struct import build_article_struct, law_page_url, parse_body, unmapped_keys
 from .statements import STATEMENT_TOOLS, with_statement
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
@@ -296,6 +296,42 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # #71: the MCP-facing call of the core tools also gets a one-line `statement` as its first
     # key (statements.py, additive). The function returned to this module (used when one tool
     # calls another) stays without it, so embedded results do not change.
+    # #102: the four article tools leave `raw_content` out of their MCP-facing answer unless
+    # include_raw=true. Only here (after the structured fields are attached, before the statement and the
+    # size guard): the function returned to this module keeps the full raw for internal readers.
+    RAW_OPT_IN_TOOLS = frozenset({"law_josub", "eflaw_josub", "law_service", "eflaw_service"})
+
+    def _drop_raw_unless_asked(fn):
+        sig = inspect.signature(fn)
+
+        def finish(res, a, kw):
+            if not isinstance(res, dict) or res.get("status") != "ok" or "raw_content" not in res:
+                return res
+            try:
+                args = sig.bind_partial(*a, **kw).arguments
+            except TypeError:
+                return res
+            if args.get("include_raw") or not args.get("jo"):
+                return res
+            # only when the structured article is there to replace it (not for a TOC/paged/cut view)
+            if "article" not in res or "lexlink_toc" in res or res.get("truncated") or res.get("next_offset") is not None:
+                return res
+            # keep raw_content when it holds anything the structured fields do not carry
+            if unmapped_keys(parse_body(res.get("raw_content"), str(res.get("upstream_type") or "JSON"))):
+                return res
+            return {k: v for k, v in res.items() if k != "raw_content"}
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def awrapper(*a, **kw):
+                return finish(await fn(*a, **kw), a, kw)
+            return awrapper
+
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            return finish(fn(*a, **kw), a, kw)
+        return wrapper
+
     def _guarded_tool(*args, **kwargs):
         def decorate(fn):
             name = kwargs.get("name") or fn.__name__
@@ -303,7 +339,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             guarded = slim_limited(fn)
             if name in STATEMENT_TOOLS:
                 limit = functools.partial(enforce_slim_limit, note=slim_hint(inspect.signature(fn).parameters))
-                _register_tool(*args, meta=meta, **kwargs)(with_statement(name, fn, limit=limit))
+                # raw is dropped before the size guard, so SLIM_RESPONSE measures what is sent
+                wrapped = with_statement(name, _drop_raw_unless_asked(fn) if name in RAW_OPT_IN_TOOLS else fn, limit=limit)
+                _register_tool(*args, meta=meta, **kwargs)(wrapped)
                 return guarded
             return _register_tool(*args, meta=meta, **kwargs)(guarded)
         return decorate
@@ -975,6 +1013,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         chr_cls_cd: Optional[str] = None,
         lm: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1015,6 +1054,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1087,6 +1135,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         max_chars: Optional[int] = None,
         lang: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1123,6 +1172,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1178,6 +1236,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1210,6 +1269,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1269,6 +1337,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string), on top of the answer (previous response plus the added fields; not byte-identical). Default false: an article answer leaves it out because its text, 항/호/목, 조문참고자료(`article.reference_notes`, incl. 헌재 고지), 편·장·절 context (`article.context`), revision annotation and 기본정보 essentials are in the structured fields; only the full 기본정보 and any field the structured view does not carry are raw-only (if an unmapped field is present raw_content is kept). Whole-law/TOC/paged views always carry it. (기본 제외, 필요하면 true)")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1297,6 +1366,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
+                its text, 항/호/목, `article.reference_notes` (조문참고자료, incl. 헌재 위헌·헌법불합치 notices),
+                `article.context` (편·장·절 headings), `article.revision`, `deleted_units`, `source_url` and `law`
+                are in the structured fields. Raw-only: the full 기본정보 and any upstream field the structured view
+                does not carry (then raw_content is kept). true adds `raw_content` to that answer, i.e. the previous
+                response plus the added fields (`article.reference_notes/context/revision`, `law.ministry/
+                amendment_type/law_kind`, the 조문참고자료 flag at the end of `statement`); it is not byte-identical
+                to the old one, and under SLIM_RESPONSE its size budget is the larger one (more answers get cut).
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 raw_content 추가)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 

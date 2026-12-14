@@ -147,7 +147,7 @@ def tool(monkeypatch):
 @pytest.mark.parametrize("name", ["law_josub", "eflaw_josub", "law_service", "eflaw_service"])
 @pytest.mark.parametrize("t", ["JSON", "XML"])
 def test_tools_add_fields_and_keep_raw_content(tool, name, t):
-    r = tool(name, id="001706", jo=840, type=t)
+    r = tool(name, id="001706", jo=840, type=t, include_raw=True)
     assert r["raw_content"] == _raw("law_001706_jo084000", t)
     assert r["article"]["label"] == "제840조" and r["statement"].startswith("민법 제840조")
     assert r["deleted_units"] == [] and r["source_url"].startswith("https://www.law.go.kr/")
@@ -258,7 +258,8 @@ def test_law_object_json_and_xml():
     j = _struct("law_001706_jo084000", "JSON")["law"]
     assert j == _struct("law_001706_jo084000", "XML")["law"]
     assert j["law_name"] == "민법" and j["law_id"] == "001706" and j["effective_date"] == "2026-03-17"
-    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date", "promulgation_date", "promulgation_no"}
+    assert set(j) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date", "promulgation_date", "promulgation_no",
+                     "ministry", "amendment_type", "law_kind"}
     assert build_article_struct(_raw("law_001706_jo084000", "JSON"), "JSON", mst="288701")["law"]["mst"] == "288701"
 
 
@@ -267,7 +268,7 @@ def test_law_object_json_and_xml():
 def test_tools_carry_law_object(tool, name):
     r = tool(name, id="001706", jo=840)
     assert set(r["law"]) == {"law_name", "law_id", "mst", "effective_date", "text_effective_date",
-                             "promulgation_date", "promulgation_no"}
+                             "promulgation_date", "promulgation_no", "ministry", "amendment_type", "law_kind"}
     assert r["law"]["law_name"] == "민법" and r["law"]["law_id"] == "001706" and r["law"]["mst"] is None
     assert r["law"]["promulgation_date"] == "2026-03-17" and r["law"]["promulgation_no"] == "21454"
 
@@ -312,3 +313,131 @@ def test_law_tool_future_version_prints_version_date_not_unit_date():
     d = _staged("20270610", "20261210")          # changed unit: 조문시행일자 older than the future version
     s = build_article_struct(json.dumps(d), "JSON", today="2026-12-13", law_target=True)
     assert "2027-06-10 시행 판(오늘 기준 시행 전 판" in s["statement"] and "2026-12-10" not in s["statement"]
+
+
+# ---------- #102: what only raw_content carried is now in the structured fields ----------
+
+def _notes_raw():
+    return (FIX / "law_service_jo_notes.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_reference_notes_context_revision_and_law_extras():
+    s = build_article_struct(_notes_raw(), "JSON", jo_code="000700")
+    a = s["article"]
+    assert a["reference_notes"][0].startswith("[헌법불합치, 2099헌바1, 2099.1.2") and a["reference_notes"][1] == "[본조신설 2020.1.1]"
+    assert a["context"] == ["제2장 합성의 죄", "제1절 총칙"]
+    assert a["revision"] == {"type": "일부개정", "date_text": "2025.12.1"}
+    assert s["statement"].endswith("[조문참고자료: 헌법불합치 2099헌바1(2099.1.2) 고지]")
+    assert s["law"]["ministry"] == "합성부" and s["law"]["amendment_type"] == "일부개정" and s["law"]["law_kind"] == "법률"
+
+
+@pytest.mark.unit
+def test_no_notes_means_no_new_article_keys():
+    a = _struct("law_001706_jo084000")["article"]
+    assert not {"reference_notes", "context", "revision"} & set(a)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["law_service", "eflaw_service"])
+def test_default_response_keeps_the_notices(monkeypatch, name):
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": _notes_raw()}
+    get_cache().invalidate()
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    fn = server_mod.create_server()._tool_manager.get_tool(name).fn
+    r = fn(id="009999", jo=7)
+    assert "raw_content" not in r
+    assert r["article"]["reference_notes"][0].startswith("[헌법불합치") and "헌법불합치 2099헌바1(2099.1.2)" in r["statement"]
+    assert r["article"]["context"][0] == "제2장 합성의 죄"
+    assert fn(id="009999", jo=7, include_raw=True)["raw_content"] == _notes_raw()
+    get_cache().invalidate()
+
+
+@pytest.mark.unit
+def test_unmapped_upstream_field_keeps_raw_content(monkeypatch):
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["새로생긴키"] = "구조화 필드에 없는 값"
+    raw = json.dumps(d, ensure_ascii=False)
+
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def get(self, endpoint, params, response_type="JSON"):
+            return {"status": "ok", "request_id": "fake", "upstream_type": "JSON", "raw_content": raw}
+    get_cache().invalidate()
+    monkeypatch.setattr(server_mod, "LawAPIClient", C)
+    monkeypatch.setenv("OC", "unit-test-oc")
+    r = server_mod.create_server()._tool_manager.get_tool("law_service").fn(id="009999", jo=7)
+    assert r["raw_content"] == raw and "article" in r
+    get_cache().invalidate()
+
+
+from lexlink.article_struct import _decision_tags, unmapped_keys  # noqa: E402
+
+
+@pytest.mark.unit
+def test_history_only_note_gets_no_statement_flag():
+    # shape of 공직선거법 15: an amendment that followed a decision, not a notice about the current text
+    n = ["[2004.3.12 법률 제7189호에 의하여 2001.7.19 헌법재판소에서 위헌결정된 이 조를 개정함]"]
+    assert _decision_tags(n) == []
+
+
+@pytest.mark.unit
+def test_mixed_history_and_notice_flags_only_the_notice():
+    n = ["[전문개정 2004.3.12][2004.3.12 법률 제7189호에 의하여 헌법재판소에서 위헌결정된 이 조를 개정함]",
+         "[단순위헌, 2099헌가1, 2099.1.29 합성법 제9조는 헌법에 위반된다]"]
+    assert _decision_tags(n) == ["단순위헌 2099헌가1(2099.1.29)"]
+
+
+@pytest.mark.unit
+def test_several_notices_are_all_named_and_long_lists_are_cut():
+    n = ["[헌법불합치, 2099헌바1, 2099헌바2(병합), 2099.1.2 ...]", "[한정합헌, 2098헌마3, 2098.5.6 ...]",
+         "[위헌, 2097헌가4, 2097.7.8 ...]"]
+    t = _decision_tags(n)
+    assert t == ["헌법불합치 2099헌바1 외 1건 병합(2099.1.2)", "한정합헌 2098헌마3(2098.5.6)", "위헌 2097헌가4(2097.7.8)"]
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["조문참고자료"] = n
+    st = build_article_struct(json.dumps(d, ensure_ascii=False), "JSON")["statement"]
+    assert st.endswith("[조문참고자료: 헌법불합치 2099헌바1 외 1건 병합(2099.1.2); 한정합헌 2098헌마3(2098.5.6) 외 1건 고지]")
+    assert "위헌 판단" not in st
+
+
+@pytest.mark.unit
+def test_history_only_article_statement_has_no_bracket():
+    d = json.loads(_notes_raw())
+    d["법령"]["조문"]["조문단위"][-1]["조문참고자료"] = ["[2004.3.12 법률 제7189호에 의하여 헌법재판소에서 위헌결정된 이 조를 개정함]"]
+    s = build_article_struct(json.dumps(d, ensure_ascii=False), "JSON")
+    assert "조문참고자료" not in s["statement"] and s["article"]["reference_notes"][0].endswith("개정함]")
+
+
+@pytest.mark.unit
+def test_unmapped_keys_sees_nested_dict_inside_known_key():
+    d = json.loads(_notes_raw())
+    assert unmapped_keys(d) == []
+    d["법령"]["조문"]["조문단위"][-1]["조문제목"] = {"content": "합성", "새속성": "x"}
+    assert unmapped_keys(d) == ["조문단위.조문제목"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("note,expected", [
+    ("[헌법 불합치, 2099헌바1, 2099.9.24 합성법 제1조는 ...]", ["헌법불합치 2099헌바1(2099.9.24)"]),
+    ("[단순 위헌, 2099헌가2, 2099.2.28 ...]", ["단순위헌 2099헌가2(2099.2.28)"]),
+    ("[한정 합헌, 2099헌마3, 2099.3.1 ...]", ["한정합헌 2099헌마3(2099.3.1)"]),
+    ("[헌법불합치, 2099헌마4]", ["헌법불합치 2099헌마4"]),                       # no date
+    ("[한정위헌, 90헌마82, 1992.4.14 ...]", ["한정위헌 90헌마82(1992.4.14)"]),    # two-digit year
+    ("[단순위헌, (1992.4.14) ...]", ["단순위헌(1992.4.14)"]),                      # no case number
+    ("[헌법불합치결정，2099헌바5，2099.1.2 ...]", ["헌법불합치 2099헌바5(2099.1.2)"]),  # fullwidth comma, 결정
+    ("[위헌, 2099헌가6, 2099.1.2 ...][한정합헌, 2098헌마7, 2098.3.4 ...]",
+     ["위헌 2099헌가6(2099.1.2)", "한정합헌 2098헌마7(2098.3.4)"]),             # adjacent notices
+    ("[헌법불합치, 2099헌바8, 2099.1.2 ... 2000헌가5 결정 참조 ...]", ["헌법불합치 2099헌바8(2099.1.2)"]),  # later citation is not a merged case
+    ("[위헌, 2099헌가9 ] 위헌, 2098헌가1, 2098.1.1", ["위헌 2099헌가9"]),            # stops at the closing bracket
+])
+def test_notice_variants(note, expected):
+    assert _decision_tags([note]) == expected

@@ -371,10 +371,10 @@ def test_law_jo_given_unchanged(call):
     StubClient.payload["law"] = law_json(n_units=40)
     StubClient.payload["jo"] = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"},
                                                  "조문": {"조문단위": {"조문번호": "3", "조문내용": "제3조 본문"}}}}, ensure_ascii=False)
-    out = call("law_service", mst="1", jo="000300")
+    out = call("law_service", mst="1", jo="000300", include_raw=True)
     assert out["raw_content"] == StubClient.payload["jo"] and "lexlink_toc" not in out
     StubClient.payload["eflaw"] = StubClient.payload["law"]
-    assert call("eflaw_service", mst="1", ef_yd="20200101", jo="000300")["raw_content"] == StubClient.payload["jo"]
+    assert call("eflaw_service", mst="1", ef_yd="20200101", jo="000300", include_raw=True)["raw_content"] == StubClient.payload["jo"]
 
 
 def test_law_small_without_jo_is_full(call):

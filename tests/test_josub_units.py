@@ -117,7 +117,9 @@ def tool(monkeypatch):
     monkeypatch.setattr(server_mod, "LawAPIClient", Client)
     monkeypatch.setenv("OC", "unit-test-oc")
     server = server_mod.create_server()
-    yield lambda name, **kw: server._tool_manager.get_tool(name).fn(**kw)
+    # these tests read raw_content (#102 made it opt-in), so the four article tools are called with include_raw=True
+    yield lambda name, **kw: server._tool_manager.get_tool(name).fn(
+        **({"include_raw": True, **kw} if name in ("law_josub", "eflaw_josub", "law_service", "eflaw_service") else kw))
     get_cache().invalidate()
 
 
