@@ -6537,7 +6537,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
         article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
-        source_lines: Annotated[str, Field(description="fine_schedule 행에 별표 원문 줄을 붙일 범위: 'direct'(기본, 직접 가리키는 행만), 'all'(준용·설명·제외 행도), 'none'. Which rows carry 별표 source lines.")] = "direct",
+        source_lines: Annotated[str, Field(description="별표 원문 줄: direct(기본, 직접 행만)|all|none")] = "direct",
         oc: Optional[str] = None,
         ctx: Context = None,
     ) -> dict:
@@ -6556,27 +6556,24 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Limits: only this law's own penal provisions are searched. Other laws, the 시행규칙, a 형법 general
         provision or an administrative sanction elsewhere are not checked, and "nothing found" is never
         "no penalty". The 시행령 rows are read from table text; the 별표 itself is the authority.
-        Each fine_schedule row carries source_lines, the verbatim 별표 lines (box-drawing characters included) the
-        row and its 하위 행 occupy, and fine_schedule_source.header_lines the table's column-title lines: 금액은
-        source_lines 원문으로 대조할 수 있음 (caps: 40 lines / 4,000 chars per row, 20,000 chars in all;
-        source_lines_truncated marks a cut).
+        fine_schedule rows carry source_lines, the verbatim 별표 lines (box characters included) of the row and its
+        하위 행, and fine_schedule_source.header_lines the column titles: 금액은 source_lines 원문으로 대조할 수 있음
+        (capped; source_lines_truncated marks a cut).
 
         Args:
             law_name: Law name
             article: Article violated, e.g. 14 or "76의3"
             law_id: 법령ID alternative
             article_branch: Article branch number (default 0)
-            source_lines: "direct" (default: 별표 source lines only on rows that directly name the article), "all"
-                (also 준용·설명·제외 rows) or "none"
+            source_lines: direct (default) | all | none
             oc: Optional OC override
 
         Returns:
             statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
             article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
             reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
-            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines [별표 원문 줄],
-            source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
-            amount_unit, columns, header_lines [표 머리글 원문 줄]}, source_url, warnings
+            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines, source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
+            amount_unit, columns, header_lines}, source_url, warnings
 
         Examples:
             >>> article_penalties(law_name="근로기준법", article=14)
