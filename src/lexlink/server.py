@@ -296,6 +296,39 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # #71: the MCP-facing call of the core tools also gets a one-line `statement` as its first
     # key (statements.py, additive). The function returned to this module (used when one tool
     # calls another) stays without it, so embedded results do not change.
+    # #102: the four article tools leave `raw_content` out of their MCP-facing answer unless
+    # include_raw=true. Only here (after the structured fields, the statement and the size guard
+    # are done): the function returned to this module keeps the full raw for internal readers.
+    RAW_OPT_IN_TOOLS = frozenset({"law_josub", "eflaw_josub", "law_service", "eflaw_service"})
+
+    def _drop_raw_unless_asked(fn):
+        sig = inspect.signature(fn)
+
+        def finish(res, a, kw):
+            if not isinstance(res, dict) or res.get("status") != "ok" or "raw_content" not in res:
+                return res
+            try:
+                args = sig.bind_partial(*a, **kw).arguments
+            except TypeError:
+                return res
+            if args.get("include_raw") or not args.get("jo"):
+                return res
+            # only when the structured article is there to replace it (not for a TOC/paged/cut view)
+            if "article" not in res or "lexlink_toc" in res or res.get("truncated") or res.get("next_offset") is not None:
+                return res
+            return {k: v for k, v in res.items() if k != "raw_content"}
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def awrapper(*a, **kw):
+                return finish(await fn(*a, **kw), a, kw)
+            return awrapper
+
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            return finish(fn(*a, **kw), a, kw)
+        return wrapper
+
     def _guarded_tool(*args, **kwargs):
         def decorate(fn):
             name = kwargs.get("name") or fn.__name__
@@ -303,7 +336,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             guarded = slim_limited(fn)
             if name in STATEMENT_TOOLS:
                 limit = functools.partial(enforce_slim_limit, note=slim_hint(inspect.signature(fn).parameters))
-                _register_tool(*args, meta=meta, **kwargs)(with_statement(name, fn, limit=limit))
+                wrapped = with_statement(name, fn, limit=limit)
+                if name in RAW_OPT_IN_TOOLS:
+                    wrapped = _drop_raw_unless_asked(wrapped)
+                _register_tool(*args, meta=meta, **kwargs)(wrapped)
                 return guarded
             return _register_tool(*args, meta=meta, **kwargs)(guarded)
         return decorate
@@ -975,6 +1011,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         chr_cls_cd: Optional[str] = None,
         lm: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string, exactly the previous response). Default false: for an article answer the same body is in `article`/`statement`, so `raw_content` is left out (조문 응답에서 raw_content는 기본 제외, 필요하면 true). Whole-law/TOC/paged views always carry it.")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1015,6 +1052,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
+                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1087,6 +1127,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         max_chars: Optional[int] = None,
         lang: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string, exactly the previous response). Default false: for an article answer the same body is in `article`/`statement`, so `raw_content` is left out (조문 응답에서 raw_content는 기본 제외, 필요하면 true). Whole-law/TOC/paged views always carry it.")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1123,6 +1164,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
+                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1178,6 +1222,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string, exactly the previous response). Default false: for an article answer the same body is in `article`/`statement`, so `raw_content` is left out (조문 응답에서 raw_content는 기본 제외, 필요하면 true). Whole-law/TOC/paged views always carry it.")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1210,6 +1255,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
+                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -1269,6 +1317,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         ho: Optional[Union[str, int]] = None,
         mok: Optional[str] = None,
         oc: Optional[str] = None,
+        include_raw: Annotated[bool, Field(description="true: also return `raw_content` (the upstream body as an escaped string, exactly the previous response). Default false: for an article answer the same body is in `article`/`statement`, so `raw_content` is left out (조문 응답에서 raw_content는 기본 제외, 필요하면 true). Whole-law/TOC/paged views always carry it.")] = False,
         type: str = "JSON",
         ctx: Context = None,
     ) -> dict:
@@ -1297,6 +1346,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             mok: Sub-item letter: "가", "가목", "가." (needs ho, and hang when the article has numbered 항).
             A hang/ho/mok that does not exist is NOT returned as the whole article: the tool answers
             ARTICLE_NOT_FOUND with a `unit` field naming it (law.go.kr itself ignores it silently).
+            include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`
+                (the same text is in `article`, `statement`, `deleted_units`). true returns it, i.e. the previous response.
+                Whole-law, TOC and paged answers keep `raw_content` either way. (기본 제외, true면 예전 응답)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default), "XML", or "HTML"
 

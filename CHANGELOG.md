@@ -8,6 +8,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `raw_content` is opt-in on article answers (issue #102)
+- `law_josub`, `eflaw_josub`, and `law_service` / `eflaw_service` with `jo` no longer include `raw_content` by default: it is the upstream JSON/XML as an escaped string, and the same text is already in `article`, `statement`, `deleted_units`, `source_url`, `law` (#64, #93). New optional parameter `include_raw` (boolean, default false, same name on all four tools); `include_raw=true` returns exactly the previous response.
+- Only a successful article answer that carries the structured `article` is slimmed. Whole-law, TOC (`lexlink_toc`), paged/size-limited views, search answers and error answers keep `raw_content` / their shape unchanged, as do `_meta["lexlink/policy"]` and the error message prefixes. Tools that read articles internally (`citation_verdicts`, `law_as_of`, `article_citation`, ...) still use the full upstream body.
+- Measured 2026-12-14 (JSON, bytes of the response): 민법 제840조 5,055 -> 1,766 (`law_josub`), 근로기준법 제23조 4,059 -> 1,631, 형법 제250조 3,466 -> 1,076.
+- Deploy note: LexAgent 0.1.1 reads `raw_content`; deploy to production after 0.1.2 is confirmed installed.
+
 #### New tool `article_penalties`: what follows from violating one article (issue #96)
 - Additive (the tool count goes 71 -> 72). Input `law_name` or `law_id`, `article` (14, "76의3"). It reads the law's whole text once and lists the clauses of the same law's 벌칙 chapter (a 편/장/절 title with "벌칙"; otherwise articles titled 벌칙/과태료) that name the article: penal article, 항/호, penalty kinds with the maxima read from the wording (징역/금고/벌금/과태료), the clause text as published, and whether a 양벌규정 names that penal article (`covers` true/false/null; never overclaimed).
 - References match the exact 조 and 가지조문 (제14조 is not 제14조의2), follow "제A조부터 제B조까지" / 내지 ranges (the 가지조문 in between belong to the range) and ignore articles inside 「other law」 quotes.
@@ -865,6 +871,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 조문 단위 응답의 `raw_content`는 요청할 때만 (이슈 #102)
+- `law_josub`, `eflaw_josub`, `jo`를 준 `law_service`/`eflaw_service`는 기본 응답에 `raw_content`를 담지 않는다. 업스트림 JSON/XML을 이스케이프한 문자열이고, 같은 본문을 `article`, `statement`, `deleted_units`, `source_url`, `law`(#64, #93)가 이미 준다. 선택 인자 `include_raw`(boolean, 기본 false, 네 도구 같은 이름)를 `true`로 주면 예전 응답과 같다.
+- 구조화 필드 `article`이 붙은 성공 응답만 줄어든다. 전문, 목차(`lexlink_toc`), 쪽 넘김·크기 제한 응답, 검색 응답, 오류 응답은 `raw_content`와 모양이 그대로이고 `_meta["lexlink/policy"]`, 오류 메시지 접두어도 같다. `citation_verdicts`, `law_as_of`, `article_citation` 등 내부에서 조문을 읽는 도구는 계속 원본 전체를 쓴다.
+- 2026-12-14 실측(JSON, 응답 바이트): 민법 제840조 5,055 -> 1,766(`law_josub`), 근로기준법 제23조 4,059 -> 1,631, 형법 제250조 3,466 -> 1,076.
+- 배포 조건: LexAgent 0.1.1은 `raw_content`를 읽으므로 0.1.2 설치를 확인한 뒤 운영에 반영한다.
 
 #### `article_citation`: law.go.kr 개편 뒤 다시 동작 (이슈 #83)
 - 결함: 모든 호출이 "Could not get lsiSeq for <법령>. Law may not exist or name may be incorrect."로 실패했고, 그래서 `legal_resolver`(와 `chain_full_research`)의 `citations`가 늘 `[]`였다. 원인(2026-12-13 개발 PC에서 실측): law.go.kr이 개편되었다. 한글주소 화면 `/법령/<이름>`에 `lsiSeq=<숫자>` 문자열이 더는 없고(값은 `<input id="lsiSeq" value="284415">`에 있고 JS가 `"lsiSeq=" + el("lsiSeq").value`로 만든다), 조문별 사이드 패널 `LSW/lsSideInfoP.do`는 어떤 입력에도 HTTP 404를 준다. 자동요청 차단 페이지나 이름 매칭 문제는 아니었다.

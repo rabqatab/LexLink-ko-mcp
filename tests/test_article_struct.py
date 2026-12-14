@@ -147,7 +147,7 @@ def tool(monkeypatch):
 @pytest.mark.parametrize("name", ["law_josub", "eflaw_josub", "law_service", "eflaw_service"])
 @pytest.mark.parametrize("t", ["JSON", "XML"])
 def test_tools_add_fields_and_keep_raw_content(tool, name, t):
-    r = tool(name, id="001706", jo=840, type=t)
+    r = tool(name, id="001706", jo=840, type=t, include_raw=True)
     assert r["raw_content"] == _raw("law_001706_jo084000", t)
     assert r["article"]["label"] == "제840조" and r["statement"].startswith("민법 제840조")
     assert r["deleted_units"] == [] and r["source_url"].startswith("https://www.law.go.kr/")
