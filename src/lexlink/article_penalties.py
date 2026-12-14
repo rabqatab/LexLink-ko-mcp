@@ -819,7 +819,9 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         cur = tgt.get("basis", "")
         tgt["basis"] = cur + (" " if cur in ("법", "영", "이 법", "이 영") else "") + piece
 
+    data_off = 1 + sep_idx      # index of data[0] inside ``lines`` (lines[0] is the top border)
     for idx, (s, c) in enumerate(drows):
+        abs_i = data_off + idx
         if c is None:
             if s.startswith("├"):
                 need_new, sub = True, None
@@ -838,6 +840,7 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         if parent is not None and v and (_SUB_RE.match(v) or as_sub):
             sub = {"label": label, "depth": _depth(label), "_p": [c[vi].strip()], "amounts": {}}
             parent["sub_rows"].append(sub)
+            parent["_span"][1] = abs_i
             add_amounts(sub, c)
             need_new = False
             basis_to = parent
@@ -847,7 +850,8 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         if need_new or is_top:
             if not v:
                 return None
-            parent = {"label": label, "_p": [c[vi].strip()], "basis": "", "amounts": {}, "sub_rows": []}
+            parent = {"label": label, "_p": [c[vi].strip()], "basis": "", "amounts": {}, "sub_rows": [],
+                      "_span": [abs_i, abs_i]}
             top_kind = top_kind or (_kind_of(label) if label else None)
             rows.append(parent)
             sub, need_new, basis_to = None, False, parent
@@ -858,6 +862,7 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         tgt = sub if sub is not None else parent       # a wrapped continuation of the open cell
         if tgt is None:
             return None
+        parent["_span"][1] = abs_i
         if v:
             tgt["_p"].append(v)
         if bi is not None:
@@ -876,17 +881,59 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
     return {"merged_amount_rows": any(len(c) == top_n for _, c in drows if c is not None and top_n and any(x.strip() for x in c)),
             "columns": {"violation": labels[vi], "basis": labels[bi] if bi is not None else None,
                         "amounts": [labels[i] for i in amt]},
-            "unit": unit, "rows": rows}
+            "unit": unit, "rows": rows, "header_end": data_off}
 
 
 _BASIS_OK_RE = re.compile(r"제\d+조(?:의\d+)?(?:.*(?:[항호목]|[항호목]의\d+))?$")
 
 
 def _public(row: dict) -> dict:
-    out = {k: v for k, v in row.items() if k != "_raw"}
+    out = {k: v for k, v in row.items() if k not in ("_raw", "_span")}
     if "sub_rows" in out:
-        out["sub_rows"] = [{k: v for k, v in sr.items() if k != "_raw"} for sr in out["sub_rows"]]
+        out["sub_rows"] = [{k: v for k, v in sr.items() if k not in ("_raw", "_span")} for sr in out["sub_rows"]]
     return out
+
+
+SOURCE_ROW_LINES_MAX = 40
+SOURCE_ROW_CHARS_MAX = 4000
+SOURCE_TOTAL_CHARS_MAX = 20000
+
+
+def cap_lines(lines: list[str], max_lines: int = SOURCE_ROW_LINES_MAX,
+              max_chars: int = SOURCE_ROW_CHARS_MAX) -> tuple[list[str], bool]:
+    """The leading lines that fit both caps (whole lines only, never cut inside a line) and whether any were left out."""
+    out: list[str] = []
+    n = 0
+    for ln in lines:
+        if len(out) >= max_lines or n + len(ln) > max_chars:
+            return out, True
+        out.append(ln)
+        n += len(ln)
+    return out, False
+
+
+def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURCE_TOTAL_CHARS_MAX) -> None:
+    """In place: keep the 별표 lines of the response (each source's header_lines, then every row's source_lines)
+    within ``total`` characters; what is cut is flagged (source_lines_truncated / header_lines_truncated)."""
+    left = total
+    for src in sources:
+        hl = src.get("header_lines")
+        if hl is None:
+            continue
+        kept, cut = cap_lines(hl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, left))
+        src["header_lines"] = kept
+        if cut or src.get("header_lines_truncated"):
+            src["header_lines_truncated"] = True
+        left -= sum(len(x) for x in kept)
+    for r in rows:
+        sl = r.get("source_lines")
+        if sl is None:
+            continue
+        kept, cut = cap_lines(sl, SOURCE_ROW_LINES_MAX, min(SOURCE_ROW_CHARS_MAX, left))
+        r["source_lines"] = kept
+        if cut or r.get("source_lines_truncated"):
+            r["source_lines_truncated"] = True
+        left -= sum(len(x) for x in kept)
 
 
 def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
@@ -898,7 +945,7 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
     parsed = [t for t in tables if t]
     out: dict = {"tables": len(tables), "parsed_tables": len(parsed), "rows": [], "unit": None, "columns": None,
                  "parsed": bool(tables) and len(parsed) == len(tables), "warnings": [],
-                 "has_remarks": bool(re.search(r"비고|일반기준", text))}
+                 "has_remarks": bool(re.search(r"비고|일반기준", text)), "header_lines": []}
     if not out["parsed"]:
         return out
     for t in parsed:
@@ -910,7 +957,13 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
     if not out["unit"] and any("원" in v for t in parsed for r in t["rows"]
                                for v in [*r["amounts"].values(), *(x for sr in r.get("sub_rows", []) for x in sr["amounts"].values())]):
         out["unit"] = "각 금액 칸에 표기"     # "200만원": the unit is written in the cells
-    for t in parsed:
+    seen_headers: set = set()
+    raw_tables = box_tables(text)
+    for t, tl in ((t, tl) for t, tl in zip(tables, raw_tables) if t):
+        hdr = tl[:t["header_end"]]
+        if tuple(hdr) not in seen_headers:      # tables of one 별표 often repeat the same header
+            seen_headers.add(tuple(hdr))
+            out["header_lines"].extend(hdr)
         out["columns"] = out["columns"] or t["columns"]
         for r in t["rows"]:
             hits = find_law_refs_detailed(r["_raw"], article, branch)
@@ -924,6 +977,8 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
                     row = _public({**{k: v for k, v in r.items() if k != "sub_rows"}, "sub_rows": subs, "matched_in": "sub_row"})
             if row is None:
                 continue
+            lo, hi = r["_span"]
+            row["source_lines"], row["source_lines_truncated"] = cap_lines(tl[lo:hi + 1])
             row["matched_reference"] = hits[0]["ref"]
             row["reference_role"] = min((h["role"] for h in hits), key=lambda x: _ROLE_ORDER[x])
             has_amount = bool(row["amounts"]) or any(sr["amounts"] for sr in row.get("sub_rows", []))

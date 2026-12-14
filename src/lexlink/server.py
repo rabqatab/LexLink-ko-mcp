@@ -6555,6 +6555,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Limits: only this law's own penal provisions are searched. Other laws, the 시행규칙, a 형법 general
         provision or an administrative sanction elsewhere are not checked, and "nothing found" is never
         "no penalty". The 시행령 rows are read from table text; the 별표 itself is the authority.
+        Each fine_schedule row carries source_lines, the verbatim 별표 lines (box-drawing characters included) the
+        row and its 하위 행 occupy, and fine_schedule_source.header_lines the table's column-title lines: 금액은
+        source_lines 원문으로 대조할 수 있음 (caps: 40 lines / 4,000 chars per row, 20,000 chars in all;
+        source_lines_truncated marks a cut).
 
         Args:
             law_name: Law name
@@ -6567,8 +6571,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
             article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
             reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
-            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?}], fine_schedule_source
-            {decree, mst, byeolpyo, title, pdf_url, parsed, amount_unit, columns}, source_url, warnings
+            fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines [별표 원문 줄],
+            source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
+            amount_unit, columns, header_lines [표 머리글 원문 줄]}, source_url, warnings
 
         Examples:
             >>> article_penalties(law_name="근로기준법", article=14)
@@ -6686,6 +6691,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 warnings.extend(f"확인 필요: {src['byeolpyo']} {w}" for w in res["warnings"])
                                 if res.get("merged_amount_rows"):
                                     src["merged_amount_note"] = "일부 행은 표에서 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
+                                src["header_lines"] = res["header_lines"]
+                                src["source_lines_note"] = "header_lines와 각 행의 source_lines는 별표 원문 줄(상자 그리기 문자 포함)입니다. 금액·근거는 이 원문으로 대조하세요."
                                 rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
                                 if not res["rows"]:
                                     warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
@@ -6699,6 +6706,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             warnings.append(f"fine_schedule은 {FINE_ROWS_MAX}/{len(rows)}행만 싣습니다(직접 가리키는 행 우선). 나머지는 별표를 확인하세요.")
                             out["fine_schedule_total"] = len(rows)
                         out["fine_schedule"] = rows[:FINE_ROWS_MAX]
+                        ap.limit_source_lines(out["fine_schedule"], [s_ for s_ in sources if s_.get("header_lines") is not None])
                         if sources:
                             out["fine_schedule_source"] = sources[0] if len(sources) == 1 else sources
                         def _n(role): return sum(1 for r in rows if r["reference_role"] == role)

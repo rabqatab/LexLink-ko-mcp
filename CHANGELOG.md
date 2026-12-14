@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `article_penalties`: 별표 source lines on fine rows (`source_lines`) (issue #104)
+- Additive only (no existing field and no `statement` change). Every `fine_schedule[]` row gets `source_lines` (the verbatim 별표 lines, box-drawing characters included, that the row and its sub-rows occupy) and `source_lines_truncated`; the table's header and column-title lines come once per table in `fine_schedule_source.header_lines` instead of being repeated per row. The model can check violation, basis and amounts against the published text on the spot (tool description: "금액은 source_lines 원문으로 대조할 수 있음").
+- Line spans are recorded while the table is parsed (no second search). Caps: 40 lines or 4,000 chars per row, 20,000 chars for the whole answer (header lines included). Whole lines are dropped when over; `source_lines_truncated` (`header_lines_truncated` for the header) is then true.
+- Checked live 2026-12-14: 근로기준법 제14조 (별표 7 나.), 개인정보 보호법 제26조 (20 rows), 주민등록법 제20조, 의료법 제82조: in every row the 위반행위, 근거 and every amount number sit inside its `source_lines`. Response bytes before -> after: 2,887 -> 3,865; 27,070 -> 37,098; 5,508 -> 9,607; 10,312 -> 13,051.
+
 #### `raw_content` is opt-in on article answers (issue #102)
 - `law_josub`, `eflaw_josub`, and `law_service` / `eflaw_service` with `jo` no longer include `raw_content` by default (it is the upstream body as an escaped string). New optional parameter `include_raw` (boolean, default false, same name on all four tools); `include_raw=true` adds `raw_content` to the answer: it is the previous response plus the added fields below, not byte-identical to it.
 - What only `raw_content` carried is now in additive structured fields, so nothing is lost by default: `article.reference_notes` (조문참고자료 verbatim, incl. 헌재 위헌/헌법불합치 notices and 본조신설/전문개정 notes), `article.context` (편/장/절 headings just before the article), `article.revision` (`type`, `date_text` from 조문제개정유형/조문제개정일자문자열) and `revision` on a 항, and `law.ministry`, `law.amendment_type`, `law.law_kind`. A 헌재 decision notice written in the bracket form `[<결정유형>, <사건번호>, <날짜>, ...]` is also named at the end of `statement`, e.g. `[조문참고자료: 헌법불합치 2017헌바127(2019.4.11) 고지]` (every notice, the first two and `외 N건` when more; the decision type is copied as written; only that the original text has the notice, no verdict). A note that merely records an amendment after a decision ("…위헌결정된 이 조를 개정함") is not flagged; it stays verbatim in `reference_notes`. Only the full 기본정보 and fields unknown to the structured view stay raw-only: if the upstream article carries a non-empty field the structured view does not map, `raw_content` is kept. Blind spots of that check: a new key under 기본정보 and extra attributes in places it does not look are not detected (nested dicts inside known text keys are).
@@ -873,6 +878,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `article_penalties`: 과태료 표 행에 별표 원문 줄(`source_lines`) 추가 (이슈 #104)
+- 추가만 합니다(기존 필드·`statement` 불변). `fine_schedule[]` 각 행에 `source_lines`(그 행과 하위 행이 차지하는 별표 원문 줄, 상자 그리기 문자 포함)와 `source_lines_truncated`를 붙이고, 표 머리글·열 제목 줄은 행마다 되풀이하지 않도록 `fine_schedule_source.header_lines`에 한 번 줍니다. 위반행위·근거·금액을 모델이 그 자리에서 원문과 대조할 수 있습니다(도구 설명: "금액은 source_lines 원문으로 대조할 수 있음").
+- 줄 범위는 표를 읽는 중에 기록한 값이라 다시 검색하지 않습니다. 상한: 행마다 40줄·4,000자, 응답 전체(머리글 포함) 20,000자. 넘으면 줄 단위로 잘라 내고 `source_lines_truncated`(머리글은 `header_lines_truncated`)를 true로 둡니다.
+- 2026-12-14 운영 데이터 확인: 근로기준법 제14조(별표 7 나.), 개인정보 보호법 제26조(20행), 주민등록법 제20조, 의료법 제82조 모두 행마다 위반행위·근거·금액 숫자가 `source_lines` 안에 들어 있음. 응답 크기(바이트) 2,887→3,865, 27,070→37,098, 5,508→9,607, 10,312→13,051.
 
 #### 조문 단위 응답의 `raw_content`는 요청할 때만 (이슈 #102)
 - `law_josub`, `eflaw_josub`, `jo`를 준 `law_service`/`eflaw_service`는 기본 응답에 `raw_content`(업스트림 본문을 이스케이프한 문자열)를 담지 않는다. 선택 인자 `include_raw`(boolean, 기본 false, 네 도구 같은 이름)를 `true`로 주면 `raw_content`가 더해진다. 예전 응답에 아래 추가 필드가 더해진 것이라 바이트 단위로 같지는 않다.
