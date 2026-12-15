@@ -513,7 +513,7 @@ def test_review_round_real_orders(case, law, article, outcome):
     ("2002헌바1", "국민의료보험법", 2),     # (… 부칙 제2조에 의하여 …) in parentheses
     ("92헌가6", "지방재정법", 72),          # "제74조 제2항은 같은 법 제72조 제2항에 정한 …"
     ("2010헌가10", GACHUK, 50),            # quoted inside "제52조 중 "… 제50조 제5호 …"는 부분"
-    ("2011헌바117", "형법", 299),           # "제129조 제1항의 ‘공무원’에 … 제299조 제2항의 …"
+    ("2011헌바117", "제주특별자치도 설치 및 국제자유도시 조성을 위한 특별법", 299),  # "제129조 제1항의 ‘공무원’에 … 제299조 제2항의 …"
 ])
 def test_inner_references_are_review_not_outcomes(case, law, article):
     _, v = by_case(case)
@@ -667,7 +667,7 @@ def test_except_part_is_review_not_clean(case, law, article):
 def test_article_after_a_regulation_is_review_not_clean(order):
     _, got = _lab(order, 10)
     assert got["article_specific"] is False and got["needs_review"] is True
-    assert got["review_reason"] == "named_without_outcome"
+    assert got["review_reason"] == "instrument_unsure"
 
 
 def test_regulation_and_law_in_one_sentence_are_told_apart():
@@ -702,4 +702,76 @@ def test_adverse_statement_counts_review_decisions(check):
     assert out["statement"].endswith("검토 필요(needs_review) 1건.")
     rev = next(d for d in out["decisions"] if d["case_number"] == "2010헌가10")
     assert rev["needs_review_code"] == "inner_reference"
+
+
+# ---- #107 third review: instrument scoping ----
+
+def _rec(order, article, law="갑법", branch=0):
+    return cn.decision_record({"헌재결정례일련번호": "1"}, {"전문": f"【주 문】{order}【이 유】"}, article, branch, law)
+
+
+def _state(rec):
+    return "ADV" if rec["adverse"] else "REV" if rec["needs_review"] else "clean"
+
+
+@pytest.mark.parametrize("order,article,law,outcome,state,code", [
+    # S1: a 시행령 inside the parenthesis before the article does not re-scope it
+    ("1. 갑법(2010. 1. 1. 법률 제1호로 개정되고, 같은 법 시행령 부칙 제2조에 따라 시행된 것) 제5조는 헌법에 위반된다. "
+     "2. 나머지 심판청구를 각하한다.", 5, "갑법", "위헌", "ADV", None),
+    # S2: another law's same-numbered article is not this law's
+    ("을법 제5조는 헌법에 위반된다. 갑법 제5조에 대한 심판청구를 기각한다.", 5, "갑법", "기각", "REV", "other_law"),
+    ("갑법 제5조에 대한 심판청구를 기각한다. 을법 제5조는 헌법에 위반된다.", 5, "갑법", "기각", "REV", "other_law"),
+    ("갑법 제5조 및 을법 제5조는 헌법에 위반된다.", 5, "갑법", "위헌", "ADV", None),
+    ("갑법 제3조는 헌법에 위반되지 아니한다. 을법 제5조는 헌법에 위반되지 아니한다.", 5, "갑법", "합헌", "clean", None),
+    # S3: an unsure instrument keeps the outcome, code instrument_unsure
+    ("1. 갑법 시행령 제4조 및 법 제10조는 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.", 10, "갑법", "위헌", "REV",
+     "instrument_unsure"),
+    ("갑법 시행령 제4조 및 법 제10조는 헌법에 위반된다.", 10, "갑법", "위헌", "REV", "instrument_unsure"),
+    # S4: an inner reference under a 부분합헌
+    ("갑법 제5조는 제3조에 관한 부분 이외에는 헌법에 위반되지 아니한다.", 3, "갑법", "합헌", "REV", "except_part"),
+    # N3: "같은 영" is the 시행령 named before
+    ("갑법 시행령 제3조는 헌법에 위반되지 아니하고, 같은 영 제5조는 헌법에 위반된다.", 5, "갑법", "불명", "REV",
+     "outcome_unknown"),
+    # N4: an inner "이 법 제5조" after a 시행령 subject, under an adverse outcome
+    ("1. 갑법 시행령 제3조 중 ‘이 법 제5조에 따른’ 부분은 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.", 5, "갑법",
+     "위헌", "REV", "inner_reference"),
+    # N7: 부칙 제2조 is not 본칙 제2조
+    ("갑법 부칙 제2조는 헌법에 위반된다.", 2, "갑법", "위헌", "REV", "instrument_unsure"),
+    ("갑법 제2조는 헌법에 위반되지 아니한다. 갑법 부칙 제2조는 헌법에 위반된다.", 2, "갑법", "합헌", "REV",
+     "instrument_unsure"),
+    # N8: "헌법에 위반된다고 볼 수 없다" is 합헌 (and never 한정위헌 through "…포함한 것이 헌법에 위반된다")
+    ("갑법 제5조의 A에 B를 포함한 것이 헌법에 위반된다고 볼 수 없다.", 5, "갑법", "합헌", "clean", None),
+    # a restated subject must be a provision designation (here no 한정 match: 제10조 위헌, 제3조 inner)
+    ("갑법 제10조는 이를 적용하는 한, 같은 법 제3조에 규정된 자는 헌법에 위반된다.", 3, "갑법", "위헌", "REV",
+     "inner_reference"),
+    ("갑법 제5조를 제3조의 A에 B가 포함되는 것으로 해석하는 한 헌법에 위반된다.", 3, "갑법", "한정위헌", "REV",
+     "inner_reference"),
+    # a law name that contains 시행령
+    ("고용보험법 시행령 제12조는 헌법에 위반된다.", 12, "고용보험법 시행령", "위헌", "ADV", None),
+    ("고용보험법 시행령 제12조는 헌법에 위반된다.", 12, "고용보험법", "불명", "REV", "outcome_unknown"),
+])
+def test_third_review_synthetic(order, article, law, outcome, state, code):
+    rec = _rec(order, article, law)
+    assert (rec["outcome"], _state(rec), rec["needs_review_code"]) == (outcome, state, code)
+
+
+def test_other_law_in_the_same_order_real():
+    """2024헌바22 decides 집시법 제22조; 감염병예방법 제22조 is not named (only 제49조 in the 사건명)."""
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2024헌바22"), 22, 0, "감염병의 예방 및 관리에 관한 법률")
+    assert rec["adverse"] is False and rec["needs_review"] is True and rec["needs_review_code"] == "instrument_unsure"
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2024헌바22"), 22, 0, DEMO)
+    assert rec["outcome"] == "헌법불합치" and rec["adverse"] is True
+    # 2010헌가10: 사회복지사업법 제56조 is struck in the same 주문; 가축분뇨법 제56조 is not this decision's
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2010헌가10"), 56, 0, GACHUK)
+    assert rec["adverse"] is False and rec["needs_review_code"] == "other_law"
+    # 2011헌가7: 고압가스 안전관리법 제42조의2 is not 산업안전보건법 제42조의2
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2011헌가7"), 42, 2, "산업안전보건법")
+    assert rec["adverse"] is False and rec["needs_review_code"] == "other_law"
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2011헌가7"), 71, 0, "산업안전보건법")
+    assert rec["outcome"] == "위헌" and rec["adverse"] is True
+
+
+def test_middle_dots_in_law_names_are_interchangeable():
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2004헌가18"), 20, 0, "음반·비디오물 및 게임물에 관한 법률")
+    assert rec["outcome"] == "위헌" and rec["adverse"] is True
 
