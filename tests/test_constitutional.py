@@ -1306,3 +1306,61 @@ def test_articleless_order_that_may_be_adverse_is_review(order):
 def test_articleless_harmless_order_is_dropped(order):
     out = _side_check("갑법", 7, 0, "2099헌바1", order, "갑법(2000. 1. 1. 법률 제1호로 개정된 것) 제7조")
     assert out["decision_status"] == "no_adverse_decision_in_searched_set" and not out["decisions"]
+
+
+# ---- a69e605 review: an unparsed 위헌 token in an article-less 주문 is review on every tier ----
+
+# reviewer's adv2.txt (article-less 주문 whose outcome wording _OUTCOME_RULES does not read)
+UNPARSED_ANY_TIER = [
+    '헌법 소원심판청구를 인용하고 위 법률조항은 위헌결정한다.',
+    '위헌법률심판제청 위 법률조항 위헌',
+    '위헌 확인 청구 중 위 법률조항은 위헌 확인한다.',
+    '위헌여부심판제청에 대하여 위 법률조항은 위 헌 여부에 관계없이 위헌이다.',
+    '헌법재판소는 위 법률조항을 위헌으로 선고한다.',
+    '위헌소원심판청구를 받아들여 위 법률조항은 헌법위반이다.',
+    '헌법재판소 전원재판부는 위헌제청된 위 법률조항이 위헌임을 선언한다.',
+    '위헌법률심판제청신청을 각하하고 위 법률조항은 헌법불합치 결정을 선고한다.',
+    '이 사건 심판청구 중 일부를 각하한다. 위 법률조항은 헌법불합치 결정을 선고한다.',
+    '위 법률조항은 위헌이다. 나머지 심판청구를 기각한다.',
+    '나머지 위헌확인 청구를 기각한다. 위 법률조항은 위헌이다.',
+    '위헌소원 청구를 각하한다. 위 법률조항은 효력이 없다.',
+    '헌법소원 청구를 각하한다. 위 법률조항은 헌법에 위배된다.',
+    '위헌확인 청구를 각하한다. 위 법률조항은 헌법에 반한다.',
+    '위헌제청을 각하한다. 위 법률조항은 헌 법 에 위 반 된 다.',
+]
+
+
+def _tier_check(order, mode):
+    """mode t1: 사건명 names the article; target: 심판대상조문 names it; side: only 참조조문 names it."""
+    ref = "갑법(2000. 1. 1. 법률 제1호로 개정된 것) 제7조"
+    title = {"t1": "갑법 제7조 위헌소원", "target": "갑법 위헌소원", "side": "위헌소원"}[mode]
+    rows = [{"헌재결정례일련번호": "1", "사건번호": "2099헌바1", "종국일자": "20200101", "사건명": title}]
+    f = {"사건번호": "2099헌바1", "종국일자": "20200101", "사건명": title, "심판대상조문": ref if mode == "target" else "",
+         "판시사항": "", "참조조문": ref if mode == "side" else "", "결정요지": "",
+         "전문": f"【주　　문】{order}【이　　유】1. 사건개요"}
+    return cn.check_article(law_name="갑법", article=7, branch=0, search=lambda q: {"rows": rows, "total": 1},
+                            service=lambda i: dict(f))
+
+
+@pytest.mark.parametrize("mode", ["t1", "target", "side"])
+@pytest.mark.parametrize("order", UNPARSED_ANY_TIER)
+def test_unparsed_outcome_token_is_review_on_every_tier(order, mode):
+    out = _tier_check(order, mode)
+    assert out["decision_status"] in ("needs_review", "adverse_decision_found"), (order, mode)
+
+
+@pytest.mark.parametrize("mode", ["t1", "target"])
+@pytest.mark.parametrize("order", ["위헌법률심판제청을 각하한다.", "이 사건 위헌법률심판제청을 각하한다.",
+                                   "이 사건 헌법소원심판청구를 각하한다.", "위헌확인 청구를 기각한다."])
+def test_procedural_names_stay_clean_on_every_tier(order, mode):
+    out = _tier_check(order, mode)
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set"
+    assert out["decisions"] and out["decisions"][0]["needs_review"] is False
+
+
+@pytest.mark.parametrize("order", ["위 법률조항은 위헌확인한다.", "위 법률조항은 청구인의 평등권을 침해하므로 위헌확인한다.",
+                                   "위헌 확인 청구 중 위 법률조항은 위헌 확인한다.", "위 법률조항은 위헌확인함을 선언한다."])
+def test_verb_form_wihun_hwagin_is_a_token(order):
+    """"위헌확인" is a procedural name, but "위헌확인한다 / 위헌 확인한다" is a holding wording: a token."""
+    assert cn._order_unparsed_tokens(order) is True
+    assert _tier_check(order, "side")["decision_status"] == "needs_review"

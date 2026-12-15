@@ -420,7 +420,7 @@ def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool,
 # 위헌·헌법 tokens that a 주문 outcome is made of ("헌 법", "위 헌" with broken spacing too); not the procedural names
 # "위헌법률심판제청", "위헌확인", "위헌소원", "헌법소원", "헌법재판소" ("이 사건 위헌법률심판제청을 각하한다", 2022헌가21)
 _OUTCOME_TOKEN_RE = re.compile(
-    r"헌\s*법(?!\s*(?:소\s*원|재\s*판\s*소|률))|위\s*헌(?!\s*(?:법\s*률\s*심\s*판|확\s*인|소\s*원|제\s*청|심\s*판|여\s*부))"
+    r"헌\s*법(?!\s*(?:소\s*원|재\s*판\s*소|률))|위\s*헌(?!\s*(?:법\s*률\s*심\s*판|확\s*인(?!\s*[한함하])|소\s*원|제\s*청|심\s*판|여\s*부))"
     r"|합\s*치|효\s*력")
 
 
@@ -752,7 +752,7 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
         order_text = extract_order(fields)
         # 참조조문 / 결정요지 are a signal only when the 주문 cannot place the article: no 주문 section at all
         # (2014헌바148 lists 민법 제766조 there; outcome_unknown review), or a 주문 that names no article and is not
-        # clearly harmless (see _order_not_clearly_harmless). A 주문 with no article that is clearly harmless
+        # clearly harmless (see _order_unparsed_tokens). A 주문 with no article that is clearly harmless
         # ("…기소유예처분은 … 이를 취소한다", 2017헌마1033; "…각하한다") is dropped.
         no_article = bool(order_text) and not _ANY_ARTICLE_RE.search(order_text)
         unparsed = no_article and _order_unparsed_tokens(order_text)
@@ -773,11 +773,9 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
             dropped.append({"case_number": r.get("사건번호", ""), "case_name": _clean(r.get("사건명"))})
             continue
         rec = decision_record(r, fields, article, branch, law_name)
-        kept_by_side = tier >= 2 and side_names and not (
-            names_article(order_text, law_name, article, branch)
-            or names_article(fields.get("심판대상조문") or "", law_name, article, branch))
-        if kept_by_side and unparsed and not rec["adverse"] and not rec["needs_review"]:
-            # kept for an unparsed 위헌·헌법 wording ("헌법에 위배된다", "위헌이다"): never a clean record
+        if unparsed and not rec["adverse"] and not rec["needs_review"]:
+            # an article-less 주문 with an unparsed 위헌·헌법 wording ("헌법에 위배된다", "위 법률조항은 위헌이다. 나머지
+            # 심판청구를 기각한다"): never a clean record, whichever tier kept the row
             rec.update(needs_review=True, needs_review_code="outcome_unknown",
                        needs_review_reason="주문의 결과 문구(헌법·위헌 등)를 분류하지 못했습니다(outcome 불명). 주문을 직접 "
                                            "확인하세요.")
