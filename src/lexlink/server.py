@@ -7173,7 +7173,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             where = c["article"] + (c["paragraph"] or "") + (c["item"] or "")
             notes = _names(c) + list(c.get("candidate_reasons") or [])
             vm = c.get("via_mutatis_mutandis")
-            if vm:
+            if vm and not vm.get("same_law"):     # a same-law 준용 is named in candidate_reasons ("제328조 준용")
                 notes.append(f"{vm.get('law', '다른 법')} {vm.get('article', '')} 준용".replace("  ", " "))
             return where + "(" + _COND_CAND.get(c["kind"], "공소 제한 문구") + ("; " + ", ".join(notes) if notes else "") + ")"
 
