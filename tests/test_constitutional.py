@@ -298,7 +298,8 @@ def test_budget_unread_candidates_make_it_incomplete(check):
     assert sc["scanned"] == 2 and len(sc["not_scanned"]) == 6 and out["upstream_calls"] == 2 + 2
     assert sc["other_title_rows_not_scanned"] == 2
     assert out["decision_status"] in ("adverse_decision_found", "incomplete_search")
-    assert any("읽었습니다" in c for c in out["caveats"])
+    assert any("후보 8건 중 읽은 후보 2건(이 조문을 다룬 결정 2건, 쓸 수 없는 후보 0건), 읽지 못한 후보 6건" in c
+               for c in out["caveats"])
     LISTS["형법 제999조"] = [row(n) for n in ("2015헌바67", "2014헌마276")]
     ORDERS_TITLE = {"형법 제999조": "형법 제999조 위헌소원"}
     try:
@@ -861,7 +862,7 @@ def test_unread_other_title_candidates_are_incomplete_never_clean(check):
     sc = out["searched_scope"]
     assert out["decision_status"] == "incomplete_search"
     assert sc["candidates"] == 2 and sc["other_title_rows_not_scanned"] == 1
-    assert "후보 2건 중 읽은 후보 1건(이 조문을 다룬 결정 1건), 읽지 못한 후보 1건" in out["statement"]
+    assert "후보 2건 중 읽은 후보 1건(이 조문을 다룬 결정 1건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
     assert sc["incomplete_only_other_titles"] is True
     assert any("다른 법령만 있거나 법령명이 없는 후보 1건" in c for c in out["caveats"])
 
@@ -974,9 +975,10 @@ def test_candidate_without_order_and_target_is_unread_never_dropped(check):
         del LISTS["형법 제43조"], ORDERS["9201"]
     sc = out["searched_scope"]
     assert out["decision_status"] == "incomplete_search" and not sc["dropped_no_article_in_order"]
-    assert sc["unscannable"][0]["case_number"] == "2003헌마127" and sc["unscannable"][0]["reason"] == "주문·심판대상조문 없음"
+    assert sc["unscannable"][0]["case_number"] == "2003헌마127" and sc["unscannable"][0]["reason"].startswith("주문·심판대상조문 없음")
     assert sc["incomplete_only_other_titles"] is True
-    assert "읽은 후보 0건(이 조문을 다룬 결정 0건), 읽지 못한 후보 1건" in out["statement"]
+    # read but not usable counts as read, the same way in the statement and the caveat
+    assert "후보 1건 중 읽은 후보 1건(이 조문을 다룬 결정 0건, 쓸 수 없는 후보 1건), 읽지 못한 후보 0건" in out["statement"]
 
 
 def test_unread_tier1_is_not_other_titles_only(check):
@@ -994,7 +996,7 @@ def test_incomplete_statement_counts_read_and_dropped(check):
     finally:
         del LISTS["민법 제996조"]
     assert out["decision_status"] == "incomplete_search"
-    assert "후보 3건 중 읽은 후보 2건(이 조문을 다룬 결정 0건), 읽지 못한 후보 1건" in out["statement"]
+    assert "후보 3건 중 읽은 후보 2건(이 조문을 다룬 결정 0건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
 
 
 @pytest.mark.parametrize("order,article,law,state", [
@@ -1007,8 +1009,8 @@ def test_incomplete_statement_counts_read_and_dropped(check):
      7, "갑법", "REV"),
     # S3: "위반된다고 할 것" only as a holding
     ("갑법 제5조는 헌법에 위반된다고 할 것은 아니다.", 5, "갑법", "REV"),
-    ("갑법 제5조는 헌법에 위반된다고 할 것이 아니므로 이 사건 심판청구를 기각한다.", 5, "갑법", "clean"),
-    ("갑법 제5조가 헌법에 위반된다고 할 것인지 여부에 관한 심판청구를 각하한다.", 5, "갑법", "clean"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이 아니므로 이 사건 심판청구를 기각한다.", 5, "갑법", "REV"),
+    ("갑법 제5조가 헌법에 위반된다고 할 것인지 여부에 관한 심판청구를 각하한다.", 5, "갑법", "REV"),
     ("갑법 제5조는 헌법에 위반된다고 할 것이므로 이를 선언한다.", 5, "갑법", "ADV"),
     # nits: "부분ㆍ…에 관한 부분" is one description; 같은 법 after the queried 시행령; 심판청구  중 (two spaces)
     ("갑법 제5조 중 형법 제129조에 관한 부분ㆍ제130조에 관한 부분은 헌법에 위반된다.", 130, "형법", "REV"),
@@ -1030,3 +1032,69 @@ def test_part_inner_next_to_own_holding_stays_clean_real():
     """2024헌바22 (live): 집시법 제6조 is inside the 중-description of the 헌법불합치 제22조 and 합헌 on its own: clean."""
     rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2024헌바22"), 6, 0, DEMO)
     assert rec["outcome"] == "합헌" and _state(rec) == "clean"
+
+
+# ---- final review: hedged "할 것", quote restore, 참조조문 / 결정요지 ----
+
+@pytest.mark.parametrize("order,article,state,code", [
+    ("갑법 제5조는 헌법에 위반된다고 할 것이다.", 5, "ADV", None),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이므로 이를 선언한다.", 5, "ADV", None),
+    # any other continuation: review for the article, never adverse, never the next clause's outcome
+    ("갑법 제5조는 헌법에 위반된다고 할 것이나, 이를 이유로 심판청구를 인용할 수는 없으므로 이 사건 심판청구를 기각한다.",
+     5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이나 이 사건 심판청구는 부적법하므로 각하한다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것인바, 이를 선언한다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이지만 이 사건 심판청구를 각하한다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이고, 같은 법 제6조는 헌법에 위반되지 아니한다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이고, 같은 법 제6조는 헌법에 위반되지 아니한다.", 6, "clean", None),
+    ("갑법 제5조가 헌법에 위반된다고 할 것인지에 관하여 판단할 필요 없이 심판청구를 각하한다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이 아니다.", 5, "REV", "hedged_holding"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이나, 위헌 정족수에 이르지 못하여 헌법에 위반된다고 선언할 수 없다.", 5, "REV",
+     "hedged_holding"),
+    ("갑법 제5조를 어떠한 것으로 해석하는 한 헌법에 위반된다고 할 것이나, 이 사건 심판청구를 기각한다.", 5, "REV",
+     "hedged_holding"),
+    # a quote that named the queried law does not hand the next bare article to the 시행령
+    ("1. 갑법 제7조는 헌법에 위반되지 아니한다. 2. 갑법 시행령 제3조 중 ‘갑법 제5조’ 부분 및 제7조는 헌법에 위반된다.", 7,
+     "REV", "instrument_unsure"),
+    ("갑법 시행령 제3조 중 ‘갑법 제5조’ 부분 및 제7조는 헌법에 위반된다.", 7, "REV", "instrument_unsure"),
+    ("갑법 제7조 중 ‘부칙 제3조에 따른’ 부분, 제9조는 헌법에 위반된다.", 9, "ADV", None),
+])
+def test_final_review_synthetic(order, article, state, code):
+    rec = _rec(order, article, "갑법")
+    assert (_state(rec), rec["needs_review_code"]) == (state, code)
+
+
+@pytest.mark.parametrize("order,article", [
+    # a hedged outcome is never clean for an inner / unsure reference either (main took the next sentence's
+    # 헌법불합치 here: "할 것이고." does not end a sentence)
+    ("1. 갑법 제7조 중 같은 법 제7조에 관한 부분, 제3조에 관한 부분은 헌법에 위반된다고 할 것이고. 2. 을법 제7조는 헌법에 "
+     "합치되지 아니한다.", 3),
+    ("1. 갑법 시행령 제3조 및 법 제5조는 헌법에 위반된다고 할 것이고. 2. 을법 제7조는 헌법에 합치되지 아니한다.", 5),
+    ("이 사건 법률조항은 헌법에 위반된다고 할 것이나 이 사건 심판청구를 기각한다. 갑법 제5조는 헌법에 위반되지 아니한다.", 5),
+])
+def test_hedged_outcome_is_never_clean(order, article):
+    assert _state(_rec(order, article, "갑법")) == "REV"
+
+
+def test_reference_fields_are_a_signal_without_order(check, monkeypatch):
+    """전문 without a 주문 section: 참조조문 / 결정요지 naming the article keep the row (outcome_unknown review);
+    2014헌바148 lists 민법 제166조·제766조 in 참조조문."""
+    import sys
+    mod = sys.modules[__name__]
+    real_body = mod.body
+
+    def body_with_refs(no):
+        b = real_body(no)
+        if no == "2014헌바148":
+            b["참조조문"] = "민법 제166조 제1항, 민법 제766조 제1항"
+        return b
+    monkeypatch.setattr(mod, "body", body_with_refs)
+    ORDERS["9301"] = {"case_number": "2014헌바148", "decision_date": "20180830", "target_provisions": "",   # synthetic body
+                      "case_name": "기본권 침해 위헌소원", "order": ""}
+    LISTS["민법 제766조"] = [row("2014헌바148")]
+    try:
+        out = check(law_name="민법", article=766)
+    finally:
+        del LISTS["민법 제766조"], ORDERS["9301"]
+    assert out["decision_status"] == "needs_review" and not out["searched_scope"]["unscannable"]
+    assert out["decisions"][0]["needs_review_code"] == "outcome_unknown"
