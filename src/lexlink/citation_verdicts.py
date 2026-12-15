@@ -1171,7 +1171,9 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
     for a in cr.get("adverse_decisions") or []:
         dd = str(a.get("decision_date") or "")
         outcome = str(a.get("outcome") or "")
-        row = {"case_number": a.get("case_number"), "decision_date": dd, "outcome": outcome}
+        # limited_only (#107): every adverse outcome is 한정위헌, the cited article is not wholly void
+        row = {"case_number": a.get("case_number"), "decision_date": dd, "outcome": outcome,
+               "limited_only": a.get("limited_only")}
         if dd and dd > d:
             if penal and "위헌" in outcome.replace("헌법불합치", "").replace("한정위헌", ""):
                 ambiguous = True
@@ -1193,11 +1195,16 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
             row["applies_to_cited_text"] = True
             if "헌법불합치" in outcome:
                 codes.append("constitutional_nonconformity")
-            if "한정" in outcome:
+            if "한정위헌" in outcome:   # not 한정합헌 (never adverse, but an outcome string may carry it)
                 codes.append("constitutional_limited")
         rows.append(row)
     status = cr.get("decision_status")
-    if status == "needs_review":
+    # #107: an adverse status whose adverse decisions do not apply (e.g. decided after as_of) can still
+    # carry needs_review decisions (an adverse 주문 not tied to the article); those dated on or before
+    # as_of make the citation ambiguous, as they would under a needs_review status
+    review_before = [r for r in cr.get("needs_review_decisions") or []
+                     if not r.get("decision_date") or str(r.get("decision_date")) <= d]
+    if status == "needs_review" or (status == "adverse_decision_found" and not applies and review_before):
         ambiguous = True
         codes.append("constitutional_needs_review")
     elif status == "incomplete_search":
