@@ -27,12 +27,14 @@ every deployment (also without SLIM_RESPONSE). Two thresholds:
    (the field clients such as LexAgent forward to the model). Rows are never dropped silently.
 
 Offsets use the display the tool served (law_search, ordin_search and lnkLs_search serve more than
-100; a ``display_capped`` warning means 100). ``next`` is null when following it could skip rows:
+100; a ``display_capped`` warning means 100; a page that is not the last but holds fewer upstream rows
+than requested means the upstream capped silently, and its row count is used). ``next`` is null when following it could skip rows:
 when the rows were re-ranked within the one upstream page (keyword search with display=100 on page
 2+, display > 100, or ``lnkLs_search``, which ranks without the over-fetch window), for ``aiSearch``
 (``page`` is ignored) and for ``prec_search`` with ``case_type``. For a re-ranked page ``refetch``
-names page/display values (at most REFETCH_MAX_PAGES calls) that read the same block of upstream rows
-again; when that would take more calls the warning names the block to re-read with a smaller display.
+names consecutive pages of a smaller display (100/50/25/...) that hold the same upstream rows again,
+with the exact page numbers. type=XML on law/eflaw/elaw/admrul/ordin gets ``next: null`` and a
+warning to page with type=JSON (smaller XML pages past page 1 come back empty, issue #111).
 ``sort`` is suggested only where it turns the re-ranking off (prec, detc, expc, decc, special_decc).
 ``ranked_data``'s ``display``/``numOfRows`` keep the requested values.
 
@@ -51,6 +53,8 @@ import os
 from typing import Any, Optional
 
 import pydantic_core
+
+from ._helpers import slim_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -174,31 +178,46 @@ def next_hint(offset: int, n: int) -> dict:
     return {"page": page, "display": n, "overlap_rows": offset - (page - 1) * n}
 
 
-REFETCH_MAX_PAGES = 5
+REFETCH_DISPLAYS = (100, 50, 25, 20, 10, 5, 1)
 
 
-def refetch_hint(page: int, display: int, n: int) -> Optional[dict]:
-    """page/display that return the same block of ``display`` upstream rows (page ``page`` of the
-    served display) again: ``pages`` calls of at most ``n`` rows (``n`` <= 100, a divisor of ``display``).
-    None when that takes more than REFETCH_MAX_PAGES calls."""
-    cap = max(1, min(n, display, MAX_DISPLAY))
-    d = max(x for x in range(1, cap + 1) if display % x == 0)
-    if display // d > REFETCH_MAX_PAGES:
-        return None
-    return {"page": (page - 1) * display // d + 1, "display": d, "pages": display // d}
+def refetch_hint(page: int, display: int, n: int, served_rows: Optional[int] = None) -> dict:
+    """Consecutive pages of a smaller display that together hold every upstream row of page ``page``
+    of the served ``display`` (rows ``(page-1)*display+1`` .. ``+served_rows``), possibly with a few rows
+    before and after it. Pages of display <= 100 at those offsets read the same upstream rows as a set
+    (within the first 100 the ranked window, past it upstream order; lnkLs ranks each small page), so
+    nothing is skipped. The display is the largest of 100/50/25/20/10/5/1 that is <= ``n`` (rows that fit)."""
+    d = next(x for x in REFETCH_DISPLAYS if x <= max(1, min(n, MAX_DISPLAY)))
+    first0 = (page - 1) * display
+    last0 = first0 + max(1, served_rows if served_rows is not None else display) - 1
+    first, last = first0 // d + 1, last0 // d + 1
+    return {"page": first, "display": d, "pages": last - first + 1,
+            "rows_from": first0 + 1, "rows_to": last0 + 1}
+
+
+# type=XML pages of display < 100 past page 1 come back empty on these (issue #111, measured 2026-12-15:
+# law/eflaw/elaw/admrul/ordin; prec, trty, committee, cgm_expc and the others page fine)
+XML_PAGING_BROKEN = frozenset({"law_search", "eflaw_search", "elaw_search", "admrul_search", "ordin_search"})
 
 
 # tools whose explicit ``sort`` turns the relevance re-ranking off (ranking_field is None when sort is set)
 SORT_DISABLES_RANKING = frozenset({"prec_search", "detc_search", "expc_search", "decc_search", "special_decc_search"})
 
 
-def served_display(result: dict, args: dict, page_rows: int) -> int:
-    """The display the tool actually served: the requested value, or 100 when the tool capped it
-    (``display_capped`` warning). Some tools (law_search, ordin_search, lnkLs_search) serve more than 100."""
+def served_display(result: dict, args: dict, page_rows: int, total: Optional[int] = None) -> int:
+    """The display the tool actually served. Some tools (law_search, ordin_search, lnkLs_search) serve
+    more than 100; a ``display_capped`` warning means 100. Some upstream targets cap silently
+    (cgm_expc, oldAndNew, thdCmp, lstrm, licbyl, lsHstInf, delHst serve 100 for display=150, measured
+    2026-12-15): when a page that is not the last one holds fewer upstream rows than requested, the
+    served display is that row count."""
+    page = max(1, _int(args.get("page"), 1))
     d = max(1, _int(args.get("display"), page_rows))
     warns = result.get("warnings") or []
     if d > MAX_DISPLAY and any(isinstance(w, str) and w.startswith("display_capped") for w in warns):
         return MAX_DISPLAY
+    upstream_rows = _int(result.get("rows_before_grouping"), page_rows)  # prec groups duplicates after
+    if 0 < upstream_rows < d and total is not None and (page - 1) * d + upstream_rows < total:
+        return upstream_rows
     return d
 
 
@@ -307,12 +326,17 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         return _front(body, orig_statement, note + extra)
     rows = found[2] if found else raw_found[3]
     page = max(1, _int(args.get("page"), 1))
-    display = served_display(result, args, len(rows))
+    display = served_display(result, args, len(rows), total)
+    served_rows = _int(result.get("rows_before_grouping"), len(rows))
+    xml = str(args.get("type") or "").upper() == "XML"
     if tool in NO_PAGE_TOOLS:
         why = "이 도구는 page를 지원하지 않아 나머지 행은 이 도구로 받을 수 없습니다(검색어를 좁히세요)."
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
         why = ("case_type 필터 결과는 page/display로 나눌 수 없습니다(page는 업스트림 100행 단위). "
                "나머지는 curt/prnc_yd 등으로 범위를 좁혀 받으세요.")
+    elif xml and tool in XML_PAGING_BROKEN:
+        why = ("이 도구의 type=XML은 display 100 미만으로 2쪽 이후를 받으면 빈 결과가 옵니다(이슈 #111). "
+               "나머지는 type=JSON으로 쪽을 나누어 받으세요.")
     elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or display > OVER_FETCH_WINDOW
                                or (page >= 2 and display >= OVER_FETCH_WINDOW)):
         # ranked within this one upstream page; smaller pages rank another set (the first-100 window, or
@@ -338,7 +362,7 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         if not why:
             nxt = next_hint((page - 1) * display + n, n)
         elif why.startswith("이 쪽은 관련도"):
-            rf = refetch_hint(page, display, n)
+            rf = refetch_hint(page, display, n, served_rows)
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
         out["total_count"] = total
@@ -350,16 +374,13 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
                 f"(앞 {nxt['overlap_rows']}건은 이미 받은 행과 겹침)" if nxt.get("overlap_rows") else "")
         elif rf:
             sort_txt = "sort를 지정해 다시 조회하거나 " if tool in SORT_DISABLES_RANKING else ""
-            tail = (why + f" 이 쪽의 행을 모두 받으려면 {sort_txt}page={rf['page']}부터 {rf['page'] + rf['pages'] - 1}까지 "
-                    f"display={rf['display']}로 받으세요(이 쪽과 같은 업스트림 행 묶음, 이미 받은 행 포함).")
-        elif why.startswith("이 쪽은 관련도"):
-            sort_txt = "sort를 지정하거나 " if tool in SORT_DISABLES_RANKING else ""
-            start = (page - 1) * display + 1
-            tail = (why + f" 나머지는 {sort_txt}더 작은 display(100 이하, {display}의 약수)로 업스트림 {start}~{start + display - 1}번째 행 "
-                    "묶음을 다시 조회하세요(이미 받은 행 포함).")
+            tail = (why + f" 이 쪽의 행(업스트림 {rf['rows_from']}~{rf['rows_to']}번째)을 모두 받으려면 {sort_txt}"
+                    f"page={rf['page']}부터 {rf['page'] + rf['pages'] - 1}까지 display={rf['display']}로 받으세요"
+                    "(이미 받은 행과 앞뒤 행 포함).")
         else:
             tail = why
-        warn = f"크기 상한({hard:,}자)으로 이 쪽 {len(rows)}건 중 앞 {n}건만 표시했습니다(생략 {len(rows) - n}건). {tail}"
+        slim = "(SLIM_RESPONSE 적용 후)" if slim_enabled() else ""
+        warn = f"크기 상한({hard:,}자)으로 이 쪽{slim} {len(rows)}건 중 앞 {n}건만 표시했습니다(생략 {len(rows) - n}건). {tail}"
         out["warnings"] = list(out.get("warnings") or []) + [warn]
         st = orig_statement
         if had_statement:
@@ -418,8 +439,9 @@ def search_budgeted(tool: str, fn):
 
 # Page size to recommend: the first page also carries every other field of the document.
 def recommend_max_chars(limit: int, ratio: float) -> int:
-    """max_chars whose page stays within ``limit`` characters of final text (2,000 kept for the page banner)."""
-    room = int((limit - 2_000) / max(ratio, 1.0)) // 1_000 * 1_000
+    """max_chars whose page stays within ``limit`` characters of final text (3,000 kept for the page banner and margin)."""
+    # 1.25: pages hold whole units and their structure varies (eflaw 민법 reached 4.3x max_chars)
+    room = int((limit - 3_000) / (max(ratio, 1.0) * 1.25)) // 1_000 * 1_000
     return max(1_000, min(24_000, room))
 
 

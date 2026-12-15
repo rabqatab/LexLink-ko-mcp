@@ -4365,6 +4365,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
 
         target = cgm_expc_target(code)
         resolved_oc = resolve_oc(override_oc=oc)
+        # the upstream serves at most 100 rows a page without saying so (display=150 -> 100, #106 review)
+        page, display, capped = guards.cap_display(page, display)
         snake_params = {
             "oc": resolved_oc, "target": target, "type": type,
             "query": query, "display": display, "page": page,
@@ -4384,7 +4386,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         # Never leak the 100-row over-fetch, even if ranking didn't run
         response = enforce_display(response, display, CGM_EXPC_LIST_KEY)
         # After enforce_display: its raw_content rewrite must keep the upstream ids
-        return rename_row_ids_to_rank(response)
+        return guards.add_warnings(rename_row_ids_to_rank(response), capped)
 
     # ==================== TOOL 42: cgm_expc_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

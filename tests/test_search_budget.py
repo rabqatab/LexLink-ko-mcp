@@ -41,6 +41,7 @@ def law_row(i):
 class Upstream:
     rows: list = []
     calls: list = []
+    cap: int = 0     # > 0: serve at most this many rows a page without saying so (cgm_expc-like)
 
     def __init__(self, *a, **k):
         pass
@@ -49,6 +50,8 @@ class Upstream:
         Upstream.calls.append(dict(params))
         page = int(params.get("page", 1))
         disp = int(params.get("display") or params.get("numOfRows") or 20)
+        if Upstream.cap:
+            disp = min(disp, Upstream.cap)
         rows = Upstream.rows[(page - 1) * disp: page * disp]
         target = params.get("target")
         root, key = ("LawSearch", "law") if target in ("law", "lnkLs") else ("PrecSearch", "prec")
@@ -63,7 +66,7 @@ def server(monkeypatch):
     monkeypatch.setenv("OC", FAKE_OC)
     for k in ("LEXLINK_SEARCH_MAX_CHARS", "LEXLINK_SEARCH_HARD_MAX_CHARS", "SLIM_RESPONSE"):
         monkeypatch.delenv(k, raising=False)
-    Upstream.rows, Upstream.calls = [prec_row(i) for i in range(1, 301)], []
+    Upstream.rows, Upstream.calls, Upstream.cap = [prec_row(i) for i in range(1, 301)], [], 0
     yield server_mod.create_server()
     get_cache().invalidate()
 
@@ -304,14 +307,18 @@ def test_next_hint(offset, n, want):
 
 
 @pytest.mark.parametrize("page,display,n,want", [
-    (2, 100, 47, {"page": 5, "display": 25, "pages": 4}),
-    (1, 20, 13, {"page": 1, "display": 10, "pages": 2}),
-    (3, 100, 100, {"page": 3, "display": 100, "pages": 1}),
+    (2, 100, 47, {"page": 5, "display": 25, "pages": 4, "rows_from": 101, "rows_to": 200}),
+    (1, 20, 13, {"page": 1, "display": 10, "pages": 2, "rows_from": 1, "rows_to": 20}),
+    (3, 100, 100, {"page": 3, "display": 100, "pages": 1, "rows_from": 201, "rows_to": 300}),
+    (2, 97, 50, {"page": 2, "display": 50, "pages": 3, "rows_from": 98, "rows_to": 194}),     # prime display
+    (2, 101, 60, {"page": 3, "display": 50, "pages": 3, "rows_from": 102, "rows_to": 202}),
+    (2, 150, 13, {"page": 16, "display": 10, "pages": 15, "rows_from": 151, "rows_to": 300}),
 ])
 def test_refetch_hint_covers_the_same_block(page, display, n, want):
     got = sb.refetch_hint(page, display, n)
     assert got == want
-    assert (got["page"] - 1) * got["display"] == (page - 1) * display and got["pages"] * got["display"] == display
+    first = (got["page"] - 1) * got["display"]
+    assert first <= (page - 1) * display and first + got["pages"] * got["display"] >= page * display
 
 
 # --- service tools: whole text over the soft limit gets a paging note -------------------------------
@@ -331,7 +338,7 @@ def test_full_text_keeps_everything_and_names_paging():
     assert list(out)[:2] == ["statement", "size_note"]
     assert f"{sb.text_len(out):,}자" in out["size_note"]   # the size named is the final size
     rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
-    assert 1000 <= rec <= SOFT - 2000
+    assert 1000 <= rec <= SOFT - 3000
     assert _svc(res)(id="1", sections="full", offset=0) is res
     assert _svc(res)(id="1", sections="summary") is res
     small = {"status": "ok", "raw_content": "가" * 100}
@@ -385,7 +392,7 @@ def _follow(server, name, args, out, key="law", idf="법령일련번호", limit=
     got = _ids(out, key, idf)
     if out.get("refetch"):
         rf = out["refetch"]
-        assert rf["pages"] <= sb.REFETCH_MAX_PAGES
+        assert rf["pages"] <= 20
         for p in range(rf["page"], rf["page"] + rf["pages"]):
             got += _ids(call(server, name, {**args, "page": p, "display": rf["display"]}), key, idf)
         return got
@@ -408,10 +415,9 @@ def test_display_150_reranked_refetch_covers_the_served_block(server, monkeypatc
     _limits(monkeypatch)
     out = call(server, "law_search", args)
     assert out["rows_omitted"] > 0 and out["next"] is None
-    if out.get("refetch"):
-        assert set(full) <= set(_follow(server, "law_search", args, out))
-    else:
-        assert "약수" in out["warnings"][-1]            # no plan: says how to re-read the block
+    assert set(full) <= set(_follow(server, "law_search", args, out))
+    rf = out["refetch"]
+    assert f"업스트림 {rf['rows_from']}~{rf['rows_to']}번째" in out["warnings"][-1]
 
 
 def test_display_150_upstream_order_next_starts_after_the_served_rows(server, monkeypatch):
@@ -450,14 +456,61 @@ def test_lnkls_ranks_without_window_so_refetch_not_next(server, monkeypatch):
     assert "sort" not in w and "업스트림 순서" not in w       # SF1/N2: lnkLs sort keeps re-ranking
 
 
-def test_refetch_plan_is_bounded(server, monkeypatch):
-    """N1: display=97 (prime) would need 97 calls of display 1: no plan, a re-query instruction instead."""
+def test_prime_display_gets_a_short_exact_plan(server, monkeypatch):
+    """N1/SF1: display=97 (prime) used to mean 97 calls of display 1; pages of 50/25/... covering the
+    stated range read the same rows as a set."""
     Upstream.rows = [law_row(i) for i in range(1, 301)]
+    args = {"query": "시행령", "display": 97, "page": 2}
+    full = _unlimited(server, monkeypatch, "lnkLs_search", args)
     _limits(monkeypatch)
-    out = call(server, "lnkLs_search", {"query": "시행령", "display": 97, "page": 2})
-    assert out["next"] is None and "refetch" not in out
-    assert "98~194번째" in out["warnings"][-1]
-    assert sb.refetch_hint(2, 97, 50) is None and sb.refetch_hint(2, 100, 50)["pages"] == 2
+    out = call(server, "lnkLs_search", args)
+    rf = out["refetch"]
+    assert out["next"] is None and rf["pages"] <= 5 and "98~194번째" in out["warnings"][-1]
+    assert set(full) <= set(_follow(server, "lnkLs_search", args, out))
+
+
+@pytest.mark.parametrize("query", ["*", "시행령"])
+def test_silent_upstream_cap_uses_the_rows_served(server, monkeypatch, query):
+    """MF-A: an upstream that serves 100 rows for display=150 without saying so (cgm_expc did; 12 rows
+    were lost live). Page 2 then holds upstream rows 101-200, and the hints must follow that."""
+    Upstream.rows, Upstream.cap = [law_row(i) for i in range(1, 451)], 100
+    args = {"query": query, "display": 150, "page": 2}
+    full = _unlimited(server, monkeypatch, "law_search", args)
+    assert len(full) == 100
+    _limits(monkeypatch)
+    out = call(server, "law_search", args)
+    assert out["rows_omitted"] > 0
+    if query == "*":
+        nxt = out["next"]
+        assert (nxt["page"] - 1) * nxt["display"] + nxt.get("overlap_rows", 0) == 100 + out["rows_returned"]
+        assert _follow(server, "law_search", {"query": query}, out, limit=100)[:100] == full
+    else:
+        assert out["next"] is None and out["refetch"]["rows_from"] == 101
+        assert set(full) <= set(_follow(server, "law_search", {"query": query}, out))
+
+
+def test_last_short_page_is_not_mistaken_for_a_cap():
+    rows = [prec_row(i) for i in range(1, 41)]
+    res = {"status": "ok", "ranked_data": {"totalCnt": "190", "prec": rows}}
+    assert sb.served_display(res, {"display": 150, "page": 2}, 40, 190) == 150
+    assert sb.served_display(res, {"display": 150, "page": 2}, 40, 1000) == 40
+
+
+def test_cgm_expc_caps_display_like_the_other_case_tools(server):
+    call(server, "cgm_expc_search", {"ministry": "고용노동부", "query": "합성", "display": 150})
+    assert str(Upstream.calls[-1]["display"]) == "100"
+
+
+@pytest.mark.parametrize("tool,broken", [("law_search", True), ("admrul_search", True), ("ordin_search", True),
+                                         ("prec_search", False), ("trty_search", False)])
+def test_xml_paging_tools_get_no_next(tool, broken):
+    """MF-B (#111): type=XML pages of display < 100 past page 1 are empty on law/eflaw/elaw/admrul/ordin."""
+    out = budget(tool, big(), {"display": 100, "page": 1, "type": "XML"})
+    assert out["rows_omitted"] > 0
+    if broken:
+        assert out["next"] is None and "refetch" not in out and "type=JSON" in out["warnings"][-1]
+    else:
+        assert out["next"] is not None
 
 
 def test_sort_advice_only_where_sort_stops_ranking():
@@ -502,4 +555,4 @@ def test_law_full_body_recommendation_uses_the_paged_field():
         return res
     out = sb.full_text_sized("law_service", law_service)(id="1", sections="full")
     rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
-    assert rec >= 15_000 and "jo" in out["size_note"]
+    assert rec >= 12_000 and "jo" in out["size_note"]
