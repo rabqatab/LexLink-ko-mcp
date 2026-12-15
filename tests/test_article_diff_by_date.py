@@ -39,9 +39,10 @@ ART2_2026 = "제2조(정의) 주택이란 집을 말한다. 지역: 나도 <개�
 ART2_2027 = "제2조(정의) 주택이란 집을 말한다. 지역: 다도(시행예정) <개정 2025.12.1>"
 BODIES = {
     ("780", "20200101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025},
-    ("790", "20250101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025, 4: "제4조 (보호) 보호한다."},
+    ("790", "20250101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025, 4: "제4조 (보호) 보호한다.",
+                          5: "제5조(표기) 표기한다. 〈개정 2020.1.1〉"},
     ("800", "20260101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2026, 3: "제3조(신설) 새 의무. <신설 2025.12.1>",
-                          4: "제4조(보호) 보호한다."},
+                          4: "제4조(보호) 보호한다.", 5: "제5조(표기) 표기한다. <개정 2020.1.1>"},
     ("800", "20270101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2027, 3: "제3조(신설) 새 의무. <신설 2025.12.1>"},
 }
 
@@ -71,6 +72,7 @@ class FakeClient:
     rows: list = ROWS
     jo_override: dict = {}     # (mst, num) -> (text, 조문시행일자) for the eflaw JO answer
     lid_order = None           # callable(rows) -> rows: an upstream that ignores sort=efdes
+    eflaw_fault = None         # error code answered by every eflaw lawService request (미신청, TIMEOUT ...)
 
     def __init__(self, *a, **k):
         pass
@@ -107,6 +109,9 @@ class FakeClient:
             if text:
                 body["법령"]["조문"] = {"조문단위": _unit(num, text, last)}
             return _ok(body)
+        if FakeClient.eflaw_fault:
+            return {"status": "error", "error_code": FakeClient.eflaw_fault, "message": f"fake {FakeClient.eflaw_fault}",
+                    "request_id": "f"}
         ef = params.get("efYd")
         row = next((r for r in FakeClient.rows if r["법령일련번호"] == mst and r["시행일자"] == ef), None)
         if row is None:
@@ -134,6 +139,7 @@ def tool(monkeypatch):
     FakeClient.rows = ROWS
     FakeClient.jo_override = {}
     FakeClient.lid_order = None
+    FakeClient.eflaw_fault = None
     from lexlink.cache import get_cache
     server = server_mod.create_server()
 
@@ -184,6 +190,7 @@ def test_future_date_reads_the_later_stage_from_the_whole_body(tool):
     assert n["text"] == ART2_2027 and n["text_source"] == "eflaw_whole_body"
     assert out["old_version"]["text"] == ART2_2026
     assert any("미래 날짜" in w for w in out["warnings"])
+    assert n["as_of_in_future"] is True and "신 쪽 기준일 2027-02-01는 미래 날짜" in out["statement"]
     # the later 시행일 of the staged MST is never read by JO (it would answer the first stage)
     assert not any(p.get("efYd") == "20270101" and p.get("JO") for p in _services())
 
@@ -260,6 +267,7 @@ def test_mst_mode_ignores_law_name_with_a_warning(tool):
 def test_mixed_mode_warns_when_old_side_is_later(tool):
     out = tool(mst_old="800", law_name=NAME, as_of_new="20250601", article=1)
     assert out["mode"] == "mixed" and any("뒤바뀌었는지" in w for w in out["warnings"])
+    assert out["sides_reversed"] is True and "구/신이 뒤바뀌었는지 확인" in out["statement"]
 
 
 def test_law_id_input(tool):
@@ -389,6 +397,7 @@ def test_repealed_law_by_name_and_repealed_side_statement(tool):
     n = out["new_version"]
     assert n["text"] == "" and n["mst"] == "" and n["side_status"] == "repealed"
     assert "2016-01-01(법령 폐지 후)" in out["statement"] and "삭제" not in out["statement"]
+    assert "법령 폐지 후라 비교할" in out["statement"]
     assert len(FakeClient.calls) <= BUDGET
 
 
@@ -413,3 +422,99 @@ def test_hard_cap_never_exceeded(tool):
     out = tool(law_name=NAME + " ", as_of_old="20250601", as_of_new="20261215", article=2)
     assert out["status"] == "error" and out.get("reason") == "CALL_BUDGET"
     assert len(FakeClient.calls) == BUDGET
+
+
+def test_format_only_difference_is_labelled_apart_from_whitespace(tool):
+    out = tool(law_name=NAME, as_of_old="20250601", as_of_new="20261215", article=5)
+    assert out["has_changes"] is False and out["format_only_changes"] == 1
+    assert "whitespace_only_changes" not in out
+    assert out["changes"][0].get("format_only") is True and not out["changes"][0].get("whitespace_only")
+    assert "문구 변경 없음(표기만 다른 줄 1개)" in out["statement"]
+
+
+# ---- #108 re-review: a date side never shows wording dated after its date (eflaw 본문 미신청)
+def test_not_subscribed_fallback_never_passes_later_wording_as_in_force(tool):
+    FakeClient.eflaw_fault = "API_NOT_SUBSCRIBED"
+    out = tool(law_name=LID, as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["status"] == "error" and out["error_code"] == "API_NOT_SUBSCRIBED"
+    assert out["reason"] == "IN_FORCE_TEXT_UNAVAILABLE" and "미신청" in out["message"] and "20261215" in out["message"]
+    assert "old_version" not in out and "has_changes" not in out
+    assert len(FakeClient.calls) <= BUDGET
+
+
+def test_not_subscribed_with_a_name_names_the_real_cause(tool):
+    FakeClient.eflaw_fault = "API_NOT_SUBSCRIBED"
+    out = tool(law_name=NAME, as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
+    assert "미신청" in out["message"] and not any("법령ID" in h for h in out["hints"])
+    assert len(FakeClient.calls) == BUDGET
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "UPSTREAM_ERROR"])
+def test_side_upstream_failure_keeps_its_error_code(tool, code):
+    FakeClient.eflaw_fault = code
+    out = tool(law_name=LID, as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["status"] == "error" and out["error_code"] == code
+    assert "조문이 없는 것이 아닙니다" in out["hints"][0]
+
+
+def test_budget_error_does_not_suggest_a_law_id_for_a_law_id(tool):
+    old = [_row(str(1000 + i), f"{1990 + i // 12:04d}{i % 12 + 1:02d}01", pubno=str(i)) for i in range(350)]
+    FakeClient.rows = ROWS + old
+    out = tool(law_name=LID, as_of_old="19900115", as_of_new="20261215", article=1)
+    assert out["reason"] == "CALL_BUDGET" and not any("법령ID" in h for h in out["hints"])
+    assert len(FakeClient.calls) <= BUDGET
+
+
+# ---- #108 re-review: a same-day group split by a page boundary
+SPLIT_LID, SPLIT_NAME = "009003", "경계법"
+
+
+def _split_rows(newer: int):
+    """``newer`` rows newer than 2000-01-01, then two MSTs both in force from 2000-01-01 (A first on the page,
+    B announced later, so B is the version in force), then 20 older rows."""
+    mk = lambda mst, ef, pub: _row(mst, ef, pub=pub, lid=SPLIT_LID, name=SPLIT_NAME, abbr="")
+    rows = [mk(str(3000 + i), f"{2001 + i // 12:04d}{i % 12 + 1:02d}01", None) for i in range(newer)]
+    rows += [mk("3500", "20000101", "19991101"), mk("3501", "20000101", "19991201")]
+    rows += [mk(str(3600 + i), f"{1980 + i:04d}0101", None) for i in range(20)]
+    newest = max(rows, key=lambda r: r["시행일자"])
+    newest["현행연혁코드"] = "현행"
+    return rows, newest["법령일련번호"]
+
+
+@pytest.fixture
+def split_bodies():
+    added = {}
+
+    def setup(newer):
+        rows, newest = _split_rows(newer)
+        FakeClient.rows = rows
+        for mst, text in (("3500", "제1조 A판"), ("3501", "제1조 B판")):
+            added[(mst, "20000101")] = {1: text}
+        ef = next(r["시행일자"] for r in rows if r["법령일련번호"] == newest)
+        added[(newest, ef)] = {1: "제1조 최신판"}
+        BODIES.update(added)
+    yield setup
+    for k in added:
+        BODIES.pop(k, None)
+
+
+def _lid_calls():
+    return len([p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")])
+
+
+def test_same_day_group_split_at_page_one_reads_page_two(tool, split_bodies):
+    split_bodies(99)       # page 1 ends with A, B opens page 2
+    out = tool(law_name=SPLIT_LID, as_of_old="20000601", as_of_new="20261215", article=1)
+    assert out["old_version"]["mst"] == "3501" and out["old_version"]["text"] == "제1조 B판"
+    assert _lid_calls() == 2
+
+
+def test_same_day_group_split_at_the_page_cap(tool, split_bodies):
+    split_bodies(199)      # page 2 ends with A, B opens page 3
+    by_name = tool(law_name=SPLIT_NAME, as_of_old="20000601", as_of_new="20261215", article=1)
+    assert by_name["status"] == "error" and by_name["reason"] == "CALL_BUDGET"
+    assert _lid_calls() == 2 and len(FakeClient.calls) <= BUDGET   # name 1 + history 2 (2 calls kept for the articles)
+    by_id = tool(law_name=SPLIT_LID, as_of_old="20000601", as_of_new="20261215", article=1)
+    assert by_id["old_version"]["mst"] == "3501" and by_id["old_version"]["text"] == "제1조 B판"
+    assert _lid_calls() == 3 and len(FakeClient.calls) == BUDGET

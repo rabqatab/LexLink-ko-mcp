@@ -5011,11 +5011,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 )
                 err = _result_error(lid_result, "eflaw 연혁 조회")
                 if err:
-                    return _upstream_failure_response(law_name, err)
+                    return _upstream_failure_response(law_name or f"법령ID {law_id}", err)
                 raw_rows = law_rows(lid_result)
                 if not raw_rows and not _search_body_valid(lid_result, response_type):
                     # an unreadable history page is an upstream failure, not "no versions"
-                    return _upstream_failure_response(law_name, {"source": "eflaw 연혁 조회 (응답 해석 불가)",
+                    return _upstream_failure_response(law_name or f"법령ID {law_id}", {"source": "eflaw 연혁 조회 (응답 해석 불가)",
                                                                  "error_code": ErrorCode.UPSTREAM_ERROR})
                 fetched.extend(r for r in raw_rows if r.get("법령ID") == law_id)
                 raw_count += len(raw_rows)
@@ -5888,22 +5888,47 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     # HTTP count can never be higher). Equal to the declared policy, which the app requires to be <= 5.
     ARTICLE_DIFF_CALL_BUDGET = _TOOL_POLICIES["article_amendment_diff"]["upstream_calls"]
 
+    # per-call facts the CALL_BUDGET answer needs (input was a 법령ID; eflaw 본문 was 미신청)
+    _article_diff_state: _ContextVar = _ContextVar("lexlink_article_diff_state", default=None)
+
+    def _diff_state() -> dict:
+        st = _article_diff_state.get()
+        return st if st is not None else {}
+
     def _article_diff_budget_error(detail: str = "") -> dict:
+        st = _diff_state()
+        hints = []
+        if st.get("not_subscribed"):
+            detail += (" (eflaw 본문 API 미신청: 기준일별 본문을 읽을 수 없어 MST 단위 본문과 확인 조회에 호출을 썼음)")
+            hints.append("open.law.go.kr에서 현행·시행일 법령 본문(eflaw) API를 신청하면 기준일별 문구를 읽을 수 있습니다.")
+        elif not st.get("by_id"):
+            hints.append("법령명 대신 6자리 법령ID(law_name='001809' 형식)를 주면 이름 검색을 건너뜁니다.")
+        hints.append("기준일 하나씩 law_as_of(law_name, as_of, article)로 조회해 비교할 수 있습니다.")
         return create_error_response(
             error_code=ErrorCode.VALIDATION_ERROR,
             message=(f"호출 상한({ARTICLE_DIFF_CALL_BUDGET}회) 안에서 두 쪽의 조문을 확정하지 못했습니다{detail}. "
                      "No comparison is given rather than an unverified one."),
-            hints=["법령명 대신 6자리 법령ID(law_name='001809' 형식)를 주면 이름 검색을 건너뜁니다.",
-                   "기준일 하나씩 law_as_of(law_name, as_of, article)로 조회해 비교할 수 있습니다."],
-            reason="CALL_BUDGET")
+            hints=hints, reason="CALL_BUDGET")
+
+    class _DiffSideError(Exception):
+        """A date side whose in-force text could not be read: the call answers with ``response``."""
+
+        def __init__(self, response: dict):
+            super().__init__(response.get("message", ""))
+            self.response = response
 
     def _article_diff_call_guard(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
+            token = _article_diff_state.set({})
             try:
                 return fn(*args, **kwargs)
             except CallCapExceeded:
                 return _article_diff_budget_error()
+            except _DiffSideError as e:
+                return e.response
+            finally:
+                _article_diff_state.reset(token)
         return wrapper
 
     def _nows(text: Optional[str]) -> str:
@@ -5987,7 +6012,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             name = law_name.strip()
             floor = min(d for d in (date_old, date_new) if d)   # versions older than the one in force here are not needed
             fetch_need = 2   # one article request per side (a date side or an MST side)
-            if re.fullmatch(r"\d{1,6}", name):
+            by_id = re.fullmatch(r"\d{1,6}", name) is not None
+            _diff_state()["by_id"] = by_id
+            if by_id:
                 law_id, name_warnings = name.zfill(6), []
             else:
                 found = _law_id_by_name(name, resolved_oc)
@@ -6043,6 +6070,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if _jo_safe(c):
                 res = _eflaw(c, format_article_number(*wanted))
                 if res.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
+                    _diff_state()["not_subscribed"] = True
                     got = _fetch_article(c["mst"], article, article_branch, resolved_oc, fmt)
                     warnings.append("eflaw 본문 API 미신청으로 target=law(MST 단위)로 조회했습니다. "
                                     "단계 시행 MST면 다른 시행일의 문구일 수 있습니다.")
@@ -6061,17 +6089,29 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         return fetched[key]
                     # the unit is dated after d: the whole body below (the call cap aborts if it does not fit)
                 else:
-                    raise ValueError(f"MST {c['mst']}(시행 {c['effective_date']}) {article_display} 조회 실패: "
-                                     f"{res.get('message', res.get('error_code', 'upstream error'))}")
+                    raise _DiffSideError(_side_failure(c, res))
             whole = _eflaw(c, None)
             state, got = _article_from_whole_body(whole, c["effective_date"], fmt, wanted)
             if state == "absent":
                 raise ArticleNotFoundError(f"MST {c['mst']}(시행일 {c['effective_date']}) 본문 전체에 {article_display}이(가) 없습니다.")
             if state != "ok":
-                raise ValueError(f"MST {c['mst']}(시행 {c['effective_date']}) 본문 전체에서 {article_display}을(를) 읽지 못했습니다 "
-                                 f"({state if state != 'unusable' else whole.get('error_code') or 'unusable'}).")
+                if whole.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
+                    _diff_state()["not_subscribed"] = True
+                raise _DiffSideError(_side_failure(c, whole, state))
             fetched[key] = (got, "eflaw_whole_body")
             return fetched[key]
+
+        def _side_failure(c: dict, res: dict, state: str = "") -> dict:
+            """The error answer for a date side whose text could not be read: the upstream code is kept
+            (TIMEOUT, UPSTREAM_ERROR, API_NOT_SUBSCRIBED ...), never VALIDATION_ERROR."""
+            code = res.get("error_code") if res.get("status") != "ok" else None
+            why = res.get("message") or code or state or "unusable"
+            return create_error_response(
+                error_code=code or ErrorCode.UPSTREAM_ERROR,
+                message=(f"MST {c['mst']}(시행 {c['effective_date']})의 {article_display}을(를) 읽지 못해 비교하지 않았습니다: {why}. "
+                         "Upstream request failed; no comparison is given."),
+                hints=["조회가 실패한 것이지 조문이 없는 것이 아닙니다. 잠시 후 다시 시도하세요."],
+                failed_side={"mst": c["mst"], "effective_date": c["effective_date"], "state": state or None})
 
         def _date_side(d: str):
             """(article info | None, note | None, extra meta) for the date side ``d``."""
@@ -6095,9 +6135,23 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 return None, f"기준일 {d}에 시행 중인 버전(MST {c['mst']}, 시행 {c['effective_date']})에 {article_display}이(가) 없습니다.", extra
             got = dict(got, mst=c["mst"])
             extra["text_source"] = source
-            if (got.get("effective") or "") > d:
-                warnings.append(f"{d} 쪽 조문시행일자 {got['effective']}가 기준일보다 뒤입니다(MST {c['mst']}): 업스트림 본문을 확인하세요.")
+            ae = str(got.get("effective") or "")
+            if ae > d:
+                if source == "law_mst":
+                    code, why = ErrorCode.API_NOT_SUBSCRIBED, (
+                        "eflaw 본문 API가 미신청이라 MST 단위 본문(target=law)만 읽을 수 있었고, 그 조문은 "
+                        f"{ae} 시행 문구입니다")
+                    hints = ["open.law.go.kr에서 현행·시행일 법령 본문(eflaw) API를 신청하면 기준일별 문구를 읽을 수 있습니다."]
+                else:
+                    code, why = ErrorCode.UPSTREAM_ERROR, f"업스트림 본문의 조문시행일자({ae})가 기준일보다 뒤입니다"
+                    hints = ["law_as_of(law_name, as_of, article)로 그날 시행 문구를 따로 확인하세요."]
+                raise _DiffSideError(create_error_response(
+                    error_code=code,
+                    message=(f"기준일 {d}에 시행 중인 {article_display} 문구를 읽지 못해 비교하지 않았습니다(MST {c['mst']}, "
+                             f"시행 {c['effective_date']}): {why}. The text in force on {d} could not be read."),
+                    hints=hints, reason="IN_FORCE_TEXT_UNAVAILABLE"))
             if d > today:
+                extra["as_of_in_future"] = True
                 warnings.append(f"기준일 {d}는 미래 날짜입니다. 오늘({today}) 알려진 개정만 반영합니다.")
             return got, None, extra
 
@@ -6132,11 +6186,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             )
 
         if old_info is None and new_info is None:
+            tail = ("조문 번호/가지번호가 맞는지 확인하세요." if mode == "as_of" else
+                    "law_amendment_summary로 같은 법령ID의 MST인지, 조문 번호/가지번호가 맞는지 확인하세요.")
             raise ToolValidationError(
                 f"{article_display} 텍스트를 두 쪽(MST {mst_old or '-'}, {mst_new or '-'}) 모두에서 찾을 수 없습니다.",
-                hints=[h for h in (old_err, new_err) if h] + [
-                    "law_amendment_summary로 같은 법령ID의 MST인지, 조문 번호/가지번호가 맞는지 확인하세요.",
-                ],
+                hints=list(dict.fromkeys([h for h in (old_err, new_err) if h] + [tail])),
             )
 
         # An article missing from one side is only "added/deleted" when both MSTs are versions of
@@ -6167,6 +6221,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         old_meta = _meta(old_info, mst_old, old_err, old_extra)
         new_meta = _meta(new_info, mst_new, new_err, new_extra)
+        result_flags: dict = {}
         # an MST side's text follows the MST's last 시행일; when that 조문시행일자 is still ahead the wording may
         # (or may not) differ from the text in force today
         for side_label, meta_, is_date in (("구", old_meta, bool(date_old)), ("신", new_meta, bool(date_new))):
@@ -6179,6 +6234,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if mode == "mixed":
             eo, en = str(old_meta.get("effective_date") or ""), str(new_meta.get("effective_date") or "")
             if eo and en and eo > en:
+                result_flags["sides_reversed"] = True
                 warnings.append(f"구 쪽 시행일({eo})이 신 쪽 시행일({en})보다 늦습니다. 구/신이 뒤바뀌었는지 확인하세요.")
         old_text = old_meta.get("text", "")
         new_text = new_meta.get("text", "")
@@ -6221,13 +6277,18 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             }
         else:
             changes, unified, summary = compute_text_diff(old_text, new_text)
-            # #108 review: the verdict ignores whitespace (as law_as_of does); such lines stay, marked
-            ws_all = same_text(old_text, new_text)
+            # #108 review: the verdict ignores whitespace and notation (〈〉/<>, tag date separators), as law_as_of's
+            # same_text does; such lines stay in changes, labelled whitespace_only or format_only
+            ws_all = _nows(old_text) == _nows(new_text)
+            fmt_all = not ws_all and same_text(old_text, new_text)
             for ch in changes:
-                if ws_all or (ch.get("type") == "modified" and _nows(ch.get("old_line")) == _nows(ch.get("new_line"))) \
-                        or (ch.get("type") in ("added", "deleted") and not _nows(ch.get("old_line") or ch.get("new_line"))):
+                a, b = ch.get("old_line"), ch.get("new_line")
+                if ws_all or (ch.get("type") == "modified" and _nows(a) == _nows(b)) \
+                        or (ch.get("type") in ("added", "deleted") and not _nows(a or b)):
                     ch["whitespace_only"] = True
-            real = [ch for ch in changes if not ch.get("whitespace_only")]
+                elif fmt_all or (ch.get("type") == "modified" and same_text(a, b)):
+                    ch["format_only"] = True
+            real = [ch for ch in changes if not (ch.get("whitespace_only") or ch.get("format_only"))]
             result = {
                 "status": "ok",
                 "article": article_display,
@@ -6237,11 +6298,16 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 "changes": changes,
                 "unified_diff": unified,
                 "summary": (summary if real else "No textual changes between the two versions"
-                            + (" (whitespace only)" if changes else "")),
+                            + (" (whitespace/notation only)" if changes else "")),
             }
-            if len(real) != len(changes):
-                result["whitespace_only_changes"] = len(changes) - len(real)
+            n_ws = sum(1 for ch in changes if ch.get("whitespace_only"))
+            n_fmt = sum(1 for ch in changes if ch.get("format_only"))
+            if n_ws:
+                result["whitespace_only_changes"] = n_ws
+            if n_fmt:
+                result["format_only_changes"] = n_fmt
         result["mode"] = mode
+        result.update(result_flags)
         if law_head:
             result["law"] = law_head
         warning = warning or else_warning
