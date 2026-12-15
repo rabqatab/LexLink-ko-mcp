@@ -415,7 +415,17 @@ def test_limited_holdings_real_orders(case, law, article, branch, outcome):
     ("합성법 제5조 중 ‘무’ 부분은 헌법에 위반된다.", 5, "위헌"),            # 일부위헌 is still 단순위헌 of that part
     ("합성법 제6조는 헌법에 위반되지 아니한다.", 6, "합헌"),
     ("합성법 제7조는 헌법에 합치되지 아니한다.", 7, "헌법불합치"),
-    ("합성법 제9조는 기의 해석한도 내에서 헌법에 위반된다.", 9, "위헌"),     # 한도 is not "한"
+    ("합성법 제9조는 기의 해석한도 내에서 헌법에 위반된다.", 9, "한정위헌"),   # "해석하는 한도내에서" form (96헌마172)
+    ("합성법 제9조는 기로 해석하는 한 이는 헌법에 위반된다.", 9, "한정위헌"),   # filler "이는" (2002헌바1)
+    ("합성법 제9조는 기로 해석하는 한, 합성법 제9조는 헌법에 위반된다.", 9, "한정위헌"),   # restated subject
+    ("합성법 제9조를 기에 적용하는 것은 헌법에 위반된다.", 9, "한정위헌"),     # 89헌가97
+    ("합성법 제9조는 기에 대하여도 이를 적용하는 것이 헌법에 위반된다.", 9, "한정위헌"),   # 92헌가6
+    ("합성법 제9조는 기로 해석하는 한도 내에서 헌법에 위반되지 아니하고, 제8조는 헌법에 위반된다.", 8, "위헌"),
+    ("합성법 제10조는 헌법에 합치되지 아니함을 확인한다.", 10, "헌법불합치"),
+    ("합성법 제10조는 헌법에 합치하지 아니한다.", 10, "헌법불합치"),
+    ("합성법 제11조는 헌법에 위반됨을 확인한다.", 11, "위헌"),
+    ("합성법 제12조는 헌법에 위반된다고 선언할 수 없다.", 12, "합헌"),        # 위헌 정족수 미달 (90헌바22)
+    ("합성법 제13조에 대한 심판청구를 기각하고, 나머지 심판청구를 각하한다.", 13, "기각"),
 ])
 def test_limited_holdings_synthetic(order, article, outcome):
     got = cn.classify_order(order, article, 0, "합성법")
@@ -447,7 +457,7 @@ def test_assembly_act_article_10_tool_output(check):
     assert got == {"2011헌가29": ("한정위헌", True, True), "2010헌가2": ("한정위헌", True, True),
                    "2008헌가25": ("헌법불합치", True, False)}
     st = out["statement"]
-    assert "2011헌가29, 20140424, 한정위헌" in st and "(한정위헌 2건, 헌법불합치 1건; 예:" in st
+    assert "헌법불합치·한정위헌 단서 3건 (한정위헌 2건, 헌법불합치 1건; 예: 2011헌가29, 20140424, 한정위헌)" in st
     assert "조문 전체가 효력을 잃은 것이 아닙니다" in st
     assert any("한정합헌" in c and "한정위헌" in c for c in out["caveats"])
 
@@ -462,8 +472,118 @@ def test_only_limited_holdings_statement(check):
     assert out["decision_status"] == "adverse_decision_found"
     assert out["statement"].startswith("형법 제129조: 헌재 결정 중 한정위헌 단서 1건")
     assert "조문 전체가 효력을 잃은 것이 아닙니다" in out["statement"]
+    # citation_verdicts passes this statement through: it must never say 효력 상실
+    assert "효력 상실" not in out["statement"] and "효력 상실" not in out["decisions"][0]["outcome_note"]
 
 
 def test_plain_adverse_statement_has_no_limited_wording(check):
     out = check(law_name="형법", article=241)
     assert "위헌·헌법불합치 단서 1건" in out["statement"] and "한정위헌" not in out["statement"]
+
+
+# ---- #107 review: more 한정 forms, 확인 forms, 정족수 미달, inner references, quoted sentence ends ----
+
+GACHUK = "가축분뇨의 관리 및 이용에 관한 법률"
+
+
+@pytest.mark.parametrize("case,law,article,outcome", [
+    ("96헌마172", "헌법재판소법", 68, "한정위헌"),     # "…해석하는 한도내에서, 헌법재판소법 제68조 제1항은 헌법에 위반된다"
+    ("2002헌바1", "국민의료보험법", 41, "한정위헌"),   # "…해석하는 한 이는 헌법에 위반된다"
+    ("89헌가97", "국유재산법", 5, "한정위헌"),         # "…에 대하여 적용하는 것은 헌법에 위반된다"
+    ("92헌가6", "지방재정법", 74, "한정위헌"),         # "…이를 적용하는 것이 헌법에 위반된다"
+    ("2024헌바22", DEMO, 22, "헌법불합치"),            # "…헌법에 합치되지 아니함을 확인한다" (was 각하, unattributed)
+    ("2024헌바22", DEMO, 6, "합헌"),                   # inner in sentence 1, the subject of sentence 2
+    ("2021헌바301", "공직선거법", 90, "헌법불합치"),
+    ("2021헌바301", "공직선거법", 256, "헌법불합치"),
+    ("2021헌바301", "공직선거법", 58, "합헌"),
+    ("99헌바54", "상속세법", 9, "헌법불합치"),          # "헌법에 합치하지 아니한다"
+    ("90헌바22", "1980년해직공무원의보상등에관한특별조치법", 2, "합헌"),   # 위헌 정족수 미달
+    ("90헌바22", "1980년해직공무원의보상등에관한특별조치법", 5, "합헌"),
+    ("2010헌가10", GACHUK, 52, "위헌"),               # a quoted '…과한다."는 부분' no longer splits the sentence
+    ("2009헌바297", "민사소송법", 399, "합헌"),
+])
+def test_review_round_real_orders(case, law, article, outcome):
+    _, v = by_case(case)
+    got = cn.classify_order(v["order"], article, 0, law)
+    assert "/".join(dict.fromkeys(o["outcome"] for o in got["outcomes"])) == outcome
+    assert got["article_specific"] is True and got["needs_review"] is False
+
+
+@pytest.mark.parametrize("case,law,article", [
+    ("2002헌바1", "국민의료보험법", 2),     # (… 부칙 제2조에 의하여 …) in parentheses
+    ("92헌가6", "지방재정법", 72),          # "제74조 제2항은 같은 법 제72조 제2항에 정한 …"
+    ("2010헌가10", GACHUK, 50),            # quoted inside "제52조 중 "… 제50조 제5호 …"는 부분"
+    ("2011헌바117", "형법", 299),           # "제129조 제1항의 ‘공무원’에 … 제299조 제2항의 …"
+    ("89헌가104", "군사기밀보호법", 2),      # after the topic: "제6조, 제7조, 제10조는 같은 법 제2조 …"
+    ("94헌가8", "증권거래법", 15),          # "제197조 제2항은 같은 법 제15조의 규정 중 …"
+])
+def test_inner_references_are_review_not_outcomes(case, law, article):
+    _, v = by_case(case)
+    got = cn.classify_order(v["order"], article, 0, law)
+    assert got["article_specific"] is False and got["needs_review"] is True
+    assert got["review_reason"] == "inner_reference"
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body(case), article, 0, law)
+    assert rec["adverse"] is False and rec["needs_review"] is True and "다른 조문의 일부" in rec["needs_review_reason"]
+
+
+def test_inner_reference_synthetic():
+    order = "합성법 제1조 중 제2조의 갑에 을이 포함되는 것으로 해석하는 한 헌법에 위반된다."
+    one = cn.classify_order(order, 1, 0, "합성법")
+    assert [o["outcome"] for o in one["outcomes"]] == ["한정위헌"] and one["article_specific"] is True
+    two = cn.classify_order(order, 2, 0, "합성법")
+    assert two["article_specific"] is False and two["needs_review"] is True
+    # a list item after "중 …" is a subject again
+    order = "합성법 제1조 본문 중 ‘갑’에 관한 부분 및 제3조 제1호 중 ‘제1조 본문’ 가운데 ‘갑’에 관한 부분은 헌법에 위반된다."
+    assert cn.classify_order(order, 3, 0, "합성법")["article_specific"] is True
+    # a marker before the first article does not make it inner
+    order = "이 사건 심판청구 중 합성법 제4조에 대한 부분은 이를 각하한다."
+    got = cn.classify_order(order, 4, 0, "합성법")
+    assert [o["outcome"] for o in got["outcomes"]] == ["각하"] and got["article_specific"] is True
+
+
+def test_named_article_without_outcome_is_review_not_clean():
+    order = "합성법 제5조 중 ‘갑’ 부분에 관하여 본다. 이 사건 심판청구를 각하한다."
+    got = cn.classify_order(order, 5, 0, "합성법")
+    assert got["article_specific"] is False and got["needs_review"] is True
+    assert got["review_reason"] == "named_without_outcome"
+    # a 주문 that does not name the article: the unattributed 각하 is still a clean 각하
+    got = cn.classify_order("이 사건 심판청구를 각하한다.", 5, 0, "합성법")
+    assert [o["outcome"] for o in got["outcomes"]] == ["각하"] and got["needs_review"] is False
+
+
+def test_quorum_not_met_is_not_adverse():
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("90헌바22"), 2, 0, "1980년해직공무원의보상등에관한특별조치법")
+    assert rec["outcome"] == "합헌" and rec["adverse"] is False and rec["needs_review"] is False
+    assert "정족수" in rec["outcome_note"]
+
+
+NSA = "국가보안법"
+LAW_ROWS[NSA] = [lrow(NSA, "001523")]
+LAW_ROWS[GACHUK] = [lrow(GACHUK, "009999")]
+LISTS[f"{NSA} 제7조"] = [row("92헌바6")]
+LISTS[f"{GACHUK} 제50조"] = [row("2010헌가10")]
+# the real 사건명 names 감염병예방법 only (no tier); a synthetic 사건명 puts the decision in tier 1
+LISTS[f"{DEMO} 제22조"] = [dict(row("2024헌바22"), 사건명=f"{DEMO} 제22조 제2항 등 위헌소원")]
+
+
+def test_limited_constitutional_only_statement(check):
+    out = check(law_name=NSA, article=7)
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set"
+    st = out["statement"]
+    assert "위헌·헌법불합치·한정위헌 결정을 찾지 못했습니다" in st
+    assert st.endswith("한정합헌 1건(해석 조건부 합헌, outcome_note 참조).")
+
+
+def test_needs_review_statement_names_the_reason(check):
+    out = check(law_name=GACHUK, article=50)
+    assert out["decision_status"] == "needs_review"
+    assert "2010헌가10(20100930)의 주문을 이 조문에 연결하지 못했습니다" in out["statement"]
+    assert "다른 조문의 일부" in out["statement"]
+
+
+def test_assembly_act_article_22_confirmation_form(check):
+    """2024헌바22 (2026-03-26): "…헌법에 합치되지 아니함을 확인한다" was an unattributed 각하 (false clean)."""
+    out = check(law_name=DEMO, article=22)
+    assert out["decision_status"] == "adverse_decision_found"
+    assert out["adverse_decisions"][0]["outcome"] == "헌법불합치"
+    assert "한정위헌" not in out["statement"]

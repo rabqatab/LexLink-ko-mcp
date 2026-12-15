@@ -1171,7 +1171,9 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
     for a in cr.get("adverse_decisions") or []:
         dd = str(a.get("decision_date") or "")
         outcome = str(a.get("outcome") or "")
-        row = {"case_number": a.get("case_number"), "decision_date": dd, "outcome": outcome}
+        # limited_only (#107): every adverse outcome is 한정위헌, the cited article is not wholly void
+        row = {"case_number": a.get("case_number"), "decision_date": dd, "outcome": outcome,
+               "limited_only": a.get("limited_only")}
         if dd and dd > d:
             if penal and "위헌" in outcome.replace("헌법불합치", "").replace("한정위헌", ""):
                 ambiguous = True

@@ -77,25 +77,33 @@ def title_names_law(title: str, law_name: str) -> bool:
 _ORDER_RE = re.compile(r"[\[【]\s*주\s*문\s*[\]】](.*?)[\[【]\s*이\s*유\s*[\]】]", re.S)
 # Older 전문 texts have no brackets: "주           문이 사건 심판청구를 각하한다.이           유기록에 ..."
 _ORDER_SPACED_RE = re.compile(r"주\s{2,}문(.*?)이\s{2,}유", re.S)
-# "…로 해석하는 한", "…에 적용하는 한", "적용되는 한", "그러한 해석하에", "…하는 범위 내에서", followed only by
-# spaces, a comma and 각/모두 before "헌법에"
-_LIMITED_QUALIFIER = (r"(?:(?:해석|적용)(?:하는|되는)?\s*한(?![가-힣])|해석\s*하에|범위\s*(?:내\s*)?에서)"
-                      r"[\s,，]*(?:(?:각|모두)\s+)?")
+# 한정위헌 / 한정합헌 qualifier (#107): "…로 해석하는 한", "…에 적용하는 한", "적용되는 한", "해석하는 한도(내)에서",
+# "그러한 해석하에", "…하는 범위 내에서". Between it and "헌법에" only: spaces, a comma, a short filler ("이는",
+# "그러한 해석은"), a restated subject that names an article ("헌법재판소법 제68조 제1항은", 96헌마172) and 각/모두.
+# Anything else (another clause "…아니하고, 제2조는", a quoted "‘…범위에서’ 부분은") breaks the qualifier.
+_NO_CLAUSE = r"(?:(?!하고|하며|하나|아니하|위반되지|헌법에|[.])[^.])"
+_LIMITED_QUALIFIER = (
+    r"(?:(?:해석|적용)(?:하는|되는)?\s*한(?:도\s*(?:내\s*)?에서)?(?![가-힣])|해석\s*하에|범위\s*(?:내\s*)?에서)"
+    r"[\s,，]*"
+    r"(?:(?:이는|(?:그러한|이러한|위와\s*같은)\s*해석은)\s*)?"
+    rf"(?:{_NO_CLAUSE}{{0,40}}?제\s*\d+\s*조{_NO_CLAUSE}{{0,40}}?[은는][\s,，]+)?"
+    r"(?:(?:각|모두)\s+)?")
 _OUTCOME_RULES = (
-    # (label, regex); on overlapping matches the earlier rule wins
-    ("헌법불합치", re.compile(r"헌법에\s*합치되지\s*아니(?:한다|하나|하고|하며)")),
-    # 한정위헌 / 한정합헌: the qualifier must sit right before "헌법에 위반…" (#107). The old pattern let
-    # up to 80 characters in between, so "제1조는 …로 해석하는 한 헌법에 위반되지 아니하고, 제2조는 헌법에
-    # 위반된다" (one span: 제1조 한정위헌, 제2조 nothing) or a quoted
-    # "‘대통령령으로 정하는 범위에서’ 부분은 헌법에 위반된다" read as 한정위헌, and "…에 적용하는 한 헌법에
-    # 위반된다" (2010헌가2, 2011헌가29) was not recognized at all and read as plain 위헌.
+    # (label, regex, note); on overlapping matches the earlier rule wins
+    ("헌법불합치", re.compile(r"헌법에\s*합치(?:되|하)지\s*아니(?:한다|하나|하고|하며|함을\s*확인)"), None),
+    # The old 한정위헌 pattern let 80 characters of anything sit between the qualifier and "헌법에 위반", so
+    # "제1조는 …로 해석하는 한 헌법에 위반되지 아니하고, 제2조는 헌법에 위반된다" became one span (제1조
+    # 한정위헌, 제2조 nothing) and a quoted "‘대통령령으로 정하는 범위에서’ 부분은 헌법에 위반된다" read as
+    # 한정위헌, while "…에 적용하는 한 헌법에 위반된다" (2010헌가2, 2011헌가29) read as plain 위헌.
     ("한정위헌", re.compile(_LIMITED_QUALIFIER + r"헌법에\s*위반(?:된다|됨)|"
-                          r"(?:해석하|포함시키|포함하)는\s*것은\s*헌법에\s*위반(?:된다|됨)|한정\s*위헌")),
-    ("한정합헌", re.compile(_LIMITED_QUALIFIER + r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)|한정\s*합헌")),
-    ("위헌", re.compile(r"헌법에\s*위반된다|위헌임을\s*확인")),
-    ("합헌", re.compile(r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)")),
-    ("각하", re.compile(r"각하한다|각하\s*결정")),
-    ("기각", re.compile(r"기각한다")),
+                          r"(?:해석하|포함시키|포함하|적용하)는\s*것[은이]\s*헌법에\s*위반(?:된다|됨)|한정\s*위헌"), None),
+    ("한정합헌", re.compile(_LIMITED_QUALIFIER + r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)|한정\s*합헌"), None),
+    # 위헌 정족수(6인) 미달: "헌법에 위반된다고 선언할 수 없다" (90헌바22) is in effect 합헌, never adverse
+    ("합헌", re.compile(r"헌법에\s*위반된다고\s*(?:선언|결정)?할\s*수\s*없다"), "quorum_not_met"),
+    ("위헌", re.compile(r"헌법에\s*위반된다|헌법에\s*위반됨을\s*확인|위헌임을\s*확인"), None),
+    ("합헌", re.compile(r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)"), None),
+    ("각하", re.compile(r"각하한다|각하\s*결정"), None),
+    ("기각", re.compile(r"기각(?:한다|하고)"), None),
 )
 _ANY_ARTICLE_RE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+)(?!\d))?")
 
@@ -111,13 +119,65 @@ def extract_order(fields: dict) -> str:
     return _clean(m.group(1)) if m else ""
 
 
-def _outcome_matches(sentence: str) -> list[tuple[int, int, str]]:
-    found: list[tuple[int, int, str]] = []
-    for label, rx in _OUTCOME_RULES:
+def _outcome_matches(sentence: str) -> list[tuple[int, int, str, Optional[str]]]:
+    found: list[tuple[int, int, str, Optional[str]]] = []
+    for label, rx, note in _OUTCOME_RULES:
         for m in rx.finditer(sentence):
-            if not any(m.start() < e and s < m.end() for s, e, _ in found):
-                found.append((m.start(), m.end(), label))
+            if not any(m.start() < e and s < m.end() for s, e, _, _ in found):
+                found.append((m.start(), m.end(), label, note))
     return sorted(found)
+
+
+_OPEN = {"‘": "’", "“": "”", "「": "」", "(": ")", "（": "）"}
+_TOGGLE = {'"', "'"}
+# what follows the subject of an outcome: '부분은', '제1항은', '…목은', '(…)은'
+_TOPIC_RE = re.compile(r"(?:부분|조|항|호|목|전단|후단|본문|단서|조항|규정|§)\s*[은는](?=[\s,，])")
+# "제1조 중 …", "가운데 …", "제1조의 ‘…’": a reference after these describes a part of the subject
+_PART_RE = re.compile(r"(?<![가-힣])(?:중|가운데)(?![가-힣])|의\s*§")
+# a new item of the subject list
+_ITEM_RE = re.compile(r"및|[,，]|부분[과와]")
+
+
+def _masked(sentence: str) -> str:
+    """The sentence with quoted and parenthesized text replaced by '§' (same length)."""
+    out, stack = [], []
+    for ch in sentence:
+        if stack and ch == stack[-1]:
+            stack.pop()
+            out.append("§")
+        elif ch in _TOGGLE and stack and stack[-1] == ch:
+            stack.pop()
+            out.append("§")
+        elif ch in _OPEN:
+            stack.append(_OPEN[ch])
+            out.append("§")
+        elif ch in _TOGGLE:
+            stack.append(ch)
+            out.append("§")
+        else:
+            out.append("§" if stack else ch)
+    return "".join(out)
+
+
+def _is_subject(masked: str, seg_start: int, pos: int) -> bool:
+    """Is the article reference at ``pos`` a subject of the next outcome, not a reference inside it?
+
+    Inner references (#107 review): inside quotes or parentheses ("제20조 제3호 중 ‘제10조 본문’",
+    "(… 부칙 제2조에 의하여 …)"), after the subject's topic marker ("제6조는 같은 법 제2조 제1항 소정의 …"),
+    or in a "중 / 가운데 / 의 ‘…’" part description until the next list item ("제1조 중 제2조의 …", but
+    "제10조 본문 중 ‘시위’에 관한 부분 및 제23조 …" keeps 제23조). Markers before the first article
+    reference of the segment do not count ("이 사건 심판청구 중 헌법 제29조 제2항에 대한 부분은 …")."""
+    if masked[pos] == "§":
+        return False
+    first = _ANY_ARTICLE_RE.search(masked, seg_start, pos)
+    if not first:
+        return True
+    seg = masked[first.start():pos]
+    if _TOPIC_RE.search(seg):
+        return False
+    part = [m.end() for m in _PART_RE.finditer(seg)]
+    item = [m.end() for m in _ITEM_RE.finditer(seg)]
+    return not part or (bool(item) and max(item) > max(part))
 
 
 def classify_order(order: str, article: int, branch: int, law_name: Optional[str] = None) -> dict:
@@ -125,42 +185,78 @@ def classify_order(order: str, article: int, branch: int, law_name: Optional[str
 
     Inside a sentence every outcome ("…은 헌법에 위반된다") belongs to the article reference(s) just
     before it, so "제1조는 합헌이나 제2조는 위헌" gives 제1조 합헌 and 제2조 위헌, and
-    "제2조 및 제3조는 위헌" gives both. Outcomes with no article before them ("이 사건 심판청구를
-    각하한다", "위 법률조항은 …") are ``unattributed``. ``outcomes`` is what is attributed to this
-    article; an adverse unattributed outcome only sets ``needs_review``.
+    "제2조 및 제3조는 위헌" gives both. Only the subject references count: an article named inside the
+    description of another ("제52조 중 '… 제50조 제5호 …'는 부분", "제129조 제1항의 ‘공무원’에 … 제299조 …의
+    위원이 포함되는 것으로 해석하는 한") is ``inner`` and only sets ``needs_review``. Outcomes with no
+    article before them ("이 사건 심판청구를 각하한다", "위 법률조항은 …") are ``unattributed``.
+    ``outcomes`` is what is attributed to this article. When the article has none, ``outcomes`` lists the
+    inner or unattributed outcomes (``article_specific`` false); ``needs_review`` is set when one of them is
+    adverse, when the article is named only inside another provision's description, or when the 주문
+    names the article but no outcome could be tied to it.
     """
+    empty = {"outcomes": [], "unattributed": [], "article_specific": False, "needs_review": False,
+             "review_reason": None}
     if not order:
-        return {"outcomes": [], "unattributed": [], "article_specific": False, "needs_review": False}
-    # 주문 sentences end in "…다."; dates such as "1958. 2. 22. 법률 제471호" must not split a sentence
-    sentences = [s.strip() for s in re.split(r"(?<=다)\.\s*", order) if s.strip()]
+        return empty
+    # 주문 sentences end in "…다."; dates such as "1958. 2. 22. 법률 제471호" must not split a sentence, nor
+    # a quoted provision ('제399조 제2항 중 "… 각하하여야 한다."는 부분은')
+    order_mask = _masked(order)
+    sentences, last = [], 0
+    for m in re.finditer(r"(?<=다)\.\s*", order):
+        if order_mask[m.start()] != "§":
+            sentences.append(order[last:m.start()])
+            last = m.end()
+    sentences = [s.strip() for s in sentences + [order[last:]] if s.strip()]
     law_pat = law_article_pattern(law_name, article, branch) if law_name else None
+    me = (article, branch)
     mine: list[dict] = []
+    inner: list[dict] = []
     unattributed: list[dict] = []
+    named = False
     for s in sentences:
+        masked = _masked(s)
+        outs = _outcome_matches(s)
         events: list[tuple[int, str, Any]] = []
         for m in _ANY_ARTICLE_RE.finditer(s):
+            if any(st <= m.start() < en for st, en, _, _ in outs):
+                continue        # the restated subject inside a 한정 match ("…한도내에서, 같은 법 제68조 제1항은")
             events.append((m.start(), "ref", (int(m.group(1)), int(m.group(2) or 0))))
-        for st, _en, label in _outcome_matches(s):
-            events.append((st, "out", label))
+        for st, en, label, note in outs:
+            events.append((st, "out", (label, note, en)))
         events.sort(key=lambda e: (e[0], e[1] == "out"))
         other_law = ("시행령" in s or "시행규칙" in s) and not (law_pat and law_pat.search(s))
-        group: list[tuple[int, int]] = []
-        for _pos, kind, val in events:
+        subjects: list[tuple[int, int]] = []
+        inners: list[tuple[int, int]] = []
+        seg_start = 0
+        for pos, kind, val in events:
             if kind == "ref":
-                group.append(val)
+                (subjects if _is_subject(masked, seg_start, pos) else inners).append(val)
+                if val == me and not other_law:
+                    named = True
                 continue
-            rec = {"outcome": val, "sentence": s[:400]}
-            if not group:
+            label, note, end = val
+            rec = {"outcome": label, "sentence": s[:400]}
+            if note:
+                rec["note"] = note
+            if not subjects and not inners:
                 unattributed.append(rec)
-            elif (article, branch) in group and not other_law:
+            elif not other_law and me in subjects:
                 mine.append(rec)
-            group = []
+            elif not other_law and me in inners:
+                inner.append(rec)
+            subjects, inners, seg_start = [], [], end
     adverse_unattributed = [u for u in unattributed if u["outcome"] in ADVERSE]
     if mine:
         return {"outcomes": mine, "unattributed": unattributed, "article_specific": True,
-                "needs_review": bool(adverse_unattributed)}
+                "needs_review": bool(adverse_unattributed),
+                "review_reason": "adverse_unattributed" if adverse_unattributed else None}
+    if inner:
+        return {"outcomes": inner, "unattributed": unattributed, "article_specific": False,
+                "needs_review": True, "review_reason": "inner_reference"}
+    reason = ("adverse_unattributed" if adverse_unattributed
+              else "named_without_outcome" if named else None)
     return {"outcomes": unattributed, "unattributed": unattributed, "article_specific": False,
-            "needs_review": bool(adverse_unattributed)}
+            "needs_review": reason is not None, "review_reason": reason}
 
 
 def names_article(text: str, law_name: str, article: int, branch: int) -> bool:
@@ -174,17 +270,28 @@ def names_article(text: str, law_name: str, article: int, branch: int) -> bool:
 
 LIMITED_UNCONSTITUTIONAL_NOTE = (
     "한정위헌: 주문이 정한 해석·적용 범위만 헌법에 위반된다는 결정입니다. 조문 전체가 효력을 잃은 것이 아니며(단순위헌과 "
-    "다름) 그 범위 밖에서는 조문이 유효합니다. '위헌으로 효력 상실'이라고 쓰지 말고 주문의 범위를 그대로 인용하세요.")
+    "다름) 그 범위 밖에서는 조문이 유효합니다. 조문이 무효라고 쓰지 말고 주문의 범위를 그대로 인용하세요.")
 LIMITED_CONSTITUTIONAL_NOTE = (
     "한정합헌: 주문이 정한 해석을 조건으로 헌법에 위반되지 않는다는 결정입니다. 위헌 결정이 아니며(adverse 아님) 조문은 "
     "유효합니다. 그 해석을 벗어난 적용은 위헌일 수 있다는 뜻이므로 주문의 해석을 그대로 인용하세요.")
+QUORUM_NOTE = (
+    "위헌 정족수 미달: 주문이 '헌법에 위반된다고 선언할 수 없다'입니다. 위헌 의견이 과반이어도 6인에 이르지 못해 "
+    "위헌 결정이 되지 않았으므로 효과는 합헌과 같습니다.")
+REVIEW_REASONS = {
+    "adverse_unattributed": "조문을 지목하지 않은 위헌·헌법불합치·한정위헌 주문이 있습니다.",
+    "inner_reference": "이 조문은 주문에서 다른 조문의 일부를 설명하는 문구(‘중’, 인용 부분, 괄호) 안에서만 "
+                       "언급되어 결과를 이 조문에 연결하지 못했습니다.",
+    "named_without_outcome": "주문이 이 조문을 언급하지만 결과 문구를 이 조문에 연결하지 못했습니다.",
+}
 
 
-def outcome_note(labels: list) -> Optional[str]:
-    """Plain-language effect of 한정위헌 / 한정합헌 for the model; None for other outcomes."""
-    notes = [n for lab, n in (("한정위헌", LIMITED_UNCONSTITUTIONAL_NOTE), ("한정합헌", LIMITED_CONSTITUTIONAL_NOTE))
-             if lab in labels]
-    return " ".join(notes) or None
+def outcome_note(labels: list, notes: tuple = ()) -> Optional[str]:
+    """Plain-language effect of 한정위헌 / 한정합헌 / 정족수 미달 for the model; None for other outcomes."""
+    out = [n for lab, n in (("한정위헌", LIMITED_UNCONSTITUTIONAL_NOTE), ("한정합헌", LIMITED_CONSTITUTIONAL_NOTE))
+           if lab in labels]
+    if "quorum_not_met" in notes:
+        out.append(QUORUM_NOTE)
+    return " ".join(out) or None
 
 
 def decision_record(row: dict, fields: dict, article: int, branch: int, law_name: str) -> dict:
@@ -192,6 +299,13 @@ def decision_record(row: dict, fields: dict, article: int, branch: int, law_name
     cls = classify_order(order, article, branch, law_name)
     labels = [o["outcome"] for o in cls["outcomes"]]
     adverse = [o for o in labels if o in ADVERSE] if cls["article_specific"] else []
+    review = bool((cls["needs_review"] or not labels) and not adverse)
+    if not review:
+        reason = None
+    elif not labels:
+        reason = "주문을 읽지 못했거나 결과를 분류하지 못했습니다(outcome 불명)"
+    else:
+        reason = REVIEW_REASONS.get(cls.get("review_reason") or "")
     return {
         "case_number": fields.get("사건번호") or row.get("사건번호", ""),
         "id": str(row.get("헌재결정례일련번호") or fields.get("헌재결정례일련번호") or ""),
@@ -204,11 +318,10 @@ def decision_record(row: dict, fields: dict, article: int, branch: int, law_name
         "adverse": bool(adverse),
         # true when every adverse outcome for this article is 한정위헌: the article is not wholly void (#107)
         "limited_only": bool(adverse) and all(o == "한정위헌" for o in adverse),
-        "outcome_note": outcome_note(labels),
-        # a decision whose 주문 could not be read (outcome 불명) must never read as clean
-        "needs_review": bool((cls["needs_review"] or not labels) and not adverse),
-        "needs_review_reason": ("주문을 읽지 못했거나 결과를 분류하지 못했습니다(outcome 불명)"
-                                if not labels and not adverse else None),
+        "outcome_note": outcome_note(labels, tuple(o.get("note") for o in cls["outcomes"])),
+        # a decision whose 주문 could not be read (outcome 불명) or tied to the article must never read as clean
+        "needs_review": review,
+        "needs_review_reason": reason,
         "order": order[:500],
         "holding_note": _clean(fields.get("판시사항"))[:300],
     }
@@ -314,12 +427,14 @@ CAVEATS = [
     "law_as_of / law_amendment_summary로 확인하세요(각 결정의 판단 대상은 결정 당시 조문입니다).",
     "후보는 사건명에 법령명(과 조문)이 있는 결정, 그리고 본문 검색(\"법령명 제N조\")에서 나온 결정 중 주문·심판대상조문에 조문이 "
     "있는 결정입니다. 사건명에 법령명이 없는 결정, 구법 명칭으로만 쓰인 결정은 놓칠 수 있습니다.",
-    "여러 조항을 함께 판단한 결정의 주문은 조문 앞 문맥으로 연결합니다. 조문을 지목하지 못한 위헌·헌법불합치 주문은 "
+    "여러 조항을 함께 판단한 결정의 주문은 조문 앞 문맥으로 연결합니다. 조문을 지목하지 못한 위헌·헌법불합치·한정위헌 주문, "
+    "다른 조문을 설명하는 문구(‘중’, 인용 부분, 괄호) 안에서만 언급된 조문, 주문에 이름은 있으나 결과를 연결하지 못한 조문은 "
     "needs_review로 표시하며 이 조문의 결과로 단정하지 않습니다.",
     "위헌결정의 효력 시점(소급효: 형벌조항은 직전 합헌결정 다음 날), 헌법불합치의 잠정적용·개선입법 시한은 계산하지 않습니다.",
-    "결과 분류: 위헌(단순위헌, 조문 또는 '…중 … 부분'이 효력 상실), 헌법불합치, 한정위헌(주문이 '…로 해석하는 한' / "
-    "'…에 적용하는 한 헌법에 위반된다': 그 해석·적용 범위만 위헌이고 조문은 효력 유지), 한정합헌(주문이 '…로 해석하는 한 "
-    "헌법에 위반되지 아니한다': 위헌 결정이 아님), 합헌, 각하, 기각. 위헌·헌법불합치·한정위헌만 adverse입니다.",
+    "결과 분류: 위헌(단순위헌: 조문 또는 '…중 … 부분'이 효력을 잃음), 헌법불합치, 한정위헌(주문이 '…로 해석하는 한' / "
+    "'…에 적용하는 한 헌법에 위반된다' / '…에 적용하는 것은 헌법에 위반된다': 그 해석·적용 범위만 위헌이고 조문은 효력 유지), "
+    "한정합헌(주문이 '…로 해석하는 한 헌법에 위반되지 아니한다': 위헌 결정이 아님), 합헌('헌법에 위반된다고 선언할 수 없다'"
+    "는 위헌 정족수 미달로 합헌), 각하, 기각. 위헌·헌법불합치·한정위헌만 adverse입니다.",
     "no_adverse_decision_in_searched_set은 헌재에서 위헌 판단을 받지 않았다는 뜻이 아닙니다.",
 ]
 
@@ -458,29 +573,32 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
     if status == ADVERSE_FOUND:
         adv = out["adverse_decisions"]
         d = adv[0]
-        n_limited = sum(1 for x in adv if x.get("limited_only"))
-        kinds = "한정위헌" if n_limited == len(adv) else "위헌·헌법불합치"
-        breakdown = ""
-        if 0 < n_limited < len(adv):   # e.g. "한정위헌 2건, 헌법불합치 1건; "
-            counts: dict = {}
-            for x in adv:
-                k = "/".join(o for o in x["outcome"].split("/") if o in ADVERSE)
-                counts[k] = counts.get(k, 0) + 1
-            breakdown = ", ".join(f"{k} {v}건" for k, v in counts.items()) + "; "
+        counts: dict = {}
+        for x in adv:   # per decision: its adverse labels for this article, e.g. "한정위헌", "위헌/헌법불합치"
+            k = "/".join(o for o in x["outcome"].split("/") if o in ADVERSE)
+            counts[k] = counts.get(k, 0) + 1
+        present = [k for k in ADVERSE if any(k in c.split("/") for c in counts)]
+        limited = "한정위헌" in present
+        kinds = "·".join(present) if limited else "위헌·헌법불합치"
+        breakdown = (", ".join(f"{k} {v}건" for k, v in counts.items()) + "; ") if len(counts) > 1 else ""
         statement = (f"{out['article']}: 헌재 결정 중 {kinds} 단서 {len(adv)}건 "
                      f"({breakdown}예: {d['case_number']}, {d['decision_date']}, {d['outcome']}). 단서이며 확인이 필요합니다. "
                      "결정 이후 조문이 개정되었을 수 있습니다.")
-        if n_limited:
+        if limited:
             statement += (" 한정위헌은 주문이 정한 해석·적용 범위만 위헌이며 조문 전체가 효력을 잃은 것이 아닙니다"
                           "(decisions[].outcome_note 참조).")
     elif status == NEEDS_REVIEW:
         d = out["needs_review_decisions"][0]
-        statement = (f"{out['article']}: {d['case_number']}({d['decision_date']})의 주문에 위헌·헌법불합치가 있으나 이 조문에 "
-                     "연결하지 못했습니다(needs_review). 주문을 직접 확인하세요.")
+        why = d.get("needs_review_reason") or "주문을 직접 확인해야 합니다."
+        statement = (f"{out['article']}: {d['case_number']}({d['decision_date']})의 주문을 이 조문에 연결하지 못했습니다"
+                     f"(needs_review: {why}) 주문을 직접 확인하세요.")
     elif status == INCOMPLETE:
-        statement = (f"{out['article']}: 검색이 완전하지 않아 위헌·헌법불합치 결정 여부를 판단할 수 없습니다(읽은 결정 "
+        statement = (f"{out['article']}: 검색이 완전하지 않아 위헌·헌법불합치·한정위헌 결정 여부를 판단할 수 없습니다(읽은 결정 "
                      f"{scope['scanned']}건) — 확인 필요. 읽지 못한 부분은 searched_scope와 caveats 참조.")
     else:
-        statement = (f"{out['article']}: 검색한 범위(읽은 결정 {scope['scanned']}건)에서 위헌·헌법불합치 결정을 찾지 못했습니다. "
-                     "위헌 판단이 없었다는 뜻이 아닙니다 — 확인 필요.")
+        statement = (f"{out['article']}: 검색한 범위(읽은 결정 {scope['scanned']}건)에서 위헌·헌법불합치·한정위헌 결정을 "
+                     "찾지 못했습니다. 위헌 판단이 없었다는 뜻이 아닙니다 — 확인 필요.")
+    n_lc = sum(1 for x in out["decisions"] if x["article_specific"] and "한정합헌" in x["outcome"].split("/"))
+    if n_lc:
+        statement += f" 한정합헌 {n_lc}건(해석 조건부 합헌, outcome_note 참조)."
     return {"status": "ok", **out, "statement": statement, "upstream_calls": calls["n"], "caveats": caveats}

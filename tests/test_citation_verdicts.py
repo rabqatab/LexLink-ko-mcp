@@ -550,6 +550,14 @@ def test_limited_holding_outcomes_107():
     mixed = {**limited, "adverse_decisions": [{**limited["adverse_decisions"][0], "outcome": "한정합헌/위헌"}]}
     c = _run([{"law_name": "합성법", "article": 10}], _ok("합성법"), body, cc=mixed)[0]["citations"][0]
     assert c["verdict"] == "unconstitutional" and "constitutional_limited" not in c["reasons"]
+    # a wrong quoted number is not hidden by a 한정위헌-only result: the verdict keeps the #65 ranking
+    # (unconstitutional above mismatch) and the reasons carry both codes
+    body2 = _body("합성법", _unit(10, "합성", "제10조(합성) 해가 진 후 2시간 동안은 시위를 하여서는 아니 된다."))
+    c = _run([{"law_name": "합성법", "article": 10, "quoted_numbers": ["3시간"]}], _ok("합성법"), body2,
+             cc=limited)[0]["citations"][0]
+    assert c["verdict"] == "unconstitutional"
+    assert {"number_mismatch", "constitutional_limited", "unconstitutional"} <= set(c["reasons"])
+    assert c["constitutional"]["adverse_decisions"][0]["limited_only"] is None   # not given by this fake check
 
 
 def test_m8_dashed_index_rows():
