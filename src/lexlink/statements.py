@@ -476,6 +476,9 @@ def _composite_statement(tool: str, result: dict, args: dict) -> Optional[str]:
 
         def side(v):
             eff = _date(v.get("effective_date"))
+            if _s(v.get("as_of")):   # a date side: the text in force that day
+                mst = f"MST {_s(v.get('mst'))}" if _s(v.get("mst")) else "해당 버전 없음"
+                return f"{_date(v.get('as_of'))} 시행 문구({mst}" + (f", 시행 {eff})" if eff and _s(v.get("mst")) else ")")
             return f"MST {_s(v.get('mst'))}" + (f"(시행 {eff})" if eff else "")
         changes = [c for c in (result.get("changes") or []) if isinstance(c, dict)]
         old_has, new_has = bool(_s(o.get("text"))), bool(_s(n.get("text")))
@@ -493,6 +496,10 @@ def _composite_statement(tool: str, result: dict, args: dict) -> Optional[str]:
             verdict = "문구 변경 없음"
         warn = _s(result.get("warning"))
         tail = f" 주의: {warn[:160]}" if warn else ""
+        future = [f"{lbl} 쪽은 {_date(v.get('article_effective'))} 시행예정 문구"
+                  for lbl, v in (("구", o), ("신", n)) if v.get("not_yet_effective")]
+        if future:
+            tail += f" 주의: {', '.join(future)}(오늘 기준 시행 전)."
         return f"{_join(name, _s(result.get('article')))}: {side(o)} → {side(n)}, {verdict}.{tail}"
     return None
 
