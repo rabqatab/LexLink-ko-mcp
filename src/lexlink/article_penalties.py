@@ -687,6 +687,8 @@ _COND_KINDS = (
     ("other", re.compile(r"공소를\s*제기할\s*수\s*없|공소를\s*제기하지\s*못")),
 )
 _ATTEMPT_RE = re.compile(r"미수범은\s*처벌한다")
+# a 호 단서 that narrows or excepts: a subject before the condition, another law, 전호/전항, a second clause
+_ITEM_SCOPE_RE = re.compile(r"자는|자에\s*대하여는|자에\s*대해서는|죄는|\S\s+중\s|「|§|¶|전호|전항|으나|그러하지\s*아니하다")
 _REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
 _ANY_RE = re.compile(r"")
@@ -1233,6 +1235,11 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 tied = [h for h, _ in ckeys]
                 entry = {"matched_via": "penal_article", "names_article": any(h.get("own") for h in tied),
                          "reference": _hit_label(tied[0]), "reference_role": "direct"}
+                if kind == "other" or _ITEM_SCOPE_RE.search(m_c):
+                    # "다만, 협박한 자는 …", "과실로 위반한 자에 대하여는 …", "이 호의 죄 중 …", "「형법」 …", "전호의 죄는 …",
+                    # "…없으나, 상습적으로 범한 자는 그러하지 아니하다", "자수한 자 … 공소를 제기할 수 없다": only a part
+                    # of the 호, or an exception: a candidate (#112 review)
+                    entry["_scope_marked"] = True
             else:
                 wm = _WIDE_RE.search(m_c)
                 if wm:
@@ -1339,6 +1346,11 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 # of the answer or the penal article queried itself; naming a duty or procedure article is not enough
                 # (가정폭력처벌법 제16조 for 제40조) (#112 review)
                 entry = None
+            if (entry is not None and m_e and not exc_refs and entry.get("applies") is not False
+                    and re.search(r"그러하지\s*아니하다|예외로\s*한다", m_e)):
+                # "…공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다": an exception the parser cannot tie
+                # to a reference, so the condition may not hold for every offender (#112 review)
+                entry["_scope_marked"] = True
             if entry is not None and subset:
                 entry["offence_subset"] = True      # "제1항의 죄 중 …": only some offences of the clause
                 entry["role_confidence"] = "low"
@@ -1486,6 +1498,8 @@ def _assess(c: dict) -> None:
         reasons.append(f"전제 요건({pre})" if pre else "전제 요건(원문 확인)")
     if c.get("nested_in_proviso"):
         reasons.append("단서 안의 조건")
+    if c.pop("_scope_marked", False):
+        reasons.append("단서에 대상 한정·예외 문구")
     if c.pop("_item_outside", False):
         reasons.append("호 단서의 조건(그 호가 응답의 벌칙 항·호가 아님)")
     if c.get("role_confidence") or c["reference_role"] not in ("direct", "exception"):

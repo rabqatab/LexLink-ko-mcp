@@ -7184,7 +7184,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             vm = c.get("via_mutatis_mutandis")
             if vm and not vm.get("same_law"):     # a same-law 준용 is named in candidate_reasons ("제328조 준용")
                 notes.append(f"{vm.get('law', '다른 법')} {vm.get('article', '')} 준용".replace("  ", " "))
-            return where + "(" + _COND_CAND.get(c["kind"], "공소 제한 문구") + ("; " + ", ".join(notes) if notes else "") + ")"
+            # an attempt article reached by 준용 says how far the 준용 goes ("제344조(제329조부터 제332조까지의 미수범에 준용; …)"),
+            # so that 형법 제342조 does not read as covering every 미수범 it lists (강도 미수)
+            scope = f"{c['reference']}에 준용; " if c.get("attempt") and c.get("reference") else ""
+            return (where + "(" + scope + _COND_CAND.get(c["kind"], "공소 제한 문구") + ("; " + ", ".join(notes) if notes else "")
+                    + ")")
 
         def _cond_tail(shown: int) -> str:
             sure_c = [c for c in conditions if c.get("assertion") == "asserted"]

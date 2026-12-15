@@ -1963,3 +1963,41 @@ def test_item_proviso_statement_names_the_duty_within_the_item(tool):
     FakeClient.bodies["5001"] = law_body(extra_articles=MEDICAL_LIKE)
     st = tool(law_name="시험법", article=52)["statement"]
     assert "처벌 조건 조항 1건(prosecution_conditions): 제98조제2항제2호 중 제52조 위반(반의사불벌)" in st
+
+
+@pytest.mark.parametrize("item", [
+    "1. 제39조제2항을 위반하여 약사를 폭행하거나 협박한 자. 다만, 협박한 자는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "1. 제39조제2항을 위반한 자. 다만, 과실로 위반한 자에 대하여는 고소가 있어야 공소를 제기할 수 있다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 이 호의 죄 중 협박죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 「형법」 제260조제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "1. 제39조제2항을 위반한 자. 다만, 전호의 죄는 고소가 있어야 공소를 제기할 수 있다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없으나, 상습적으로 범한 자는 그러하지 아니하다.",
+    "1. 제39조제2항을 위반한 자. 다만, 수사기관에 자수한 자에 대하여는 공소를 제기할 수 없다.",
+])
+def test_item_proviso_without_a_reference_but_narrowed_is_a_candidate(item):
+    # #112 review: a 호 단서 with a subject, another law, 전호, a second clause or an `other` bar never asserts
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
+         "호": [{"호번호": "1.", "호내용": item}, {"호번호": "2.", "호내용": "2. 제52조를 위반한 자"}]}])])
+    for q in (39, 97):
+        (c,) = [c for c in _conds(body, q) if c["article"] == "제97조"]
+        assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+def test_unreferenced_exception_in_a_proviso_makes_a_candidate():
+    # "② 제1항의 죄는 … 공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다."
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다."}])])
+    (c,) = _conds(body, 39)
+    assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+def test_attempt_statement_names_the_scope_of_the_mutatis(tool):
+    # 형법 제342조: "제344조(제329조부터 제332조까지의 미수범에 준용; …)", never all of 제329조~제341조 (강도 미수)
+    FakeClient.bodies["5001"] = law_body(extra_articles=PENAL_CODE_112 + [
+        _heading("제38장 절도와 강도의 죄"),
+        _art(342, "미수범", text="제342조(미수범) 제329조 내지 제341조의 미수범은 처벌한다.")])
+    st = tool(law_name="시험법", article=342)["statement"]
+    assert "제344조(제329조부터 제332조까지의 미수범에 준용; 고소 관련 문구;" in st
+    assert "고소 필요" not in st and "처벌 조건 조항" not in st
