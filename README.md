@@ -86,7 +86,8 @@ For HTTP deployment (auth, TLS proxy, rate limits, logging) see [docs/OPERATIONS
 | `OC` | *(required)* | law.go.kr API identifier |
 | `LEXLINK_BASE_URL` | `http://www.law.go.kr` | Upstream base URL |
 | `LEXLINK_TIMEOUT` | `60` | Upstream request timeout (seconds) |
-| `SLIM_RESPONSE` | unset | `1`/`true`/`yes`/`on` turns on the compact mode for size-limited hosts such as PlayMCP: drops `raw_content` when `ranked_data` exists, keeps the compact caps (500-char excerpts, top-10/3 lists, 80 delegation entries) and trims any result over 20,000 bytes (`truncated`, `truncated_notes`). Unset: nothing already fetched is cut (one exception: `simplify_article` looks up at most 20 legal terms) |
+| `SLIM_RESPONSE` | unset | `1`/`true`/`yes`/`on` turns on the compact mode for size-limited hosts such as PlayMCP: drops `raw_content` when `ranked_data` exists, keeps the compact caps (500-char excerpts, top-10/3 lists, 80 delegation entries) and trims any result over 20,000 bytes (`truncated`, `truncated_notes`). Unset: nothing already fetched is cut (exceptions: the search budget `LEXLINK_SEARCH_MAX_CHARS`; `simplify_article` looks up at most 20 legal terms) |
+| `LEXLINK_SEARCH_MAX_CHARS` | `22000` | Response budget (characters) of the search tools (`*_search`, `aiSearch`), applied with or without `SLIM_RESPONSE`: over it, `raw_content` is left out first, then trailing rows, reported in `rows_omitted`/`next`/`size_note` (#106). `0`/`off` turns it off |
 | `TRANSPORT` | `sse` | HTTP server only: `http` (recommended) or `sse` |
 
 The HTTP-only variables (`HOST`, `PORT`, `LEXLINK_AUTH_TOKENS`, rate limits, logging, ...) are in [docs/OPERATIONS.md](docs/OPERATIONS.md).

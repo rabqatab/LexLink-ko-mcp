@@ -250,7 +250,13 @@ for t in asyncio.run(create_server().list_tools()):
 
 ### 응답 크기
 
-- 기본: 이미 가져온 내용은 자르지 않습니다. JSON `raw_content`는 요청한 페이지의 행만 담습니다.
+- 기본: 이미 가져온 내용은 자르지 않습니다. JSON `raw_content`는 요청한 페이지의 행만 담습니다. 예외는 아래 검색 응답 예산입니다.
+- 검색 응답 예산(#106, `*_search`와 `aiSearch`, `SLIM_RESPONSE`와 무관하게 적용): 클라이언트가 받는 최종 텍스트(들여쓰기 2칸 JSON)가 `LEXLINK_SEARCH_MAX_CHARS`(기본 22,000자, `off`로 끔)를 넘으면 차례로 줄입니다. 한도 안의 응답은 바이트 단위로 그대로입니다.
+  1. `ranked_data`/`parsed_data`가 같은 행을 담고 있으면 `raw_content`(와 `id_note`)를 빼고 `raw_content_omitted: true`를 붙입니다. 자치법규 ID 안내(`id_note`의 ordin_service 부분)는 남깁니다. 원문이 필요하면 한도 안에 드는 더 작은 `display`로 받으세요.
+  2. 그래도 넘으면 `display`가 있는 도구에 한해 행 목록의 뒤쪽 행을 뺍니다. 앞 N행은 도구가 돌려준 순서 그대로 남고, `rows_returned`, `rows_omitted`, `total_count`, `next`(`{page, display}`: 마지막으로 받은 행 바로 다음부터 이어지는 값, 정확히 맞는 쪽 경계가 없으면 `overlap_rows`만큼 겹침, 빠지는 행은 없음)를 붙입니다. `aiSearch`(page 미지원)와 `prec_search`의 `case_type` 필터 결과는 `next: null`이고 `size_note`가 이유를 적습니다. 행은 적어도 1개 남깁니다.
+  3. `size_note`(한 줄 한국어)가 무엇을 뺐고 나머지를 어떻게 받는지 적습니다(첫 키, `statement`가 있으면 그 다음). `statement`가 있는 도구는 남은 행 수로 statement를 다시 만들고 끝에 잘림을 적습니다. `prec_search`의 `duplicate_groups`, `date_warning_rows`는 남은 행에 맞춥니다.
+  - 측정(2026-12-15, 전후 응답 글자 수): `prec_search` "자주점유" search=2 display=100 96,469 -> 21,646(100행 중 50행, next page=2 display=50), "손해배상" 96,934 -> 21,738(51행), `law_search` "법" display=100 119,546 -> 21,834(40행), `detc_search` "재산권" 58,407 -> 21,845(81행), `aiSearch` display=100 321,952 -> 21,430(13행). 행 목록이 중첩되어 있고 `display`가 없는 `lstrm_rlt_jo_search`는 `raw_content`만 빠집니다(100,566 -> 46,672).
+  - 쪽 나누기가 있는 본문 조회(`prec/detc/expc/decc_service`, `law/eflaw_service`)는 자르지 않습니다. 쪽 인자 없이 받은 본문 전체(`sections` 생략 또는 `"full"`, 조문 하나나 목차가 아닌 것)가 한도를 넘으면 내용은 그대로 두고 `size_note`로 `offset`/`max_chars`를 안내합니다(측정: `detc_service` 2016헌나1 `sections="full"` 83,950자).
 - `SLIM_RESPONSE=true`: `ranked_data`가 있으면 `raw_content`를 지우고, 압축 상한(발췌 500자, 상위 10/3건, 위임 항목 80건)을 유지하며, 20,000바이트를 넘는 결과는 줄이고 `truncated`, `truncated_notes`(그리고 `truncated_fields`)로 표시합니다. 이 모드에서는 `sections="full"` 전문을 받을 수 없습니다.
 - `jo`, `page`/`display`로 나누어 조회하세요. 판례 본문은 `sections`를 생략하거나 `sections="full"`에 `offset`/`max_chars`를 쓰세요(`sections="summary"`는 본문 없는 판시사항·메타데이터만 줍니다).
 

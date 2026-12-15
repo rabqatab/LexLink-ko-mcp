@@ -68,6 +68,7 @@ OC=<OC> LEXLINK_AUTH_TOKENS=local:<TOKEN> TRANSPORT=http uv run serve
 | `LEXLINK_BASE_URL` | `http://www.law.go.kr` | 업스트림 기본 URL |
 | `LEXLINK_TIMEOUT` | `60` | 업스트림 요청 타임아웃(초) |
 | `SLIM_RESPONSE` | - | `1`/`true`/`yes`/`on`이면 크기 제한 환경(PlayMCP 등)용 압축 모드: `ranked_data`가 있으면 `raw_content` 제거, 압축 상한 유지(발췌 500자, 상위 10/3건, 위임 항목 80건), 20,000바이트 초과 결과는 줄이고 `truncated`/`truncated_notes` 표시. 없으면 이미 가져온 내용은 자르지 않음 |
+| `LEXLINK_SEARCH_MAX_CHARS` | `22000` | 검색 도구(`*_search`, `aiSearch`) 응답 예산(글자 수, 최소 4000). 넘으면 `raw_content`를 빼고, 그래도 넘으면 뒤쪽 행을 빼며 `rows_omitted`/`next`/`size_note`로 알림(#106). `0`/`off`면 끔. `SLIM_RESPONSE`와 무관하게 적용 |
 | `TRANSPORT` | `sse` | `http`(Streamable HTTP, `/mcp`) 권장. `sse`는 `/sse` |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | 바인드 주소. 리버스 프록시 뒤에서는 `HOST=127.0.0.1` 권장 |
 | `LEXLINK_AUTH_TOKENS` | - | `이름:토큰,이름2:토큰2`. 클라이언트는 `Authorization: Bearer <토큰>` 전송. 형식 오류/중복이면 기동 실패 |

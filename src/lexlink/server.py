@@ -30,6 +30,7 @@ from .errors import ErrorCode, create_error_response
 from .params import map_params_to_upstream, resolve_oc
 from .article_struct import build_article_struct, law_page_url, parse_body, unmapped_keys
 from .statements import STATEMENT_TOOLS, with_statement
+from .search_budget import full_text_sized, search_budgeted
 from .validation import (
     validate_date_range, normalize_jo, JoFormatError, normalize_hang, normalize_ho, normalize_mok,
     UnitFormatError, describe_unit, select_article_unit, describe_jo, require_text, reject_blank,
@@ -332,6 +333,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             return finish(fn(*a, **kw), a, kw)
         return wrapper
 
+    # #106: the MCP-facing call of every search tool keeps its final text within the search
+    # response budget (search_budget.py: raw_content first, then trailing rows with rows_omitted/next);
+    # service tools with offset/max_chars paging get a size_note when a whole text is over it.
+    def _size_wrap(name, fn):
+        if name.endswith("_search") or name == "aiSearch":
+            return search_budgeted(name, fn)
+        params = inspect.signature(fn).parameters
+        if name.endswith("_service") and {"sections", "offset", "max_chars"} <= set(params):
+            return full_text_sized(name, fn)
+        return fn
+
     def _guarded_tool(*args, **kwargs):
         def decorate(fn):
             name = kwargs.get("name") or fn.__name__
@@ -341,9 +353,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
                 limit = functools.partial(enforce_slim_limit, note=slim_hint(inspect.signature(fn).parameters))
                 # raw is dropped before the size guard, so SLIM_RESPONSE measures what is sent
                 wrapped = with_statement(name, _drop_raw_unless_asked(fn) if name in RAW_OPT_IN_TOOLS else fn, limit=limit)
-                _register_tool(*args, meta=meta, **kwargs)(wrapped)
+                _register_tool(*args, meta=meta, **kwargs)(_size_wrap(name, wrapped))
                 return guarded
-            return _register_tool(*args, meta=meta, **kwargs)(guarded)
+            _register_tool(*args, meta=meta, **kwargs)(_size_wrap(name, guarded))
+            return guarded
         return decorate
 
     server.tool = _guarded_tool
