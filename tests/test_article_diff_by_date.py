@@ -73,6 +73,7 @@ class FakeClient:
     jo_override: dict = {}     # (mst, num) -> (text, 조문시행일자) for the eflaw JO answer
     lid_order = None           # callable(rows) -> rows: an upstream that ignores sort=efdes
     eflaw_fault = None         # error code answered by every eflaw lawService request (미신청, TIMEOUT ...)
+    law_fault = None           # the same for target=law lawService (MST-level text)
 
     def __init__(self, *a, **k):
         pass
@@ -97,6 +98,9 @@ class FakeClient:
             chunk = rows[(page - 1) * display: page * display]
             return _ok({"LawSearch": {"totalCnt": str(len(rows)), "page": str(page), "law": chunk}})
         mst, jo = params.get("MST"), params.get("JO")
+        if params.get("target") == "law" and FakeClient.law_fault:
+            return {"status": "error", "error_code": FakeClient.law_fault, "message": f"fake {FakeClient.law_fault}.",
+                    "request_id": "f"}
         if params.get("target") == "law":   # MST-level text: the latest stage's wording
             last = _last_date(mst) if any(r["법령일련번호"] == mst for r in FakeClient.rows) else None
             if last is None:
@@ -140,6 +144,7 @@ def tool(monkeypatch):
     FakeClient.jo_override = {}
     FakeClient.lid_order = None
     FakeClient.eflaw_fault = None
+    FakeClient.law_fault = None
     from lexlink.cache import get_cache
     server = server_mod.create_server()
 
@@ -455,7 +460,8 @@ def test_side_upstream_failure_keeps_its_error_code(tool, code):
     FakeClient.eflaw_fault = code
     out = tool(law_name=LID, as_of_old="20250601", as_of_new="20261215", article=2)
     assert out["status"] == "error" and out["error_code"] == code
-    assert "조문이 없는 것이 아닙니다" in out["hints"][0]
+    assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", "잠시 후 다시 시도하세요."]
+    assert "제2조를 읽지 못해" in out["message"] and ".." not in out["message"]
 
 
 def test_budget_error_does_not_suggest_a_law_id_for_a_law_id(tool):
@@ -518,3 +524,29 @@ def test_same_day_group_split_at_the_page_cap(tool, split_bodies):
     by_id = tool(law_name=SPLIT_LID, as_of_old="20000601", as_of_new="20261215", article=1)
     assert by_id["old_version"]["mst"] == "3501" and by_id["old_version"]["text"] == "제1조 B판"
     assert _lid_calls() == 3 and len(FakeClient.calls) == BUDGET
+
+
+# ---- #108 third review: an MST side's upstream failure keeps its code too (MST and mixed mode)
+@pytest.mark.parametrize("code", ["TIMEOUT", "UPSTREAM_ERROR", "API_NOT_SUBSCRIBED"])
+@pytest.mark.parametrize("kw", [{"mst_old": "790", "mst_new": "800"},
+                                {"mst_old": "790", "law_name": LID, "as_of_new": "20261215"}])
+def test_mst_side_upstream_failure_keeps_its_error_code(tool, code, kw):
+    FakeClient.law_fault = code
+    out = tool(article=2, **kw)
+    assert out["status"] == "error" and out["error_code"] == code
+    assert out["hints"][0] == "조회 실패이지 조문 없음이 아닙니다."
+    assert out["failed_side"]["mst"] == "790" and "MST 790의 제2조를 읽지 못해" in out["message"]
+
+
+def test_not_subscribed_side_failure_points_at_the_subscription(tool):
+    # eflaw 미신청 -> target=law fallback, which is 미신청 too
+    FakeClient.eflaw_fault = FakeClient.law_fault = "API_NOT_SUBSCRIBED"
+    out = tool(law_name=LID, as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["status"] == "error" and out["error_code"] == "API_NOT_SUBSCRIBED"
+    assert any("신청하세요" in h for h in out["hints"]) and not any("잠시 후" in h for h in out["hints"])
+
+
+def test_particle_after_a_branch_number(tool):
+    FakeClient.law_fault = "TIMEOUT"
+    out = tool(mst_old="790", mst_new="800", article=3, article_branch=3)
+    assert "제3조의3을 읽지 못해" in out["message"]

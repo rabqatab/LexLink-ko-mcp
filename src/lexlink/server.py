@@ -5056,6 +5056,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         info["current"] = pick_current_version(all_rows) or (info["versions"][0] if info["versions"] else head)
         return info
 
+    class _UpstreamFetchError(ValueError):
+        """_fetch_article's upstream failure; ``result`` is the failed run_service answer (error_code kept)."""
+
+        def __init__(self, message: str, result: dict):
+            super().__init__(message)
+            self.result = result
+
     def _fetch_article(mst: str, article: int, branch: int, resolved_oc: str,
                        response_type: str) -> dict:
         """Fetch one article via lawService.do?target=law&MST=…&JO=… and flatten it.
@@ -5077,9 +5084,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 hints=result.get("hints"),
             )
         if result.get("status") != "ok":
-            raise ValueError(
-                f"MST {mst} {article_label(article, branch)} 조회 실패: {result.get('message', result.get('error_code', 'upstream error'))}"
-            )
+            raise _UpstreamFetchError(
+                f"MST {mst} {article_label(article, branch)} 조회 실패: {result.get('message', result.get('error_code', 'upstream error'))}",
+                result)
         info = extract_article(result.get("raw_content", ""), response_type, article, branch)
         info["mst"] = str(mst)
         info["jo"] = jo
@@ -5931,6 +5938,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 _article_diff_state.reset(token)
         return wrapper
 
+    def _obj_particle(label: str) -> str:
+        """을/를 for an article label (제2조 → 를, 제2조의3 → 을)."""
+        ch = (label or "")[-1:]
+        if ch.isdigit():
+            return "을" if ch in "013678" else "를"
+        if "가" <= ch <= "힣":
+            return "을" if (ord(ch) - 0xAC00) % 28 else "를"
+        return "을(를)"
+
     def _nows(text: Optional[str]) -> str:
         return re.sub(r"\s+", "", text or "")
 
@@ -6071,7 +6087,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 res = _eflaw(c, format_article_number(*wanted))
                 if res.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
                     _diff_state()["not_subscribed"] = True
-                    got = _fetch_article(c["mst"], article, article_branch, resolved_oc, fmt)
+                    try:
+                        got = _fetch_article(c["mst"], article, article_branch, resolved_oc, fmt)
+                    except _UpstreamFetchError as e:
+                        raise _DiffSideError(_side_failure(c["mst"], c["effective_date"], e.result))
                     warnings.append("eflaw 본문 API 미신청으로 target=law(MST 단위)로 조회했습니다. "
                                     "단계 시행 MST면 다른 시행일의 문구일 수 있습니다.")
                     fetched[key] = (got, "law_mst")
@@ -6089,29 +6108,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         return fetched[key]
                     # the unit is dated after d: the whole body below (the call cap aborts if it does not fit)
                 else:
-                    raise _DiffSideError(_side_failure(c, res))
+                    raise _DiffSideError(_side_failure(c["mst"], c["effective_date"], res))
             whole = _eflaw(c, None)
             state, got = _article_from_whole_body(whole, c["effective_date"], fmt, wanted)
             if state == "absent":
                 raise ArticleNotFoundError(f"MST {c['mst']}(시행일 {c['effective_date']}) 본문 전체에 {article_display}이(가) 없습니다.")
             if state != "ok":
-                if whole.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
-                    _diff_state()["not_subscribed"] = True
-                raise _DiffSideError(_side_failure(c, whole, state))
+                raise _DiffSideError(_side_failure(c["mst"], c["effective_date"], whole, state))
             fetched[key] = (got, "eflaw_whole_body")
             return fetched[key]
 
-        def _side_failure(c: dict, res: dict, state: str = "") -> dict:
-            """The error answer for a date side whose text could not be read: the upstream code is kept
-            (TIMEOUT, UPSTREAM_ERROR, API_NOT_SUBSCRIBED ...), never VALIDATION_ERROR."""
+        def _side_failure(mst: str, ef: Optional[str], res: dict, state: str = "") -> dict:
+            """The error answer for a side whose text could not be read (date or MST side): the upstream code is
+            kept (TIMEOUT, UPSTREAM_ERROR, API_NOT_SUBSCRIBED ...), never VALIDATION_ERROR."""
             code = res.get("error_code") if res.get("status") != "ok" else None
-            why = res.get("message") or code or state or "unusable"
+            why = str(res.get("message") or code or state or "unusable").strip().rstrip(".")
+            hints = ["조회 실패이지 조문 없음이 아닙니다."]
+            if code == ErrorCode.API_NOT_SUBSCRIBED:
+                hints.append("open.law.go.kr에서 해당 법령 본문 API(eflaw/law)를 신청하세요.")
+            else:
+                hints.append("잠시 후 다시 시도하세요.")
+            where = f"MST {mst}" + (f"(시행 {ef})" if ef else "")
             return create_error_response(
                 error_code=code or ErrorCode.UPSTREAM_ERROR,
-                message=(f"MST {c['mst']}(시행 {c['effective_date']})의 {article_display}을(를) 읽지 못해 비교하지 않았습니다: {why}. "
+                message=(f"{where}의 {article_display}{_obj_particle(article_display)} 읽지 못해 비교하지 않았습니다: {why}. "
                          "Upstream request failed; no comparison is given."),
-                hints=["조회가 실패한 것이지 조문이 없는 것이 아닙니다. 잠시 후 다시 시도하세요."],
-                failed_side={"mst": c["mst"], "effective_date": c["effective_date"], "state": state or None})
+                hints=hints,
+                failed_side={"mst": mst, "effective_date": ef, "state": state or None})
 
         def _date_side(d: str):
             """(article info | None, note | None, extra meta) for the date side ``d``."""
@@ -6139,8 +6162,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if ae > d:
                 if source == "law_mst":
                     code, why = ErrorCode.API_NOT_SUBSCRIBED, (
-                        "eflaw 본문 API가 미신청이라 MST 단위 본문(target=law)만 읽을 수 있었고, 그 조문은 "
-                        f"{ae} 시행 문구입니다")
+                        f"eflaw 본문 API 미신청: MST 단위 본문(target=law)의 조문시행일자가 {ae}로 표시되어 그 날짜의 "
+                        "시행 문구를 확인할 수 없습니다(업스트림은 그 MST의 조문 전체에 같은 날짜를 붙임)")
                     hints = ["open.law.go.kr에서 현행·시행일 법령 본문(eflaw) API를 신청하면 기준일별 문구를 읽을 수 있습니다."]
                 else:
                     code, why = ErrorCode.UPSTREAM_ERROR, f"업스트림 본문의 조문시행일자({ae})가 기준일보다 뒤입니다"
@@ -6161,6 +6184,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         def _mst_side(mst: str):
             try:
                 return _fetch_article(mst, article, article_branch, resolved_oc, fmt), None, {}
+            except _UpstreamFetchError as e:
+                raise _DiffSideError(_side_failure(mst, None, e.result))
             except VersionNotFoundError as e:
                 # The version itself is unknown: the article cannot be called added/deleted.
                 missing_versions.append(mst)
