@@ -13,6 +13,7 @@ Pure functions over parsed lawService bodies (no network). Everything here is co
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterator, Optional
 
@@ -1925,6 +1926,7 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0, normalize: bool = F
 # ---------------------------------------------------------------------------
 
 _ANNEX_NO_RE = re.compile(r"^\s*(?:\[?\s*별표\s*)?(\d{1,4})\s*(?:(?:의|-|_)\s*(\d{1,2}))?\s*\]?\s*$")
+_ANNEX_BARE_RE = re.compile(r"^\s*\[?\s*별표\s*\]?\s*$")      # a 별표 without a number ("[별표]")
 ANNEX_MIN_TEXT_LINES = 3      # fewer non-empty lines (title included): no readable text (image/HWP/PDF only)
 
 
@@ -1932,6 +1934,8 @@ def parse_annex_no(value: Any, branch: Any = 0) -> tuple[int, int]:
     """(번호, 가지번호) from 7, "7", "별표 7", "[별표 7]", "7의2", "7-2"; ValueError otherwise."""
     if isinstance(value, bool) or value is None or str(value).strip() == "":
         raise ValueError("annex_no (별표 번호, 예: 7, '7의2', '별표 7') is required.")
+    if _ANNEX_BARE_RE.match(str(value)):
+        value = 0
     m = _ANNEX_NO_RE.match(str(value))
     if not m:
         raise ValueError(f"Invalid annex_no: {value!r} (예: 7, '7의2', '별표 7').")
@@ -1949,7 +1953,20 @@ def parse_annex_no(value: Any, branch: Any = 0) -> tuple[int, int]:
 
 
 def annex_label(no: int, branch: int) -> str:
+    if not no and not branch:
+        return "별표"           # a 별표 without a number
     return f"별표 {no}" + (f"의{branch}" if branch else "")
+
+
+def annex_title(unit: dict) -> str:
+    """별표제목 with HTML entities resolved ("삭제 &lt;2013.6.28&gt;" -> "삭제 <2013.6.28>")."""
+    import html
+    return html.unescape(_text(unit.get("별표제목")))
+
+
+def annex_deleted(unit: dict) -> bool:
+    """A deleted 별표: its title is "삭제 <date>" (도로교통법 시행령 별표 6의2)."""
+    return bool(re.match(r"^\s*삭\s*제\s*(?:<[^>]*>)?\s*$", annex_title(unit)))
 
 
 def annex_units_by_no(data: dict, no: int, branch: int) -> list[dict]:
@@ -1977,6 +1994,9 @@ def annex_rows(unit: dict) -> dict:
                  "has_remarks": bool(re.search(r"비고|일반기준", text))}
     if not out["parsed"]:
         return out
+    # unit and columns are the first table's; tables_differ says when another table has other ones
+    out["tables_differ"] = len({json.dumps(t["columns"], ensure_ascii=False) for t in parsed}) > 1 or \
+        len({t["unit"] for t in parsed if t["unit"]}) > 1
     for i, t in enumerate(tables, 1):
         out["unit"] = out["unit"] or t["unit"]
         out["columns"] = out["columns"] or t["columns"]

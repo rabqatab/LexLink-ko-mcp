@@ -85,6 +85,7 @@ class Fake:
     rows: list = []
     bodies: dict = {}
     page_size: int = 100
+    add_current: bool = False     # an old-name search also lists the law's 현행 row (measured: 남녀고용평등법 시행령)
 
     def __init__(self, *a, **k):
         pass
@@ -106,6 +107,9 @@ class Fake:
                 return self._answer(rows[(page - 1) * 100: page * 100], len(rows))
             q = (params.get("query") or "").replace(" ", "")
             rows = [r for r in Fake.rows if q in r["법령명한글"].replace(" ", "")]
+            if Fake.add_current:
+                ids = {r["법령ID"] for r in rows}
+                rows += [r for r in Fake.rows if r["법령ID"] in ids and r["현행연혁코드"] == "현행" and r not in rows]
             if params.get("nw") == "3":
                 rows = [r for r in rows if r["현행연혁코드"] == "현행"]
             rows.sort(key=lambda r: r["시행일자"], reverse=True)
@@ -133,7 +137,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(server_mod, "LawAPIClient", Fake)
     monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
     monkeypatch.setenv("OC", "test")
-    Fake.calls, Fake.rows, Fake.bodies, Fake.page_size = [], LAW_ROWS + DEC_ROWS, law_bodies(), 100
+    Fake.calls, Fake.rows, Fake.bodies, Fake.page_size, Fake.add_current = [], LAW_ROWS + DEC_ROWS, law_bodies(), 100, False
     from lexlink.cache import get_cache
     get_cache().invalidate()
     server = server_mod.create_server()
@@ -418,3 +422,117 @@ def test_penalties_as_of_decree_history_over_budget_is_said(fake, monkeypatch):
     out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
     assert out["fine_schedule"] == [] and any("호출 상한" in w and "현행 별표로 대신하지 않음" in w for w in out["warnings"])
     assert ("5002", "20260101") not in services()
+
+
+# ---------------------------------------------------------------------------
+# #124 review: renamed laws (the name search lists only the rows under the queried name)
+# ---------------------------------------------------------------------------
+
+def _amounts(a):
+    return HEAVY_SHAPE.replace("20  │40  │80", f"{a:<4}│{2 * a:<4}│{4 * a}")
+
+
+# 시행령 999010: 수질환경시험법 시행령 (2005, 2008) -> 수질수생태시험법 시행령 (2012, 2016) -> 물환경시험법 시행령 (2018, 2024 현행)
+WATER_DEC = [("수질환경시험법 시행령", "7005", "20050101", 11), ("수질환경시험법 시행령", "7008", "20080101", 12),
+             ("수질수생태시험법 시행령", "7012", "20120101", 13), ("수질수생태시험법 시행령", "7016", "20160101", 14),
+             ("수질수생태시험법 시행령", "7017", "20170601", 22),
+             ("물환경시험법 시행령", "7018", "20180101", 15), ("물환경시험법 시행령", "7024", "20240101", 16)]
+# 법률 999009: 수질수생태시험법 (2012, 2016) -> 물환경시험법 (2018 현행)
+WATER_LAW = [("수질수생태시험법", "6012", "20120101"), ("수질수생태시험법", "6016", "20160101"), ("물환경시험법", "6018", "20180101")]
+# 시행령 999020: 고용평등시험법 시행령 (2001, 2005) -> 고용평등과 가정 양립 시험법 시행령 (2008, 2020 현행)
+EQ_DEC = [("고용평등시험법 시행령", "8001", "20010101", 17), ("고용평등시험법 시행령", "8005", "20050101", 18),
+          ("고용평등과 가정 양립 시험법 시행령", "8008", "20080101", 19), ("고용평등과 가정 양립 시험법 시행령", "8020", "20200101", 21)]
+
+
+def _renamed():
+    rows, bodies = [], {}
+    for lst, lid in ((WATER_DEC, "999010"), (EQ_DEC, "999020")):
+        for i, (nm, mst, ef, a) in enumerate(lst):
+            rows.append(row(nm, lid, mst, ef, ef, "현행" if i == len(lst) - 1 else "연혁", "대통령령"))
+            bodies[(mst, ef)] = body(nm, ef, unit(_amounts(a), ef=ef))
+    for i, (nm, mst, ef) in enumerate(WATER_LAW):
+        rows.append(row(nm, "999009", mst, ef, ef, "현행" if i == len(WATER_LAW) - 1 else "연혁"))
+        bodies[(mst, ef)] = {"법령": {**law_body()["법령"], "기본정보": {"법령명_한글": nm, "시행일자": ef}}}
+    Fake.rows, Fake.bodies = rows, bodies
+
+
+@pytest.mark.parametrize("name, as_of, mst, first, lid_reads", [
+    ("수질수생태시험법 시행령", "20240101", "7024", "16", 1),            # old name, date after the rename: not the 2016 table
+    ("물환경시험법 시행령", "20170101", "7016", "14", 1),                # current name, date before it: not "before the first version"
+    ("고용평등시험법 시행령", "20200101", "8020", "21", 1),              # old name, current version
+    ("수질환경시험법 시행령", "20240101", "7024", "16", 1),              # first name, two renames later
+    ("고용평등과 가정 양립 시험법 시행령", "20050101", "8005", "18", 1),  # current name, date under the old name
+    ("수질수생태시험법 시행령", "20130101", "7012", "13", 0),            # inside the old name's own stretch: name rows suffice
+])
+def test_renamed_law_picks_the_version_in_force(fake, name, as_of, mst, first, lid_reads):
+    _renamed()
+    out = fake("annex_as_of", law_name=name, annex_no=2, as_of=as_of)
+    assert out["status"] == "ok" and out["in_force"] is True, out.get("message")
+    assert out["version"]["mst"] == mst and out["rows"][1]["amounts"]["1차"] == first
+    assert out["upstream_calls"] <= 5
+    assert len([p for e, p in Fake.calls if e == "/DRF/lawSearch.do" and p.get("LID")]) == lid_reads
+
+
+def test_renamed_law_article_penalties_reads_old_names(fake):
+    _renamed()
+    out = fake("article_penalties", law_name="물환경시험법", article=14, as_of="20170101")
+    assert out["status"] == "ok", out.get("message")
+    assert out["law"]["mst"] == "6016" and out["fine_schedule_source"]["mst"] == "7016"
+    assert out["fine_schedule_source"]["decree"] == "수질수생태시험법 시행령"   # the 시행령's name on that date
+    assert out["fine_schedule"][0]["amounts"]["1차"] == "14"
+    assert out["upstream_calls"] <= 5
+    assert ("7024", "20240101") not in services()
+
+
+def test_penalties_as_of_hard_call_cap(fake, monkeypatch):
+    import lexlink.upstream_count as uc
+    orig = uc.count_logical_call
+
+    def thrice():
+        orig()
+        orig()
+        orig()
+    monkeypatch.setattr(uc, "count_logical_call", thrice)
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
+    assert fake("article_penalties", law_name=LAW, article=14)["status"] == "ok"     # no cap without as_of
+
+
+def test_deleted_annex_and_bare_label_and_entities(fake):
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit("", title="삭제 &lt;2013.6.28&gt;"))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["status"] == "ok" and out["annex"]["deleted"] is True and "text_available" not in out["annex"]
+    assert out["annex"]["title"] == "삭제 <2013.6.28>" and "삭제된 별표" in out["statement"]
+    assert "이미지" not in out["statement"]
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit(HEAVY_SHAPE, no="0000"))
+    out = fake("annex_as_of", law_name=DEC, annex_no="별표", as_of="20160301")
+    assert out["annex"]["label"] == "별표" and "별표 0" not in out["statement"]
+    assert ap.parse_annex_no("[별표]") == (0, 0) and ap.annex_label(0, 0) == "별표"
+
+
+def test_tables_with_other_columns_warn(fake):
+    two = HEAVY_SHAPE + "\n" + OLD_COLUMN_SHAPE
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit(two))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["table"]["tables"] == 2 and any("표마다 열 제목" in w for w in out["warnings"])
+
+
+def test_renamed_law_article_penalties_gap_after_the_old_names_is_said_not_guessed(fake):
+    _renamed()
+    # 2017-08-01: the 시행령's last row under the old name (2017-06-01) has no later row of that name, so the version in
+    # force needs the 법령ID history; with the law's own history read there is no call left: said, never the current table
+    out = fake("article_penalties", law_name="물환경시험법", article=14, as_of="20170801")
+    assert out["status"] == "ok" and out["law"]["mst"] == "6016" and out["fine_schedule"] == []
+    assert any("호출 상한" in w and "현행 별표로 대신하지 않음" in w for w in out["warnings"])
+    assert not [k for k in services() if k[0].startswith("70")] and out["upstream_calls"] <= 5
+    by_id = fake("annex_as_of", law_name="수질수생태시험법 시행령", annex_no=2, as_of="20170801")
+    assert by_id["version"]["mst"] == "7017"
+
+
+@pytest.mark.parametrize("as_of, mst, lid_reads", [("20050101", "8005", 1), ("20030101", "8001", 0), ("20210101", "8020", 1)])
+def test_old_name_search_that_also_lists_the_current_row(fake, as_of, mst, lid_reads):
+    _renamed()
+    Fake.add_current = True
+    out = fake("annex_as_of", law_name="고용평등시험법 시행령", annex_no=2, as_of=as_of)
+    assert out["version"]["mst"] == mst
+    assert len([p for e, p in Fake.calls if e == "/DRF/lawSearch.do" and p.get("LID")]) == lid_reads

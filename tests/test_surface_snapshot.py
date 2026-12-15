@@ -51,7 +51,8 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema
 # #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
 ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
 # #124: article_penalties gained the optional `as_of` parameter (and its description line); annex_as_of is new.
-ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "inputSchema", "properties", "as_of")}
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "inputSchema", "properties", "as_of"),
+                  ("tools/list", "tools", "article_penalties", "_meta", "lexlink/policy", "notes")}
 
 
 def _diff(a, b, path=()):
