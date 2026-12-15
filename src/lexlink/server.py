@@ -2452,11 +2452,11 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         law_as_of reads 시행일 data and does not show an article 헌재 invalidated (형법 제241조,
         2015-02-26). This tool resolves the law name (abbreviations such as 가족관계등록법 work; an
         unknown name is an error), searches the full text for the quoted "<법령명> 제N조"
-        (detc_search search=2), reads the decisions whose 사건명 names the law/article (and the ones
-        found by the phrase whose 주문 names the article, e.g. 형법 제270조 in 2017헌바127) with
-        detc_service and classifies each 주문 clause by clause (위헌, 헌법불합치, 한정위헌, 합헌, 각하,
-        기각). It never changes law_as_of's in_force and is a lead to verify, not a ruling on effect
-        (소급효, 잠정적용 시한 and later amendments are not computed).
+        (detc_search search=2), reads the decisions whose 사건명 names the law/article (and those
+        found by the phrase whose 주문 names it, e.g. 형법 제270조 in 2017헌바127) with
+        detc_service and classifies each 주문 by clause (위헌, 헌법불합치, 한정위헌, 한정합헌, 합헌,
+        각하, 기각); 한정위헌 voids a reading, not the article. A lead to verify:
+        law_as_of's in_force is unchanged; 소급효, 잠정적용 시한 and later amendments are not computed.
 
         Args:
             law_name: Law name or abbreviation, e.g. "형법", "민법", "가족관계등록법"

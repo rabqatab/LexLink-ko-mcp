@@ -46,6 +46,8 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema
                   ("tools/list", "tools", "law_amendment_summary", "description"),
                   ("tools/list", "tools", "law_amendment_summary", "inputSchema", "properties", "date_basis",
                    "description")}
+# #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
+ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
 
 
 def _diff(a, b, path=()):
