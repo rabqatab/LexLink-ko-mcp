@@ -77,10 +77,21 @@ def title_names_law(title: str, law_name: str) -> bool:
 _ORDER_RE = re.compile(r"[\[【]\s*주\s*문\s*[\]】](.*?)[\[【]\s*이\s*유\s*[\]】]", re.S)
 # Older 전문 texts have no brackets: "주           문이 사건 심판청구를 각하한다.이           유기록에 ..."
 _ORDER_SPACED_RE = re.compile(r"주\s{2,}문(.*?)이\s{2,}유", re.S)
+# "…로 해석하는 한", "…에 적용하는 한", "적용되는 한", "그러한 해석하에", "…하는 범위 내에서", followed only by
+# spaces, a comma and 각/모두 before "헌법에"
+_LIMITED_QUALIFIER = (r"(?:(?:해석|적용)(?:하는|되는)?\s*한(?![가-힣])|해석\s*하에|범위\s*(?:내\s*)?에서)"
+                      r"[\s,，]*(?:(?:각|모두)\s+)?")
 _OUTCOME_RULES = (
     # (label, regex); on overlapping matches the earlier rule wins
     ("헌법불합치", re.compile(r"헌법에\s*합치되지\s*아니(?:한다|하나|하고|하며)")),
-    ("한정위헌", re.compile(r"(?:해석(?:하는|되는)?\s*한|범위\s*내에서|범위에서)[^.]{0,80}헌법에\s*위반(?:된다|됨)|한정\s*위헌")),
+    # 한정위헌 / 한정합헌: the qualifier must sit right before "헌법에 위반…" (#107). The old pattern let
+    # up to 80 characters in between, so "제1조는 …로 해석하는 한 헌법에 위반되지 아니하고, 제2조는 헌법에
+    # 위반된다" (one span: 제1조 한정위헌, 제2조 nothing) or a quoted
+    # "‘대통령령으로 정하는 범위에서’ 부분은 헌법에 위반된다" read as 한정위헌, and "…에 적용하는 한 헌법에
+    # 위반된다" (2010헌가2, 2011헌가29) was not recognized at all and read as plain 위헌.
+    ("한정위헌", re.compile(_LIMITED_QUALIFIER + r"헌법에\s*위반(?:된다|됨)|"
+                          r"(?:해석하|포함시키|포함하)는\s*것은\s*헌법에\s*위반(?:된다|됨)|한정\s*위헌")),
+    ("한정합헌", re.compile(_LIMITED_QUALIFIER + r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)|한정\s*합헌")),
     ("위헌", re.compile(r"헌법에\s*위반된다|위헌임을\s*확인")),
     ("합헌", re.compile(r"헌법에\s*위반되지\s*아니(?:한다|하나|하고|하며)")),
     ("각하", re.compile(r"각하한다|각하\s*결정")),
@@ -161,6 +172,21 @@ def names_article(text: str, law_name: str, article: int, branch: int) -> bool:
                 and re.search(rf"(?<![가-힣])(?:구\s*)?{_law_rx(law_name)}(?!\s*시행|[가-힣])", text or ""))
 
 
+LIMITED_UNCONSTITUTIONAL_NOTE = (
+    "한정위헌: 주문이 정한 해석·적용 범위만 헌법에 위반된다는 결정입니다. 조문 전체가 효력을 잃은 것이 아니며(단순위헌과 "
+    "다름) 그 범위 밖에서는 조문이 유효합니다. '위헌으로 효력 상실'이라고 쓰지 말고 주문의 범위를 그대로 인용하세요.")
+LIMITED_CONSTITUTIONAL_NOTE = (
+    "한정합헌: 주문이 정한 해석을 조건으로 헌법에 위반되지 않는다는 결정입니다. 위헌 결정이 아니며(adverse 아님) 조문은 "
+    "유효합니다. 그 해석을 벗어난 적용은 위헌일 수 있다는 뜻이므로 주문의 해석을 그대로 인용하세요.")
+
+
+def outcome_note(labels: list) -> Optional[str]:
+    """Plain-language effect of 한정위헌 / 한정합헌 for the model; None for other outcomes."""
+    notes = [n for lab, n in (("한정위헌", LIMITED_UNCONSTITUTIONAL_NOTE), ("한정합헌", LIMITED_CONSTITUTIONAL_NOTE))
+             if lab in labels]
+    return " ".join(notes) or None
+
+
 def decision_record(row: dict, fields: dict, article: int, branch: int, law_name: str) -> dict:
     order = extract_order(fields)
     cls = classify_order(order, article, branch, law_name)
@@ -176,6 +202,9 @@ def decision_record(row: dict, fields: dict, article: int, branch: int, law_name
         "outcome": ("/".join(dict.fromkeys(labels)) if labels else "불명"),
         "article_specific": cls["article_specific"],
         "adverse": bool(adverse),
+        # true when every adverse outcome for this article is 한정위헌: the article is not wholly void (#107)
+        "limited_only": bool(adverse) and all(o == "한정위헌" for o in adverse),
+        "outcome_note": outcome_note(labels),
         # a decision whose 주문 could not be read (outcome 불명) must never read as clean
         "needs_review": bool((cls["needs_review"] or not labels) and not adverse),
         "needs_review_reason": ("주문을 읽지 못했거나 결과를 분류하지 못했습니다(outcome 불명)"
@@ -288,6 +317,9 @@ CAVEATS = [
     "여러 조항을 함께 판단한 결정의 주문은 조문 앞 문맥으로 연결합니다. 조문을 지목하지 못한 위헌·헌법불합치 주문은 "
     "needs_review로 표시하며 이 조문의 결과로 단정하지 않습니다.",
     "위헌결정의 효력 시점(소급효: 형벌조항은 직전 합헌결정 다음 날), 헌법불합치의 잠정적용·개선입법 시한은 계산하지 않습니다.",
+    "결과 분류: 위헌(단순위헌, 조문 또는 '…중 … 부분'이 효력 상실), 헌법불합치, 한정위헌(주문이 '…로 해석하는 한' / "
+    "'…에 적용하는 한 헌법에 위반된다': 그 해석·적용 범위만 위헌이고 조문은 효력 유지), 한정합헌(주문이 '…로 해석하는 한 "
+    "헌법에 위반되지 아니한다': 위헌 결정이 아님), 합헌, 각하, 기각. 위헌·헌법불합치·한정위헌만 adverse입니다.",
     "no_adverse_decision_in_searched_set은 헌재에서 위헌 판단을 받지 않았다는 뜻이 아닙니다.",
 ]
 
@@ -424,10 +456,23 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
         caveats.append("본문이 제공되지 않은 후보: " + ", ".join(c["case_number"] for c in scope["unscannable"]))
     status = out["decision_status"]
     if status == ADVERSE_FOUND:
-        d = out["adverse_decisions"][0]
-        statement = (f"{out['article']}: 헌재 결정 중 위헌·헌법불합치 단서 {len(out['adverse_decisions'])}건 "
-                     f"(예: {d['case_number']}, {d['decision_date']}, {d['outcome']}). 단서이며 확인이 필요합니다. "
+        adv = out["adverse_decisions"]
+        d = adv[0]
+        n_limited = sum(1 for x in adv if x.get("limited_only"))
+        kinds = "한정위헌" if n_limited == len(adv) else "위헌·헌법불합치"
+        breakdown = ""
+        if 0 < n_limited < len(adv):   # e.g. "한정위헌 2건, 헌법불합치 1건; "
+            counts: dict = {}
+            for x in adv:
+                k = "/".join(o for o in x["outcome"].split("/") if o in ADVERSE)
+                counts[k] = counts.get(k, 0) + 1
+            breakdown = ", ".join(f"{k} {v}건" for k, v in counts.items()) + "; "
+        statement = (f"{out['article']}: 헌재 결정 중 {kinds} 단서 {len(adv)}건 "
+                     f"({breakdown}예: {d['case_number']}, {d['decision_date']}, {d['outcome']}). 단서이며 확인이 필요합니다. "
                      "결정 이후 조문이 개정되었을 수 있습니다.")
+        if n_limited:
+            statement += (" 한정위헌은 주문이 정한 해석·적용 범위만 위헌이며 조문 전체가 효력을 잃은 것이 아닙니다"
+                          "(decisions[].outcome_note 참조).")
     elif status == NEEDS_REVIEW:
         d = out["needs_review_decisions"][0]
         statement = (f"{out['article']}: {d['case_number']}({d['decision_date']})의 주문에 위헌·헌법불합치가 있으나 이 조문에 "

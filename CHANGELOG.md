@@ -8,6 +8,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_constitutional_check`: 한정위헌 and 한정합헌 outcomes (issue #107)
+- `outcome` gains two values: `한정위헌` (the 주문 says "…로 해석하는 한" / "…에 적용하는 한" / "해석하에" / "범위 내에서" right before "헌법에 위반된다", or "…로 해석하는 것은 헌법에 위반된다") and `한정합헌` (the same qualifier right before "헌법에 위반되지 아니한다"). Before, "…에 적용하는 한 헌법에 위반된다" (집회 및 시위에 관한 법률 제10조: 2010헌가2, 2011헌가29) came back as plain `위헌`, and 한정합헌 as `합헌`.
+- Only spaces, a comma and 각/모두 may sit between the qualifier and "헌법에" (the old pattern allowed 80 characters, so a quoted "‘…범위에서’ 부분은 헌법에 위반된다" or a qualifier in an earlier clause could turn a plain 위헌 into 한정위헌).
+- `adverse` stays 위헌 / 헌법불합치 / 한정위헌; 한정합헌 is not adverse. Each decision adds `limited_only` (every adverse outcome for the article is 한정위헌) and `outcome_note` (plain-language effect for 한정위헌 / 한정합헌, else null). `statement` says "한정위헌 단서 N건" when all adverse decisions are 한정위헌, "위헌·헌법불합치 단서 N건(한정위헌 2건, 헌법불합치 1건; 예: …)" (counts per kind) when mixed, and then that the article is not wholly void. A caveat lists the outcome values.
+- `citation_verdicts` adds `constitutional_limited` only for 한정위헌 (not for an outcome string that merely carries 한정합헌); the verdict is still `unconstitutional`.
+- Checked live 2026-12-15, 집회 및 시위에 관한 법률 제10조: 2011헌가29 and 2010헌가2 `위헌` -> `한정위헌`, 2008헌가25 `헌법불합치` unchanged.
+
 #### `article_penalties`: 별표 source lines on fine rows (`source_lines`) (issue #104)
 - Additive only (no existing field and no `statement` change). Every `fine_schedule[]` row gets `source_lines` (the verbatim 별표 lines, box-drawing characters included, that the row and its sub-rows occupy) and `source_lines_truncated`; the table's header and column-title lines come once per table in `fine_schedule_source.header_lines` instead of being repeated per row. The model can check violation, basis and amounts against the published text on the spot (tool description: "금액은 source_lines 원문으로 대조할 수 있음").
 - Line spans are recorded while the table is parsed (no second search). Caps: 40 lines or 4,000 chars per row, 20,000 chars for the whole answer (header lines included). Whole lines are dropped when over; `source_lines_truncated` (`header_lines_truncated` for the header) is then true.
@@ -880,6 +887,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_constitutional_check`: 한정위헌·한정합헌 분류 (이슈 #107)
+- `outcome`에 두 값을 더합니다: `한정위헌`(주문에서 "…로 해석하는 한" / "…에 적용하는 한" / "해석하에" / "범위 내에서" 바로 뒤에 "헌법에 위반된다", 또는 "…로 해석하는 것은 헌법에 위반된다")과 `한정합헌`(같은 한정어 바로 뒤에 "헌법에 위반되지 아니한다"). 이전에는 "…에 적용하는 한 헌법에 위반된다"(집회 및 시위에 관한 법률 제10조: 2010헌가2, 2011헌가29)를 `위헌`으로, 한정합헌을 `합헌`으로 냈습니다.
+- 한정어와 "헌법에" 사이에는 공백·쉼표·각/모두만 허용합니다(예전에는 80자까지 허용해, 인용된 문구 "‘…범위에서’ 부분은 헌법에 위반된다"나 앞 절의 한정어가 단순위헌을 한정위헌으로 바꿀 수 있었습니다).
+- `adverse`는 위헌·헌법불합치·한정위헌 그대로이며 한정합헌은 adverse가 아닙니다. 결정마다 `limited_only`(이 조문에 대한 adverse 결과가 모두 한정위헌)와 `outcome_note`(한정위헌·한정합헌의 효과 설명, 그 밖에는 null)를 더합니다. `statement`는 adverse 결정이 모두 한정위헌이면 "한정위헌 단서 N건", 섞이면 "위헌·헌법불합치 단서 N건(한정위헌 2건, 헌법불합치 1건; 예: …)"처럼 종류별 건수를 쓰고 조문 전체가 효력을 잃은 것이 아니라고 덧붙입니다. caveats에 결과 값 설명을 더합니다.
+- `citation_verdicts`는 한정위헌일 때만 `constitutional_limited`를 붙입니다(한정합헌이 함께 적힌 결과에는 붙이지 않음). 판정은 그대로 `unconstitutional`입니다.
+- 2026-12-15 운영 데이터 확인, 집회 및 시위에 관한 법률 제10조: 2011헌가29·2010헌가2 `위헌` → `한정위헌`, 2008헌가25 `헌법불합치` 그대로.
 
 #### `article_penalties`: 과태료 표 행에 별표 원문 줄(`source_lines`) 추가 (이슈 #104)
 - 추가만 합니다(기존 필드·`statement` 불변). `fine_schedule[]` 각 행에 `source_lines`(그 행과 하위 행이 차지하는 별표 원문 줄, 상자 그리기 문자 포함)와 `source_lines_truncated`를 붙이고, 표 머리글·열 제목 줄은 행마다 되풀이하지 않도록 `fine_schedule_source.header_lines`에 한 번 줍니다. 위반행위·근거·금액을 모델이 그 자리에서 원문과 대조할 수 있습니다(도구 설명: "금액은 source_lines 원문으로 대조할 수 있음").

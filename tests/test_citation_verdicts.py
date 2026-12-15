@@ -538,6 +538,20 @@ def test_m7_constitutional_decision_and_amendment_tags():
     assert c["verdict"] == "ambiguous" and "constitutional_penal_retroactive" in c["reasons"]
 
 
+def test_limited_holding_outcomes_107():
+    """#107: law_constitutional_check now reports 한정위헌 for "…에 적용하는 한 헌법에 위반된다"."""
+    body = _body("합성법", _unit(10, "합성", "제10조(합성) 누구든지 해가 진 후에는 시위를 하여서는 아니 된다."))
+    limited = {"status": "ok", "decision_status": "adverse_decision_found",
+               "adverse_decisions": [{"case_number": "2099헌가2", "decision_date": "20200327", "outcome": "한정위헌"}]}
+    c = _run([{"law_name": "합성법", "article": 10}], _ok("합성법"), body, cc=limited)[0]["citations"][0]
+    assert c["verdict"] == "unconstitutional" and "constitutional_limited" in c["reasons"]
+    assert "constitutional_nonconformity" not in c["reasons"]
+    # a 한정합헌 label next to a plain 위헌 is not a limited holding
+    mixed = {**limited, "adverse_decisions": [{**limited["adverse_decisions"][0], "outcome": "한정합헌/위헌"}]}
+    c = _run([{"law_name": "합성법", "article": 10}], _ok("합성법"), body, cc=mixed)[0]["citations"][0]
+    assert c["verdict"] == "unconstitutional" and "constitutional_limited" not in c["reasons"]
+
+
 def test_m8_dashed_index_rows():
     rows = [{"사건번호": "서울중앙지방법원-2020-가합-1757", "법원명": "", "선고일자": "2023.11.23", "판례일련번호": "350134",
              "판결유형": "", "데이터출처명": "국세법령정보시스템"}]

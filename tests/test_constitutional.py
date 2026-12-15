@@ -1,7 +1,8 @@
 """law_constitutional_check: 헌재 decisions on a law article, outcome from the 주문 (offline).
 
 tests/fixtures/detc_orders_live.json holds the verbatim 주문 of real decisions (law.go.kr detc_service,
-read 2026-11-01); detc_service_trimmed.json holds two trimmed full responses.
+read 2026-11-01; the 한정위헌 / 한정합헌 orders of #107 read 2026-12-15); detc_service_trimmed.json holds two
+trimmed full responses.
 """
 
 import json
@@ -153,7 +154,8 @@ LISTS["상법 제2조"] = []
 DEMO = "집회 및 시위에 관한 법률"
 LAW_ROWS[("집시법", "law")] = [lrow(DEMO, "001234", "집시법")]
 LAW_ROWS[DEMO] = [lrow(DEMO, "001234", "집시법")]
-LISTS[f"{DEMO} 제10조"] = []
+# #107: 2011헌가29 and 2010헌가2 are 한정위헌 ("…에 적용하는 한 헌법에 위반된다"), 2008헌가25 헌법불합치
+LISTS[f"{DEMO} 제10조"] = [row(n) for n in ("2011헌가29", "2010헌가2", "2008헌가25")]
 
 
 class FakeClient:
@@ -365,3 +367,103 @@ def test_registered_abbreviation_outside_alias_table(check):
     assert sc["law_name_official"] == DEMO and sc["law_name_resolved_by"] == "abbreviation"
     assert any("약칭" in c for c in out["caveats"])
     assert sum(1 for _, p in FakeClient.calls if p.get("target") == "law") == 1
+
+
+# ---- #107: 한정위헌 / 한정합헌 are told apart from 단순위헌 / 합헌 ----
+
+@pytest.mark.parametrize("case,law,article,branch,outcome", [
+    # 한정위헌, "…에 적용하는 한 헌법에 위반된다" (read as plain 위헌 before #107)
+    ("2010헌가2", DEMO, 10, 0, "한정위헌"),
+    ("2010헌가2", DEMO, 23, 0, "한정위헌"),
+    ("2011헌가29", DEMO, 10, 0, "한정위헌"),
+    ("2011헌가29", DEMO, 20, 0, "한정위헌"),
+    # 한정위헌, "…포함되는 것으로 해석하는 한 헌법에 위반된다"
+    ("2011헌바117", "형법", 129, 0, "한정위헌"),
+    # 헌법불합치 and 단순위헌 unchanged
+    ("2008헌가25", DEMO, 10, 0, "헌법불합치"),
+    ("2009헌바17", "형법", 241, 0, "위헌"),
+    ("2015헌마924", FAM, 14, 0, "위헌"),
+    # 한정합헌, "…로 해석하는 한[,] [각] 헌법에 위반되지 아니한다" / "그러한 해석하에 헌법에 위반되지 아니한다"
+    ("89헌가118", "도로교통법", 50, 0, "한정합헌"),
+    ("89헌가118", "도로교통법", 111, 0, "한정합헌"),
+    ("89헌마38", "상속세법", 32, 2, "한정합헌"),
+    ("94헌가8", "증권거래법", 197, 0, "한정합헌"),
+    ("89헌가104", "군사기밀보호법", 6, 0, "한정합헌"),
+    # 92헌바6: 1. 제7조 한정합헌 (개정 전), 2. 제7조 합헌 (개정 후) and 제4조 … 나목 한정합헌
+    ("92헌바6", "국가보안법", 7, 0, "한정합헌/합헌"),
+    ("92헌바6", "국가보안법", 4, 0, "한정합헌"),
+    ("92헌바6", "국가보안법", 6, 0, "합헌"),
+    # plain 합헌 unchanged
+    ("2007헌가17", "형법", 241, 0, "합헌"),
+])
+def test_limited_holdings_real_orders(case, law, article, branch, outcome):
+    _, v = by_case(case)
+    got = cn.classify_order(v["order"], article, branch, law)
+    assert "/".join(dict.fromkeys(o["outcome"] for o in got["outcomes"])) == outcome
+    assert got["article_specific"] is True
+
+
+@pytest.mark.parametrize("order,article,outcome", [
+    # a qualifier in one clause must not swallow the next clause's plain 위헌
+    ("합성법 제1조는 갑으로 해석하는 한 헌법에 위반되지 아니하고, 제2조는 헌법에 위반된다.", 1, "한정합헌"),
+    ("합성법 제1조는 갑으로 해석하는 한 헌법에 위반되지 아니하고, 제2조는 헌법에 위반된다.", 2, "위헌"),
+    # "범위에서" inside a quoted provision is not a 한정 qualifier
+    ("합성법 제3조 중 ‘대통령령으로 정하는 범위에서’ 부분은 헌법에 위반된다.", 3, "위헌"),
+    ("합성법 제3조는 을의 범위 내에서 헌법에 위반된다.", 3, "한정위헌"),
+    ("합성법 제4조는 병에 적용되는 한 헌법에 위반된다.", 4, "한정위헌"),
+    ("합성법 제4조를 정을 포함하는 것으로 해석하는 것은 헌법에 위반된다.", 4, "한정위헌"),
+    ("합성법 제5조 중 ‘무’ 부분은 헌법에 위반된다.", 5, "위헌"),            # 일부위헌 is still 단순위헌 of that part
+    ("합성법 제6조는 헌법에 위반되지 아니한다.", 6, "합헌"),
+    ("합성법 제7조는 헌법에 합치되지 아니한다.", 7, "헌법불합치"),
+    ("합성법 제9조는 기의 해석한도 내에서 헌법에 위반된다.", 9, "위헌"),     # 한도 is not "한"
+])
+def test_limited_holdings_synthetic(order, article, outcome):
+    got = cn.classify_order(order, article, 0, "합성법")
+    assert "/".join(dict.fromkeys(o["outcome"] for o in got["outcomes"])) == outcome
+
+
+def test_limited_unconstitutional_record_is_adverse_but_not_void():
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2010헌가2"), 10, 0, DEMO)
+    assert rec["outcome"] == "한정위헌" and rec["adverse"] is True and rec["limited_only"] is True
+    assert rec["needs_review"] is False and "조문 전체가 효력을 잃은 것이 아니며" in rec["outcome_note"]
+    plain = cn.decision_record({"헌재결정례일련번호": "2"}, body("2009헌바17"), 241, 0, "형법")
+    assert plain["outcome"] == "위헌" and plain["adverse"] is True
+    assert plain["limited_only"] is False and plain["outcome_note"] is None
+    nonconf = cn.decision_record({"헌재결정례일련번호": "3"}, body("2008헌가25"), 10, 0, DEMO)
+    assert nonconf["outcome"] == "헌법불합치" and nonconf["limited_only"] is False and nonconf["outcome_note"] is None
+
+
+def test_limited_constitutional_record_is_not_adverse():
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("89헌가118"), 50, 0, "도로교통법")
+    assert rec["outcome"] == "한정합헌" and rec["adverse"] is False and rec["needs_review"] is False
+    assert rec["limited_only"] is False and "위헌 결정이 아니며" in rec["outcome_note"]
+
+
+def test_assembly_act_article_10_tool_output(check):
+    """#107 live repro (2026-12-15): 2011헌가29 / 2010헌가2 were reported as 위헌."""
+    out = check(law_name=DEMO, article=10)
+    assert out["decision_status"] == "adverse_decision_found"
+    got = {d["case_number"]: (d["outcome"], d["adverse"], d["limited_only"]) for d in out["decisions"]}
+    assert got == {"2011헌가29": ("한정위헌", True, True), "2010헌가2": ("한정위헌", True, True),
+                   "2008헌가25": ("헌법불합치", True, False)}
+    st = out["statement"]
+    assert "2011헌가29, 20140424, 한정위헌" in st and "(한정위헌 2건, 헌법불합치 1건; 예:" in st
+    assert "조문 전체가 효력을 잃은 것이 아닙니다" in st
+    assert any("한정합헌" in c and "한정위헌" in c for c in out["caveats"])
+
+
+def test_only_limited_holdings_statement(check):
+    # the real 사건명 names 특정범죄가중법 (no 형법 tier); a synthetic 사건명 puts it in tier 1
+    LISTS["형법 제129조"] = [dict(row("2011헌바117"), 사건명="형법 제129조 제1항 위헌소원")]
+    try:
+        out = check(law_name="형법", article=129)
+    finally:
+        del LISTS["형법 제129조"]
+    assert out["decision_status"] == "adverse_decision_found"
+    assert out["statement"].startswith("형법 제129조: 헌재 결정 중 한정위헌 단서 1건")
+    assert "조문 전체가 효력을 잃은 것이 아닙니다" in out["statement"]
+
+
+def test_plain_adverse_statement_has_no_limited_wording(check):
+    out = check(law_name="형법", article=241)
+    assert "위헌·헌법불합치 단서 1건" in out["statement"] and "한정위헌" not in out["statement"]

@@ -1193,7 +1193,7 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
             row["applies_to_cited_text"] = True
             if "헌법불합치" in outcome:
                 codes.append("constitutional_nonconformity")
-            if "한정" in outcome:
+            if "한정위헌" in outcome:   # not 한정합헌 (never adverse, but an outcome string may carry it)
                 codes.append("constitutional_limited")
         rows.append(row)
     status = cr.get("decision_status")
