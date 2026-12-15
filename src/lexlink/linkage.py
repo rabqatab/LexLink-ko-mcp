@@ -194,6 +194,65 @@ def attach_parsed_data(response: dict, response_type: str) -> dict:
     return response
 
 
+def _non_negative_int(value: Any, name: str, minimum: int) -> int:
+    if isinstance(value, bool):
+        value = None
+    try:
+        n = int(str(value).strip()) if value is not None else None
+    except ValueError:
+        n = None
+    if n is None or n < minimum:
+        raise ToolValidationError(
+            f"{name} must be an integer >= {minimum} (got {value!r}). {name}은(는) {minimum} 이상의 정수여야 합니다.",
+            hints=["offset은 0부터 세는 연계법령 행 번호, limit은 받을 행 수입니다 (예: offset=0, limit=20)"])
+    return n
+
+
+def validate_offset_limit(offset: Any, limit: Any) -> tuple[int, Optional[int]]:
+    """``(offset, limit)`` for the nested-row paging of lstrm_rlt_jo_search (#118)."""
+    off = 0 if offset is None else _non_negative_int(offset, "offset", 0)
+    lim = None if limit is None else _non_negative_int(limit, "limit", 1)
+    return off, lim
+
+
+LINKED_ROWS = ("법령용어", "연계법령")
+
+
+def page_linked_rows(response: dict, offset: int, limit: Optional[int]) -> dict:
+    """#118: rows ``offset .. offset+limit`` of the 연계법령 lists (concatenated over the terms, upstream
+    order). Without offset/limit the response is unchanged. A paged answer has no raw_content (it holds
+    every row) and says ``offset``, ``rows_returned``, ``rows_total`` and ``next`` ({offset, limit} or null)."""
+    from .search_budget import nested_holders, slice_nested
+    if (offset == 0 and limit is None) or not isinstance(response, dict) or response.get("status") != "ok":
+        return response
+    parsed = response.get("parsed_data")
+    outer, inner = LINKED_ROWS
+    if isinstance(parsed, dict):
+        # XML parses a single row as a dict, not a one-row list
+        def one(h):
+            return {**h, inner: [h[inner]]} if isinstance(h, dict) and isinstance(h.get(inner), dict) else h
+        o = parsed.get(outer)
+        parsed = {**parsed, outer: [one(h) for h in o] if isinstance(o, list) else one(o)}
+    holders = nested_holders(parsed, *LINKED_ROWS)
+    if not holders:
+        return response
+    total = sum(len(h[LINKED_ROWS[1]]) for h in holders)
+    stop = total if limit is None else min(total, offset + limit)
+    out = {k: v for k, v in response.items() if k not in ("raw_content", "parsed_data")}
+    out["parsed_data"] = slice_nested(parsed, *LINKED_ROWS, offset, stop)
+    if "raw_content" in response:
+        out["raw_content_omitted"] = True
+    n = max(0, stop - offset)
+    out["offset"] = offset
+    out["rows_returned"] = n
+    out["rows_total"] = total
+    out["next"] = {"offset": stop, "limit": limit} if stop < total and limit is not None else None
+    if offset >= total:
+        out["warnings"] = list(out.get("warnings") or []) + [
+            f"offset({offset})이 연계법령 전체 {total}건 이상이라 행이 없습니다 (offset은 0부터 셉니다)"]
+    return out
+
+
 # Only exact synonyms are reported: 상위어/하위어/연관어/반의어 links can invert or shift the legal sense.
 GLOSS_RELATIONS = ("동의어",)
 

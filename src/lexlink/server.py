@@ -3390,10 +3390,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 - 1: 법령 별표·서식 (law appendix/forms)
                 - 2: 행정규칙 조문 (administrative rule articles)
                 - 3: 행정규칙 별표·서식 (administrative rule appendix/forms)
-            display: Results per page (default 7; the upstream's own default is 20, but this tool sends 7)
-            page: Page number. NOT supported upstream (measured: page=2 returns the same rows as page 1),
-                so page > 1 is answered with a `page_ignored` warning; raise display (50, 100 and 200 measured to work) or
-                rephrase the query to see more.
+            display: Rows (default 7; 50/100/200 work). Over the size limit, later rows become compact
+                (identifiers + 조문내용_발췌; full text via law_josub), never dropped silently.
+            page: Ignored: this tool cannot page (upstream returns page 1 again; `page_ignored` warning).
             oc: Optional OC override
             type: Response format - "JSON" (default), "XML", or "HTML"
 
@@ -4011,6 +4010,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
     def lstrm_rlt_jo_search(
         query: Optional[str] = None,
         mst: Optional[Union[str, int]] = None,
+        offset: int = 0,
+        limit: Optional[int] = None,
         oc: Optional[str] = None,
         type: str = "JSON",
         ctx: Context = None,
@@ -4018,38 +4019,37 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         """
         Legal term → article linkage (법령용어-조문 연계 조회).
 
-        Calls lawService.do?target=lstrmRltJo (a lookup, not a paged search).
+        Calls lawService.do?target=lstrmRltJo (one lookup; no upstream display/page).
         Given a legal term, returns the law articles that define or use it:
-        법령명, 조번호 (4 digits), 조가지번호 (2 digits), 용어구분 (핵심용어 등),
-        조문내용. Root key: lstrmRltJoService.
+        법령명, 조번호 (4 digits), 조가지번호 (2 digits), 용어구분, 조문내용.
 
         Args:
             query: Exact legal term, e.g. "공정한이용" (required unless mst given)
             mst: Legal-term 일련번호 (MST), e.g. "1470403" (alternative to query)
+            offset: First 연계법령 row to return (0-based; pages the nested list locally)
+            limit: Max 연계법령 rows. A size cut sets next={offset, limit}
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default) or "XML"
-            ctx: MCP context (injected automatically)
-
-        Note: display/page are not supported by this upstream endpoint.
 
         Returns:
-            Response with raw_content plus parsed_data (검색결과개수, 법령용어 →
-            연계법령[]) or a structured error.
+            parsed_data (검색결과개수, 법령용어 → 연계법령[]) or a structured error.
 
         Examples:
             >>> lstrm_rlt_jo_search(query="공정한이용")
         """
-        from .linkage import attach_parsed_data, require_query_or_mst
+        from .linkage import attach_parsed_data, page_linked_rows, require_query_or_mst, validate_offset_limit
 
         (mst,) = stringify_id(mst)
         require_query_or_mst(query, mst, "lstrm_rlt_jo_search")
+        offset, limit = validate_offset_limit(offset, limit)
         resolved_oc = resolve_oc(override_oc=oc)
         snake_params = {"oc": resolved_oc, "target": "lstrmRltJo", "type": type}
         if query: snake_params["query"] = query
         if mst: snake_params["mst"] = mst
         response = run_service(get_client=_get_client, target="lstrmRltJo",
                                snake_params=snake_params, response_type=type)
-        return add_no_results_guidance(attach_parsed_data(response, type))
+        response = add_no_results_guidance(attach_parsed_data(response, type))
+        return page_linked_rows(response, offset, limit)
 
     # ==================== TOOL 37: jo_rlt_lstrm_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

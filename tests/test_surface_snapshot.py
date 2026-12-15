@@ -50,6 +50,13 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema
                    "description")}
 # #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
 ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
+# #118: lstrm_rlt_jo_search pages its nested 연계법령 list (new optional offset/limit, description, policy notes).
+# #121: aiSearch says it cannot page and that rows over the size limit become compact (description only).
+ALLOWED_DIFFS |= {("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", "properties", "offset"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", "properties", "limit"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "description"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "_meta", "lexlink/policy", "notes"),
+                  ("tools/list", "tools", "aiSearch", "description")}
 
 
 def _diff(a, b, path=()):
