@@ -8,6 +8,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_service`/`eflaw_service`: the TOC view stays within 22K (issue #119)
+- Without `sections` (and with `sections="brief"` without `max_chars`), 민법 and 상법 came back as a TOC page of about 25.8K characters, over LexAgent's 24,000-character cut, with no `size_note` (#106 left the brief view out). The TOC page is now measured as sent (pretty JSON, statement included) and, when over `LEXLINK_SEARCH_MAX_CHARS` (22,000), ends earlier; the answer gains a leading `size_note` (after `statement`) that names the range, the next call (`sections="brief", offset=N`), `jo` for one article and `sections="full"` + `offset`/`max_chars` for bodies. No entry is dropped: `next_offset`, `truncated_detail` and the walk deliver every entry once.
+- The automatic view's continuation now says `sections="brief", offset=N` in `notice`, `lexlink_notice`, `statement` and `size_note`: with sections omitted, `offset` pages 조문단위 instead of the TOC, so the old "이어 받기 offset=N" led to the wrong view.
+- Unchanged: answers already within 22K (형법 12,134, 근로기준법 5,871 characters: byte-identical to main apart from `request_id`), explicit `max_chars`, `jo` + brief, and everything with the limit off (`LEXLINK_SEARCH_MAX_CHARS=off`). No new argument, no tool description change, upstream_calls unchanged.
+- Measured live 2026-12-16 (default call, first page / pages): `law_service` 민법 25,887 -> 21,990 (2 pages, 1,337 entries once), 상법 25,815 -> 21,991; `eflaw_service` 민법 25,812 -> 21,989, 상법 25,710 -> 22,000.
+
+#### `article_amendment_diff`: side failure hints follow the error code (issue #120)
+- A side whose text could not be read got "잠시 후 다시 시도하세요" for every code but API_NOT_SUBSCRIBED, and the upstream's `hints` and `oc_source` were dropped. Now the retry hint is given only for TIMEOUT and UPSTREAM_ERROR; API_NOT_SUBSCRIBED and UPSTREAM_HTML_ERROR with `may_be_not_subscribed` give the subscription hint (the latter keeps the upstream hints and the flag); every other code (OC_AUTH_FAILED: server IP registration, OC check) keeps the client's hints and `oc_source`. The error code and `failed_side` are unchanged. Live 2026-12-16 with a wrong OC: hints were "retry", now the IP/OC hints with `oc_source: "server"`.
+
 #### `law_constitutional_check`: candidates titled for another law (issue #110) and attribution follow-ups (issue #115)
 - #110, false clean: only phrase-search rows whose 사건명 names the queried law were read. 2024헌바22 (2026-03-26) is titled "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원" but its 주문 1항 is 헌법불합치 for 집회 및 시위에 관한 법률 제22조 제2항, so `law_constitutional_check(집회 및 시위에 관한 법률, 22)` was `no_adverse_decision_in_searched_set`. The other rows of the quoted-phrase list (사건명 with no law or another law) are now a third candidate tier, read after the two existing tiers within `max_scan` and kept only when their 주문 or 심판대상조문 names the article. Any unread candidate of any tier makes the result `incomplete_search`; the statement gives "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건".
 - The list rows carry no 주문, snippet or 심판대상조문 (keys: id, 사건명, 사건번호, 종국일자, 링크, 일련번호), so the only free signals are used: 사건번호 types 헌사 (가처분 등 신청), 헌나 (탄핵), 헌다 (정당해산), 헌라 (권한쟁의) never hold a statute 위헌 and are left out (`searched_scope.excluded_non_statute_cases`); inside the new tier the 사건명 sets the order (same article number, e.g. an old law name "공직선거및선거부정방지법 제93조" → statute-review titles with "등" or no provision → one provision of another law → anything else such as 기소유예처분취소).
@@ -972,6 +981,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_service`/`eflaw_service`: 목차 보기를 22K 이내로(이슈 #119)
+- `sections` 없이(그리고 `max_chars` 없는 `sections="brief"`로) 부르면 민법·상법이 약 25.8K자 목차 쪽으로 와 LexAgent의 24,000자 한도를 넘었고 `size_note`도 없었음(#106은 brief 보기를 뺐음). 이제 목차 쪽을 보내는 모양(pretty JSON, statement 포함)으로 재고, `LEXLINK_SEARCH_MAX_CHARS`(22,000)를 넘으면 쪽을 앞에서 끊음. 응답 앞(`statement` 다음)에 `size_note`를 붙여 담은 범위, 다음 호출(`sections="brief", offset=N`), 조문 하나는 `jo`, 본문은 `sections="full"`과 `offset`/`max_chars`를 안내함. 빠지는 항목 없음: `next_offset`, `truncated_detail`, 이어 받기로 모든 항목이 한 번씩 옴.
+- 자동 보기의 이어 받기 안내를 `notice`, `lexlink_notice`, `statement`, `size_note` 모두 `sections="brief", offset=N`으로 바꿈. sections를 빼고 `offset`만 주면 목차가 아니라 조문단위 쪽이 오므로 예전 "이어 받기 offset=N"은 다른 보기로 이끌었음.
+- 그대로인 것: 이미 22K 이내인 응답(형법 12,134자, 근로기준법 5,871자: `request_id` 외 main과 바이트 단위로 같음), `max_chars`를 준 호출, `jo` + brief, 한도를 끈 경우(`LEXLINK_SEARCH_MAX_CHARS=off`). 새 인자·도구 설명 변경 없음, upstream_calls 그대로.
+- 2026-12-16 실측(기본 호출, 첫 쪽 / 쪽 수): `law_service` 민법 25,887 -> 21,990자(2쪽, 1,337항목 한 번씩), 상법 25,815 -> 21,991자; `eflaw_service` 민법 25,812 -> 21,989자, 상법 25,710 -> 22,000자.
+
+#### `article_amendment_diff`: 한쪽 조회 실패 안내를 오류 코드에 맞춤(이슈 #120)
+- 본문을 읽지 못한 쪽은 API_NOT_SUBSCRIBED 말고는 모두 "잠시 후 다시 시도하세요"를 받았고 업스트림 `hints`와 `oc_source`는 버려졌음. 이제 재시도 안내는 TIMEOUT과 UPSTREAM_ERROR에만 붙음. API_NOT_SUBSCRIBED와 `may_be_not_subscribed`인 UPSTREAM_HTML_ERROR는 신청 안내를 받음(뒤의 것은 업스트림 hints와 그 표시도 유지). 나머지 코드(OC_AUTH_FAILED: 서버 IP 등록, OC 확인)는 클라이언트의 hints와 `oc_source`를 그대로 넘김. 오류 코드와 `failed_side`는 그대로. 2026-12-16 잘못된 OC로 실측: 예전 "재시도" 안내, 지금 IP/OC 안내와 `oc_source: "server"`.
 
 #### `law_constitutional_check`: 다른 법령 사건명의 후보(이슈 #110), 귀속 규칙 후속(이슈 #115)
 - #110, false clean: 구문 검색 행 중 사건명에 질의 법령이 있는 행만 읽었음. 2024헌바22(2026-03-26)는 사건명이 "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원"이지만 주문 1항이 집회 및 시위에 관한 법률 제22조 제2항 헌법불합치여서 `law_constitutional_check(집회 및 시위에 관한 법률, 22)`가 `no_adverse_decision_in_searched_set`이었음. 이제 따옴표 구문 목록의 나머지 행(사건명에 법령명이 없거나 다른 법령만 있는 행)을 세 번째 후보 단계로 두고, 기존 두 단계 다음에 `max_scan` 안에서 읽으며, 주문이나 심판대상조문에 조문이 있을 때만 남김. 어느 단계든 읽지 못한 후보가 있으면 `incomplete_search`이고, statement에 "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건"을 씀.

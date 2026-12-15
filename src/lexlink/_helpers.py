@@ -1211,6 +1211,7 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
     ``slim_finish``: what the tool adds to the result afterwards (law: the #64 article fields), so a
     law page is fitted to the SLIM limit in its final shape."""
     from . import sizing
+    from .search_budget import search_max_chars
     paging = offset is not None or max_chars is not None
     is_json = response_type == "JSON"
     raw = response.get("raw_content", "")
@@ -1238,14 +1239,29 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
                 return response
             return sizing.brief_law(response, offset, max_chars, with_article=True,
                                     toc_source_raw=whole.get("raw_content"), finish=slim_finish)
-        return sizing.brief_law(response, offset, max_chars, finish=slim_finish)
+        return sizing.brief_law(response, offset, max_chars, finish=slim_finish, fit_chars=search_max_chars(),
+                                final=_toc_final(target, slim_finish, sections, offset, max_chars))
     if paging:
         return sizing.page_law(response, offset, max_chars, finish=slim_finish)
     if sections is None and not has_jo:
         chars = sizing.law_article_chars(raw)
         if chars is not None and chars > sizing.AUTO_BRIEF_THRESHOLD:
-            return sizing.brief_law(response, offset, max_chars, finish=slim_finish)
+            # #119: the TOC view keeps within the search soft limit (22K); a shortened page says so
+            return sizing.brief_law(response, offset, max_chars, finish=slim_finish,
+                                    fit_chars=search_max_chars(), auto=True,
+                                    final=_toc_final(target, slim_finish, sections, offset, max_chars))
     return response
+
+
+def _toc_final(target: str, slim_finish, sections, offset, max_chars):
+    """The law TOC answer as the tool sends it (#119 size fit): the tool's own additions (``slim_finish``)
+    and the statement the registration wrapper prepends from the same size arguments."""
+    from .statements import add_statement
+    args = {"sections": sections, "offset": offset, "max_chars": max_chars}
+
+    def final(res: dict) -> dict:
+        return add_statement(f"{target}_service", slim_finish(res) if slim_finish else res, args)
+    return final
 
 
 # ============================================================
