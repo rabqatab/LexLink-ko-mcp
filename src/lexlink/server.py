@@ -6553,8 +6553,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         come back with the amount per 차수 (fine_schedule); a table that cannot be read with certainty is not
         guessed (link + "확인 필요"). 제14조 is not 제14조의2; "제A조부터 제B조까지" ranges count; 「other law」
         quotes are ignored. prosecution_conditions (never in penalties): 반의사불벌·친고(고소)·고발 필요 clauses
-        that name the article or one of its penal clauses ("제111조의 죄", "제1항의 죄", "이 장의 죄"), with
-        kind, named_in main|proviso and the 단서.
+        naming the article or its penal clauses ("제111조의 죄", "제41조제1항, 제2항제1호", "이 장의 죄"), with
+        kind, applies (false when a 단서 excepts it), exceptions and the 단서.
 
         Limits: only this law's own penal provisions; other laws, the 시행규칙 and 형법 are not checked, and
         "nothing found" is never "no penalty". fine_schedule rows carry source_lines (verbatim 별표 lines, capped;
@@ -6572,8 +6572,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             statement, status, law {law_name, law_id, mst, effective_date}, article, penalties [{article,
             article_title, paragraph, item, penalty_kinds [{kind, max_text, max_value, unit}], is_fine,
             reference, clause_text, clause_header?, joint_liability? {present, articles, covers, note}}],
-            prosecution_conditions? [{article, paragraph, kind, names_article, matched_via, named_in, applies_to?,
-            clause_text, proviso?}], fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines, source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
+            prosecution_conditions? [{article, paragraph, kind, applies, matched_via, applies_to?, article_scope?,
+            exceptions?, clause_text, proviso?}], fine_schedule [{label, violation, basis, amounts {차수: 금액}, sub_rows?, source_lines, source_lines_truncated}], fine_schedule_source {decree, mst, byeolpyo, title, pdf_url, parsed,
             amount_unit, columns, header_lines}, source_url, warnings
 
         Examples:
@@ -6743,19 +6743,39 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         tail_ind = (f" 그 밖에 괄호 안(준용·설명·제외)에서만 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
         _COND_LABEL = {"반의사불벌": "반의사불벌", "친고": "친고(고소 필요)", "고발필요": "고발 필요", "other": "기타 소추 조건"}
 
+        def _obj(t: str) -> str:      # 을/를 after a label
+            ch = t[-1] if t else "다"
+            return t + ("을" if "가" <= ch <= "힣" and (ord(ch) - 0xAC00) % 28 else "를")
+
         def _cond_brief(c: dict) -> str:
+            xs = c.get("exceptions") or []
+            full = list(dict.fromkeys(x["reference"] for x in xs if x["type"] == "full"))
             notes = []
-            if c["named_in"] == "proviso" and not c.get("condition_in_proviso"):
-                notes.append("단서에서 언급: 예외일 수 있음")
-            elif c.get("proviso") and not c.get("condition_in_proviso"):
-                notes.append("단서 있음")
-            if c["matched_via"] != "article":
-                notes.append(f"{'·'.join(c.get('applies_to') or [])}에 대해")
-            if c.get("role_confidence") or c["reference_role"] != "direct":
-                notes.append("확인 필요")
+            if not c["applies"]:
+                notes.append("적용되지 않음: " + (f"단서가 {_obj('·'.join(full))} 제외" if full
+                                                  else "조건 본문이 아니라 예외(단서·제외 괄호)에서만 언급"))
+            else:
+                if c.get("article_scope"):
+                    notes.append("·".join(c["article_scope"]) + " 위반에 한함")
+                if c["matched_via"] != "article" and c.get("applies_to"):
+                    at = c["applies_to"]
+                    notes.append("·".join(at[:3]) + (f" 외 {len(at) - 3}건" if len(at) > 3 else "") + "에 대해")
+                if c.get("excepted"):
+                    ex = "·".join(c["excepted"])
+                    notes.append(ex + ("은" if "가" <= ex[-1] <= "힣" and (ord(ex[-1]) - 0xAC00) % 28 else "는") + " 단서로 제외")
+                if any(x["type"] == "conditional" for x in xs):
+                    notes.append("단서·괄호에 따라 일정한 경우 적용 제외")
+                if c.get("nested_in_proviso"):
+                    notes.append("단서 안의 조건")
+                if c["matched_via"] == "law_wide":
+                    notes.append("법 전체에 대한 조건으로 보임")
+                if c.get("role_confidence") or c["reference_role"] != "direct":
+                    notes.append("확인 필요")
             return (c["article"] + (c["paragraph"] or "") + (c["item"] or "") + "(" + _COND_LABEL.get(c["kind"], c["kind"])
                     + ("; " + ", ".join(notes) if notes else "") + ")")
 
+        if not conditions and any(not p["is_fine"] for p in penalties):
+            warnings.append("prosecution_conditions 없음이 처벌 조건(반의사불벌·친고·고발) 없음은 아닙니다(같은 법 벌칙·고발·고소 조문만 봄).")
         tail_cond = (f" 처벌 조건 조항 {len(conditions)}건(prosecution_conditions): " + ", ".join(_cond_brief(c) for c in conditions[:3])
                      + (f" 외 {len(conditions) - 3}건" if len(conditions) > 3 else "") + "." if conditions else "")
         def _brief(ps):
@@ -6816,78 +6836,92 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 st = st.replace(head, head + (f", 응답에는 {cond_shown}건" if cond_shown else ", 응답 크기 때문에 생략"), 1)
             return st
 
-        def _bare() -> dict:      # the answer without 별표 lines (they are budgeted last)
-            def _strip(o):
-                return {k: v for k, v in o.items() if k not in ("source_lines", "header_lines")}
-            fs = out.get("fine_schedule_source")
-            ws = warnings + _cut_warnings()      # the cut warnings are counted while the cuts are made
-            return {**out, "statement": _stmt(), **({"warnings": ws} if ws else {}),
-                    "fine_schedule": [_strip(r) for r in out["fine_schedule"]],
+        def _bare(o: Optional[dict] = None) -> dict:      # the answer without 별표 lines (they are budgeted last)
+            o = out if o is None else o
+            def _strip(x):
+                return {k: v for k, v in x.items() if k not in ("source_lines", "header_lines")}
+            fs = o.get("fine_schedule_source")
+            return {**o, "statement": _stmt(), "fine_schedule": [_strip(r) for r in o["fine_schedule"]],
                     **({"fine_schedule_source": [_strip(x) for x in fs] if isinstance(fs, list) else _strip(fs)} if fs else {})}
 
         n_rows = len(out["fine_schedule"])
-        cut_rows = cut_clause = cut_ind = cut_cond_text = cut_cond = 0
+        cuts = {"rows": 0, "clause": 0, "ind": 0, "cond_text": 0, "cond": 0}
 
         def _cut_warnings() -> list:
             ws = []
-            if cut_rows:
-                ws.append(f"응답 크기 때문에 직접 가리키지 않는 fine_schedule 행 {cut_rows}건을 뺐습니다(전체 {out.get('fine_schedule_total', n_rows)}행). 별표를 직접 확인하세요.")
-            if cut_clause:
-                ws.append(f"응답 크기 때문에 indirect_penalties {cut_clause}건의 clause_text를 뺐습니다(clause_text_omitted). 법 본문에서 확인하세요.")
-            if cut_ind:
-                ws.append(f"응답 크기 때문에 indirect_penalties {cut_ind}건을 뺐습니다(indirect_penalties_total은 전체 건수). 법 본문에서 확인하세요.")
-            if cut_cond_text:
-                ws.append(f"응답 크기 때문에 prosecution_conditions {cut_cond_text}건의 clause_text를 뺐습니다(clause_text_omitted). 법 본문에서 확인하세요.")
-            if cut_cond:
-                ws.append(f"응답 크기 때문에 prosecution_conditions {cut_cond}건을 뺐습니다(prosecution_conditions_total은 전체 건수). 법 본문에서 확인하세요.")
+            if cuts["rows"]:
+                ws.append(f"응답 크기 때문에 직접 가리키지 않는 fine_schedule 행 {cuts['rows']}건을 뺐습니다(전체 {out.get('fine_schedule_total', n_rows)}행). 별표를 직접 확인하세요.")
+            if cuts["clause"]:
+                ws.append(f"응답 크기 때문에 indirect_penalties {cuts['clause']}건의 clause_text를 뺐습니다(clause_text_omitted). 법 본문에서 확인하세요.")
+            if cuts["ind"]:
+                ws.append(f"응답 크기 때문에 indirect_penalties {cuts['ind']}건을 뺐습니다(indirect_penalties_total은 전체 건수). 법 본문에서 확인하세요.")
+            if cuts["cond_text"]:
+                ws.append(f"응답 크기 때문에 prosecution_conditions {cuts['cond_text']}건의 clause_text를 뺐습니다(clause_text_omitted). 법 본문에서 확인하세요.")
+            if cuts["cond"]:
+                ws.append(f"응답 크기 때문에 prosecution_conditions {cuts['cond']}건을 뺐습니다(prosecution_conditions_total은 전체 건수). 법 본문에서 확인하세요.")
             return ws
 
         def _reserve() -> int:      # the keys a row/source keeps even when its lines are cut to nothing
             return 90 * sum("source_lines" in r for r in out["fine_schedule"]) + 60 * sum("header_lines" in x for x in srcs)
 
-        while _pretty(_bare()) + _reserve() > PENALTIES_TARGET_CHARS:
+        def _cut_one() -> bool:
             ind = out.get("indirect_penalties") or []
+            conds = out.get("prosecution_conditions") or []
             if any(r["reference_role"] != "direct" for r in out["fine_schedule"]):
                 i = max(i for i, r in enumerate(out["fine_schedule"]) if r["reference_role"] != "direct")
                 out["fine_schedule"].pop(i)
                 out.setdefault("fine_schedule_total", n_rows)
-                cut_rows += 1
+                cuts["rows"] += 1
             elif any(h.get("clause_text") for h in ind):
                 h = [h for h in ind if h.get("clause_text")][-1]
                 h["clause_text"] = ""
                 h["clause_text_omitted"] = True
-                cut_clause += 1
+                cuts["clause"] += 1
             elif ind:
                 ind.pop()
-                cut_ind += 1
-            elif any(c.get("clause_text") for c in out.get("prosecution_conditions") or []):
-                c = [c for c in out["prosecution_conditions"] if c.get("clause_text")][-1]
-                c["clause_text"] = ""          # the 단서 and kind stay; the clause is in the law body
+                cuts["ind"] += 1
+            elif any(c.get("clause_text") for c in conds):
+                c = [c for c in conds if c.get("clause_text")][-1]
+                c["clause_text"] = ""          # kind, exceptions and 단서 stay; the clause is in the law body
                 c["clause_text_omitted"] = True
-                cut_cond_text += 1
-            elif out.get("prosecution_conditions"):
-                out["prosecution_conditions"].pop()
+                cuts["cond_text"] += 1
+            elif conds:
+                conds.pop()
                 out["prosecution_conditions_total"] = len(conditions)
-                cut_cond += 1
+                cuts["cond"] += 1
             else:
+                return False
+            return True
+
+        def _final() -> dict:
+            # key order: what a size-cut tail would lose goes last (the big fine_schedule), the unit/columns/PDF link
+            # (fine_schedule_source) and warnings come early.
+            o = dict(out)
+            ws = warnings + _cut_warnings()
+            if ws:
+                o["warnings"] = ws
+            if "prosecution_conditions" in o and not o["prosecution_conditions"]:
+                del o["prosecution_conditions"]
+            first = ["status", "law", "article", "fine_schedule_source", "warnings"]
+            rest = [k for k in o if k not in first and k != "fine_schedule"]
+            fin = {"statement": _stmt(), **{k: o[k] for k in first if k in o},
+                   **{k: o[k] for k in rest}, "fine_schedule": o["fine_schedule"]}
+            if any(r.get("source_lines") is not None for r in fin["fine_schedule"]) or any("header_lines" in x for x in srcs):
+                ap.limit_source_lines(fin["fine_schedule"], [x for x in srcs if "header_lines" in x],
+                                      total=max(0, PENALTIES_TARGET_CHARS - _pretty(_bare(fin)) - _reserve()),
+                                      overhead=12)
+            return fin
+
+        # the answer is held to about PENALTIES_TARGET_CHARS of pretty JSON (#104): tail first, 간접 fine_schedule rows,
+        # clause_text of 간접 penalties, 간접 penalties, then clause_text of prosecution_conditions and conditions (#109).
+        # Direct rows, statement, unit and warnings are never cut.
+        while _pretty(_bare()) + _reserve() > PENALTIES_TARGET_CHARS:
+            if not _cut_one():
                 break
-        warnings.extend(_cut_warnings())
-        cut_rows = cut_clause = cut_ind = cut_cond_text = cut_cond = 0     # now in warnings; _bare() must not add them twice
-        if "prosecution_conditions" in out and not out["prosecution_conditions"]:
-            del out["prosecution_conditions"]
-        if warnings:
-            out["warnings"] = warnings
-        # key order: what a size-cut tail would lose goes last (the big fine_schedule), the unit/columns/PDF link
-        # (fine_schedule_source) and warnings come early. Same keys as before, only their order changes.
-        first = ["status", "law", "article", "fine_schedule_source", "warnings"]
-        rest = [k for k in out if k not in first and k != "fine_schedule"]
-        out = {"statement": _stmt(), **{k: out[k] for k in first if k in out},
-               **{k: out[k] for k in rest}, "fine_schedule": out["fine_schedule"]}
-        if any(r.get("source_lines") is not None for r in out["fine_schedule"]) or any("header_lines" in x for x in srcs):
-            ap.limit_source_lines(out["fine_schedule"], [x for x in srcs if "header_lines" in x],
-                                  total=max(0, PENALTIES_TARGET_CHARS - _pretty(_bare()) - _reserve()),
-                                  overhead=12)
-        return out
+        fin = _final()
+        while _pretty(fin) > PENALTIES_TARGET_CHARS and _cut_one():    # the cut warnings themselves can tip it over
+            fin = _final()
+        return fin
 
     # ==================== PHASE 9: CHAIN TOOLS & UTILITIES ====================
 

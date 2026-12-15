@@ -441,16 +441,18 @@ def _item_label(raw: Any) -> Optional[str]:
     return (f"제{m.group(1)}호" + (f"의{m.group(2)}" if m.group(2) else "")) if m else None
 
 
-def penal_articles(data: dict) -> list[dict]:
+def penal_articles(data: dict, extra_title_re: Optional["re.Pattern"] = None) -> list[dict]:
     """The articles that may carry a 벌칙/과태료 provision, in body order:
     [{number, branch, label, title, scope, units, text}]. ``scope`` is "chapter" (inside a 편/장/절/관
-    whose title contains 벌칙) or "title" (outside one, but titled 벌칙/과태료/양벌...). A clause in ``units`` is
+    whose title contains 벌칙) or "title" (outside one, but titled 벌칙/과태료/양벌...) or, only with ``extra_title_re``,
+    "condition_title" (an article outside both whose title matches it, e.g. "고발"). A clause in ``units`` is
     {paragraph, item, text, header, article_header}: ``text`` the clause itself, ``header`` the 항 text above an 호
     (None for a 항), ``article_header`` the article's own line after "제N조(제목)"."""
     law = data.get("법령") if isinstance(data.get("법령"), dict) else data
     root = law.get("조문") if isinstance(law, dict) and isinstance(law.get("조문"), dict) else None
     units = (find_article_units(root) if root else []) or find_article_units(data)
     titles: dict[int, str] = {}
+    heads: dict[int, str] = {}      # the headings with their numbers ("제11장"), to tell two 벌칙 chapters apart
     out = []
     for u in units:
         if not isinstance(u, dict):
@@ -463,6 +465,8 @@ def penal_articles(data: dict) -> list[dict]:
                 lvl = _LEVEL[m.group(2)]
                 titles = {k: v for k, v in titles.items() if k < lvl}
                 titles[lvl] = m.group(3).strip() or body
+                heads = {k: v for k, v in heads.items() if k < lvl}
+                heads[lvl] = f"제{m.group(1)}{m.group(2)}"
             continue
         if kind != "조문":
             continue
@@ -472,10 +476,12 @@ def penal_articles(data: dict) -> list[dict]:
         title = _text(u.get("조문제목")) or (re.match(r"^제\d+조(?:의\d+)?\s*\(([^)]*)\)", body) or [None, ""])[1]
         in_chapter = any("벌칙" in t for t in titles.values())
         by_title = bool(re.search(r"벌칙|과태료|양벌|벌금|과료", title))
-        if not (in_chapter or by_title):
+        extra = bool(extra_title_re and extra_title_re.search(title))
+        if not (in_chapter or by_title or extra):
             continue
         out.append({"number": n, "branch": b, "label": article_label(n, b), "title": title,
-                    "scope": "chapter" if in_chapter else "title",
+                    "scope": "chapter" if in_chapter else "title" if by_title else "condition_title",
+                    "headings": dict(heads),
                     "units": _clauses(u, body), "text": _article_text(u)})
     return out
 
@@ -637,7 +643,9 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
     chapter_found = any(a["scope"] == "chapter" for a in arts)
     if not chapter_found:
         warnings.append("제목에 '벌칙'이 든 장·절을 찾지 못해 제목에 벌칙·과태료 등이 든 조문만 살폈습니다.")
-    conditions = find_prosecution_conditions(arts, article, branch,
+    # conditions: the 벌칙 provisions plus articles titled 고발/고소/공소 elsewhere in the law (same body, no call)
+    cond_arts = arts + [a for a in penal_articles(data, COND_TITLE_RE) if a["scope"] == "condition_title"]
+    conditions = find_prosecution_conditions(cond_arts, article, branch,
                                              [h for h in penalties if h["reference_role"] == "direct"])
     return {"penalties": penalties, "prosecution_conditions": conditions, "scanned": [a["label"] for a in arts],
             "chapter_found": chapter_found, "warnings": warnings}
@@ -655,15 +663,21 @@ _COND_KINDS = (
     ("other", re.compile(r"공소를\s*제기할\s*수\s*없|공소를\s*제기하지\s*못")),
 )
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
-# "이 장의 죄", "이 법에 규정된 죄": a condition worded for the whole 벌칙 chapter or law
-_WIDE_RE = re.compile(r"이\s*(?:장|절)(?:에\s*규정된|에서\s*규정한|의)\s*죄|이\s*법(?:에\s*규정된|에서\s*규정한|에\s*따른|의)\s*죄")
-# a 항/호 of the same article ("제1항의 죄", "제1호 및 제2호의 경우"): a list of such tokens followed by 의 죄/경우
-_REL_RE = re.compile(r"제(\d+)항(?:의(\d+))?(?:제(\d+)호(?:의(\d+))?)?|제(\d+)호(?:의(\d+))?")
-_REL_TAIL_RE = re.compile(r"(?:\s*(?:부터|내지)\s*제\d+[항호](?:의\d+)?(?:\s*까지)?)?"
-                          r"(?:\s*(?:,|ㆍ|·|및|또는|와|과)\s*제\d+[항호](?:의\d+)?)*\s*"
-                          r"(?:의|에\s*(?:따른|규정된|해당하는))\s*(?:죄|경우|행위)")
-_REL_RANGE_RE = re.compile(r"\s*(?:부터|내지)\s*제(\d+)([항호])(?:의(\d+))?")
+# "이 장의 죄", "이 법에 규정된 죄", "이 법에 따른 범칙행위": a condition worded for the whole 벌칙 chapter or law
+_WIDE_RE = re.compile(r"이\s*(?:장|절)(?:에\s*규정된|에서\s*규정한|의)\s*죄|"
+                      r"이\s*법(?:에\s*규정된|에서\s*규정한|에\s*따른|의)\s*(?:죄|범칙행위)")
+# articles outside the 벌칙 chapter that are read for conditions only (하도급법 제32조 "고발", 관세법 제284조 ...)
+COND_TITLE_RE = re.compile(r"고발|고소|공소|친고|반의사")
 COND_TEXT_MAX = 600
+EXC_TEXT_MAX = 300
+
+_LTOKEN_RE = re.compile(r"제(\d+)(조|항|호|목)(?:의(\d+))?")
+_LRANGE_GAP_RE = re.compile(r"\s*(?:부터|내지|~)\s*")
+_LLIST_GAP_RE = re.compile(r"\s*(?:까지)?\s*(?:,|ㆍ|·|및|또는|와|과|이나|나)\s*")
+# a list without an article ("제1항의 죄", "제1호 및 제2호의 경우") is a reference only when it is followed by 의 죄/경우
+_LREL_TAIL_RE = re.compile(r"\s*(?:까지)?\s*(?:의|에\s*(?:따른|규정된|해당하는))\s*(?:죄|경우|행위|미수범)")
+_REF_LEVEL = {"조": 0, "항": 1, "호": 2}
+_UNIT = ("조", "항", "호")
 
 
 def condition_kind(text: Any) -> Optional[str]:
@@ -681,76 +695,139 @@ def _num(label: Optional[str], unit: str) -> Optional[tuple]:
     return (int(m.group(1)), int(m.group(2) or 0)) if m else None
 
 
-def _ref_quals(ref: str) -> tuple[Optional[tuple], Optional[tuple]]:
-    """(항, 호) qualifiers of a single reference "제107조제1항제2호" as (no, branch) tuples."""
-    m = re.match(r"제\d+조(?:의\d+)?\s*(?:제(\d+)항(?:의(\d+))?)?\s*(?:제(\d+)호(?:의(\d+))?)?", ref)
-    if not m:
-        return None, None
-    para = (int(m.group(1)), int(m.group(2) or 0)) if m.group(1) else None
-    item = (int(m.group(3)), int(m.group(4) or 0)) if m.group(3) else None
-    return para, item
+def parse_ref_list(masked: str) -> list[dict]:
+    """The references of a (masked) clause with list carry-over: in "제41조제1항, 제2항제1호ㆍ제2호 및 제3항" every 항
+    and 호 belongs to 제41조 and "제1호ㆍ제2호" to its 제2항; "제137조제1항제1호부터 제4호까지, 제6호" is 제137조제1항
+    제1호~제4호 and 제6호; "제3호의2부터 제3호의7까지" includes the 가지 numbers between. Each reference is
+    {조, 항, 호: (lo, hi) or None, start, end, group, group_start, other_law}; 조 None is a reference into the same article
+    ("제1항의 죄"), kept only when the list is followed by 의 죄/경우. A list ends at any other wording."""
+    refs: list[dict] = []
+    cur: Optional[dict] = None
+    prev_end: Optional[int] = None
+    gid = -1
+    for m in _LTOKEN_RE.finditer(masked):
+        unit = m.group(2)
+        gap = masked[prev_end:m.start()] if prev_end is not None else None
+        if unit == "목":       # a 목 narrows below the 호: coverage is kept at the 호
+            if cur is not None and gap == "":
+                cur["end"] = prev_end = m.end()
+            continue
+        val = (int(m.group(1)), int(m.group(3) or 0))
+        lvl = _REF_LEVEL[unit]
+        if cur is not None and gap == "" and lvl > cur["_last"]:
+            cur[unit] = (val, val)
+            cur["_last"] = lvl
+            cur["end"] = prev_end = m.end()
+            continue
+        if cur is not None and gap is not None and _LRANGE_GAP_RE.fullmatch(gap) and lvl <= cur["_last"] and cur[unit]:
+            lo = cur[unit][0]
+            cur[unit] = (lo, max(lo, val))
+            for u in _UNIT[lvl + 1:]:
+                cur[u] = None
+            cur["_last"] = lvl
+            cur["end"] = prev_end = m.end()
+            continue
+        if cur is not None and gap is not None and _LLIST_GAP_RE.fullmatch(gap) and (lvl == 0 or cur["조"] is not None or cur["_rel"]):
+            new = {"조": cur["조"] if lvl > 0 else (val, val), "항": cur["항"] if lvl > 1 else None, "호": None,
+                   "_rel": cur["_rel"] if lvl > 0 else False, "group": cur["group"], "group_start": cur["group_start"],
+                   "other_law": cur["other_law"] if lvl > 0 else bool(_OTHER_LAW_PREFIX_RE.search(masked[max(0, m.start() - 12):m.start()]))}
+            if lvl > 0:
+                new[unit] = (val, val)
+        else:
+            gid += 1
+            new = {"조": (val, val) if lvl == 0 else None, "항": (val, val) if lvl == 1 else None,
+                   "호": (val, val) if lvl == 2 else None, "_rel": lvl > 0, "group": gid, "group_start": m.start(),
+                   "other_law": bool(_OTHER_LAW_PREFIX_RE.search(masked[max(0, m.start() - 12):m.start()]))}
+        new.update(start=m.start(), end=m.end(), _last=lvl)
+        refs.append(new)
+        cur = new
+        prev_end = m.end()
+    ends: dict = {}
+    for r in refs:
+        ends[r["group"]] = max(ends.get(r["group"], 0), r["end"])
+    out = []
+    for r in refs:
+        if r["_rel"] and not _LREL_TAIL_RE.match(masked, ends[r["group"]]):
+            continue
+        r["group_end"] = ends[r["group"]]
+        out.append({k: v for k, v in r.items() if not k.startswith("_")})
+    return out
 
 
-def _covers(hit: dict, para: Optional[tuple], item: Optional[tuple]) -> bool:
-    """Whether a 항/호 qualifier covers the penal clause ``hit``: no qualifier covers the whole article; a 항 must be
-    the hit's 항; a 호 must be the hit's 호 (a hit on a whole 항 is not covered by one of its 호 alone)."""
-    hp, hi = _num(hit["paragraph"], "항"), _num(hit["item"], "호")
-    if para is not None and para != hp:
+def _ref_label(ref: dict, own: str = "") -> str:
+    def one(rng: tuple, unit: str) -> str:
+        def s(t: tuple) -> str:
+            return f"제{t[0]}{unit}" + (f"의{t[1]}" if t[1] else "")
+        return s(rng[0]) if rng[0] == rng[1] else f"{s(rng[0])}부터 {s(rng[1])}까지"
+    return ((one(ref["조"], "조") if ref["조"] else own) + (one(ref["항"], "항") if ref["항"] else "")
+            + (one(ref["호"], "호") if ref["호"] else ""))
+
+
+def _covers_article(ref: dict, article: int, branch: int) -> bool:
+    return ref["조"] is not None and not ref["other_law"] and ref["조"][0] <= (article, branch) <= ref["조"][1]
+
+
+def _covers_hit(ref: dict, key: tuple, own: tuple, own_para: Optional[tuple]) -> bool:
+    """Whether a reference covers the penal clause ``key`` = (조, 항, 호). A reference without 항 covers every 항 (and one
+    without 호 every 호); one with a 항 or 호 covers only those. A bare "제1호" in a 항 is that 항's 호."""
+    if ref["other_law"]:
         return False
-    if item is not None and item != hi:
+    art, para, item = key
+    if ref["조"] is None:
+        if art != own:
+            return False
+    elif not (ref["조"][0] <= art <= ref["조"][1]):
+        return False
+    rp = ref["항"]
+    if rp is None and ref["조"] is None and ref["호"] is not None and own_para is not None:
+        rp = (own_para, own_para)
+    if rp is not None and (para is None or not rp[0] <= para <= rp[1]):
+        return False
+    ri = ref["호"]
+    if ri is not None and (item is None or not ri[0] <= item <= ri[1]):
         return False
     return True
 
 
-def _penal_refs(masked: str, cond_art: dict, cond_para: Optional[str], hits: list[dict]) -> list[tuple[dict, str, int]]:
-    """[(hit, reference, position)] for the penal clauses of ``hits`` that the condition text names: "제111조의 죄"
-    (any article), or "제1항의 죄" / "제1호 및 제2호의 경우" inside the hit's own article."""
-    out = []
-    spans = []
-    for r in _iter_refs(masked):
-        spans.append((r["start"], r["end"]))
-        if r["other_law"]:
-            continue
-        for h in hits:
-            key = (h["_number"], h["_branch"])
-            if not (r["lo"] <= key <= r["hi"]):
-                continue
-            para, item = _ref_quals(r["ref"]) if r["lo"] == r["hi"] else (None, None)
-            if _covers(h, para, item):
-                out.append((h, re.sub(r"\s+", " ", r["ref"]).strip(), r["start"]))
-    blanked = list(masked)
-    for a, b in spans:
-        blanked[a:b] = " " * (b - a)
-    blanked = "".join(blanked)
-    same = [h for h in hits if (h["_number"], h["_branch"]) == (cond_art["number"], cond_art["branch"])]
-    if not same:
-        return out
-    for m in _REL_RE.finditer(blanked):
-        if m.start() >= 1 and blanked[m.start() - 1] in "조항":
-            continue
-        tail = _REL_TAIL_RE.match(blanked, m.end())
-        if not tail:
-            continue
-        rng = _REL_RANGE_RE.match(blanked, m.end())
-        if m.group(1):
-            p_lo = (int(m.group(1)), int(m.group(2) or 0))
-            it = (int(m.group(3)), int(m.group(4) or 0)) if m.group(3) else None
-            p_hi = p_lo
-            if rng and rng.group(2) == "항" and it is None:
-                p_hi = (int(rng.group(1)), int(rng.group(3) or 0))
-            for h in same:
-                hp = _num(h["paragraph"], "항")
-                if hp is not None and p_lo <= hp <= p_hi and (it is None or it == _num(h["item"], "호")):
-                    out.append((h, m.group(0), m.start()))
-        else:
-            i_lo = (int(m.group(5)), int(m.group(6) or 0))
-            i_hi = (int(rng.group(1)), int(rng.group(3) or 0)) if rng and rng.group(2) == "호" else i_lo
-            for h in same:
-                hi_ = _num(h["item"], "호")
-                # "제1호의 죄" belongs to the 항 the condition sits in (or to the article line when neither has a 항)
-                if hi_ is not None and i_lo <= hi_ <= i_hi and h["paragraph"] == cond_para:
-                    out.append((h, m.group(0), m.start()))
-    return out
+def _exception_type(masked: str, ref: dict) -> str:
+    """"full" when the 단서 (or the "(… 제외한다)" parenthesis) names the reference list with nothing in front of it
+    ("2. 제136조제3항제2호 …의 경우", "다만, 제36조를 위반한 경우에는 그러하지 아니하다"); "conditional" when it is
+    qualified ("영리를 목적으로 …", "명단 공개된 체불사업주가 …")."""
+    gs = ref["group_start"]
+    i, depth, seg = gs - 1, 0, 0
+    while i >= 0:
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                seg = i + 1
+                break
+            depth -= 1
+        elif ch == "\n" and depth == 0:
+            seg = i + 1
+            break
+        i -= 1
+    prefix = re.sub(r"^\s*(?:다만\s*[,，]?)?\s*(?:\d+(?:의\d+)?\.)?\s*", "", masked[seg:gs])
+    return "full" if not prefix.strip() else "conditional"
+
+
+def _paren_spans(masked: str) -> list[tuple[int, int]]:
+    spans, stack = [], []
+    for i, ch in enumerate(masked):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            spans.append((stack.pop(), i + 1))
+    return spans
+
+
+def _line(raw: str, masked: str, pos: int) -> str:
+    """The raw line (a 단서 or one of its 호) holding masked position ``pos`` (masking keeps the line breaks)."""
+    lines = raw.split("\n")
+    idx = min(masked.count("\n", 0, pos), len(lines) - 1)
+    t = lines[idx].strip()
+    return t if len(t) <= EXC_TEXT_MAX else t[:EXC_TEXT_MAX] + "…"
 
 
 def _split_proviso(text: str) -> tuple[str, str]:
@@ -759,114 +836,208 @@ def _split_proviso(text: str) -> tuple[str, str]:
     return (text[:m.start()], text[m.start():]) if m else (text, "")
 
 
+def _hit_key(h: dict) -> tuple:
+    m = re.match(r"제(\d+)조(?:의(\d+))?", h["article"])
+    art = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+    return art, _num(h["paragraph"], "항"), _num(h["item"], "호")
+
+
+def _hit_label(h: dict) -> str:
+    return h["article"] + (h["paragraph"] or "") + (h["item"] or "")
+
+
 def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hits: list[dict]) -> list[dict]:
-    """The clauses of the law's 벌칙 provisions that limit prosecution (반의사불벌, 친고 = 고소가 있어야, 고발이 있어야, …)
-    and concern the article: one that names 제``article``조 itself (by the same reference rules as the penalties,
-    roles and confidence included), one that names a penal clause in ``hits`` (the direct penalties: "제111조의 죄",
-    "제1항의 죄" / "제1호의 경우" in the same article) or one worded for the whole chapter/law ("이 장의 죄") while a
-    direct penalty sits in that chapter. A clause that names only other articles is not attached. ``named_in`` says
-    whether the match is in the clause's main sentence or in its 단서 ("다만, …": often an exception to the condition).
-    Never mixed into the penalties."""
-    for h in hits:
-        m = re.match(r"제(\d+)조(?:의(\d+))?", h["article"])
-        h["_number"], h["_branch"] = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+    """The clauses that limit prosecution (반의사불벌, 친고 = 고소가 있어야, 고발이 있어야, …) of the law's 벌칙 provisions
+    and of articles titled 고발/고소/공소 (``arts``), for the article. ``hits`` are the direct penalties; 과태료 clauses
+    are not prosecuted and are left out.
+
+    A clause attaches when its condition wording names 제``article``조 (same reference rules, roles and confidence as
+    the penalties; ``article_scope`` when it names only some 항/호 of it), names one of the penal clauses ("제111조의 죄",
+    "제41조제1항, 제2항제1호ㆍ제2호 및 제3항의 죄" with list carry-over, "제1항의 죄" in the same article), says "이 장의 죄"
+    while the penal clause is in that 벌칙 chapter, or (an article titled 고발/고소 that names no article) speaks for the
+    whole law (``law_wide``, low confidence). Its 단서 or a "(… 제외한다)" parenthesis that names the same article or penal
+    clause is an exception: ``full`` (nothing else in front: the condition does not apply, ``applies`` false) or
+    ``conditional`` (only for some cases). A condition written inside the 단서 ("(제124조제1항제3호의 경우에는 피해자의
+    명시적 의사에 반하여 처벌하지 못한다)") is its own entry (``nested_in_proviso``). Never mixed into the penalties."""
+    hits = [h for h in hits if not h.get("is_fine")]
+    keys = [(h, _hit_key(h)) for h in hits]
+    headings = {a["label"]: a.get("headings") or {} for a in arts}
+
+    def same_part(h: dict, art: dict, level: int) -> bool:     # "이 장": the same 편·장 (절 for "이 절")
+        a, b = headings.get(h["article"], {}), art.get("headings") or {}
+        return h["scope"] == "chapter" and art["scope"] == "chapter" and \
+            {k: v for k, v in a.items() if k <= level} == {k: v for k, v in b.items() if k <= level}
     out: list[dict] = []
     seen = set()
-    try:
-        for art in arts:
-            if "양벌" in art["title"] or (art["number"], art["branch"]) == (article, branch):
+    for art in arts:
+        if "양벌" in art["title"] or (art["number"], art["branch"]) == (article, branch):
+            continue
+        own = (art["number"], art["branch"])
+        for cl in art["units"]:
+            if cl.get("is_item"):
                 continue
-            for cl in art["units"]:
-                if cl.get("is_item"):
-                    continue
-                head = cl["text"]
-                main, proviso = _split_proviso(head)
-                # the 호 under a clause that is itself a sanction are the offences, not part of the condition
-                items = [] if parse_penalty_kinds(head) else [
-                    it["text"] for it in art["units"]
-                    if it.get("is_item") and it["paragraph"] == cl["paragraph"] and it.get("header") == head]
-                if items:
-                    block = "\n" + "\n".join(items)
-                    if proviso and "각 호" in proviso:
-                        proviso += block       # "다만, 다음 각 호의 경우에는 그러하지 아니하다": the 호 are the exceptions
-                    else:
-                        main += block
-                kind = condition_kind(main)
-                in_proviso = False
-                if not kind:
-                    kind = condition_kind(proviso)
-                    in_proviso = bool(kind)
+            head = cl["text"]
+            main, proviso = _split_proviso(head)
+            # the 호 under a clause that is itself a sanction are the offences, not part of the condition
+            items = [] if parse_penalty_kinds(head) else [
+                it["text"] for it in art["units"]
+                if it.get("is_item") and it["paragraph"] == cl["paragraph"] and it.get("header") == head]
+            if items:
+                block = "\n" + "\n".join(items)
+                if proviso and "각 호" in proviso:
+                    proviso += block       # "다만, 다음 각 호의 경우에는 그러하지 아니하다": the 호 are the exceptions
+                else:
+                    main += block
+            kind = condition_kind(main)
+            in_proviso = False
+            if kind:
+                cond, exc = main, proviso
+            else:
+                kind = condition_kind(proviso)
                 if not kind:
                     continue
-                entry: Optional[dict] = None
-                for part, where in ((main, "main"), (proviso, "proviso")):
-                    refs = find_refs_detailed(part, article, branch)
-                    if refs:
-                        best = min(refs, key=lambda r: _ROLE_ORDER[r["role"]])
-                        entry = {"matched_via": "article", "names_article": True,
-                                 "reference": ", ".join(dict.fromkeys(r["ref"] for r in refs)),
-                                 "reference_role": best["role"], "named_in": where}
-                        if best.get("confidence"):
-                            entry["role_confidence"] = best["confidence"]
-                        break
-                if entry is None:
-                    for part, where in ((main, "main"), (proviso, "proviso")):
-                        masked = _prep(part)
-                        prs = _penal_refs(masked, art, cl["paragraph"], hits)
-                        if not prs:
-                            continue
-                        roles = [(_role(masked, pos), h, ref) for h, ref, pos in prs]
-                        tied: list[dict] = []
-                        for _, h, _ in roles:
-                            if not any(h is t for t in tied):
-                                tied.append(h)
-                        entry = {"matched_via": "penal_article", "names_article": False,
-                                 "reference": ", ".join(dict.fromkeys(ref for _, _, ref in roles)),
-                                 "reference_role": min((r for r, _, _ in roles), key=lambda x: _ROLE_ORDER[x]),
-                                 "named_in": where, "_tied": tied}
-                        break
-                if entry is None and not in_proviso:
-                    wm = _WIDE_RE.search(_prep(main))
+                in_proviso = True
+                cond, exc = proviso, ""
+            own_para = _num(cl["paragraph"], "항")
+            m_c, m_e = _prep(cond), _prep(exc) if exc else ""
+            refs_c = [r for r in parse_ref_list(m_c) if not r["other_law"]]
+            excl_c = [r for r in refs_c if _role(m_c, r["start"]) == "exception"]
+            pos_c = [r for r in refs_c if r not in excl_c]
+            nested = [s for s in _paren_spans(m_e) if condition_kind(m_e[s[0]:s[1]])]
+            refs_e = [r for r in parse_ref_list(m_e)
+                      if not r["other_law"] and not any(a <= r["start"] < b for a, b in nested)]
+
+            entry: Optional[dict] = None
+            tied: list[dict] = []
+            target_art = False
+            art_refs = [r for r in pos_c if _covers_article(r, article, branch)]
+            if art_refs:
+                det = find_refs_detailed(cond, article, branch)
+                best = min(det, key=lambda r: _ROLE_ORDER[r["role"]]) if det else {"role": "direct"}
+                labels = list(dict.fromkeys(_ref_label(r) for r in art_refs))
+                entry = {"matched_via": "article", "names_article": True, "reference": ", ".join(labels),
+                         "reference_role": best["role"]}
+                if best.get("confidence"):
+                    entry["role_confidence"] = best["confidence"]
+                if all(r["항"] or r["호"] for r in art_refs):
+                    entry["article_scope"] = labels      # "제52조제2항제2호": only that part of the article
+                target_art = True
+            else:
+                cov = [(h, r) for h, k in keys for r in pos_c if _covers_hit(r, k, own, own_para)]
+                if cov:
+                    tied = list({id(h): h for h, _ in cov}.values())
+                    entry = {"matched_via": "penal_article", "names_article": False,
+                             "reference": ", ".join(dict.fromkeys(_ref_label(r, art["label"] if r["조"] is None else "") for _, r in cov)),
+                             "reference_role": min((_role(m_c, r["start"]) for _, r in cov), key=lambda x: _ROLE_ORDER[x])}
+                else:
+                    wm = _WIDE_RE.search(m_c)
                     if wm:
-                        wide_chapter = not wm.group(0).replace(" ", "").startswith("이법")
-                        tied = [h for h in hits if not wide_chapter or (h["scope"] == "chapter" and art["scope"] == "chapter")]
+                        part = re.match(r"이\s*(장|절)", wm.group(0))
+                        tied = [h for h, _ in keys if not part or same_part(h, art, 2 if part.group(1) == "장" else 3)]
                         if tied:
                             entry = {"matched_via": "chapter_wording", "names_article": False,
-                                     "reference": re.sub(r"\s+", " ", wm.group(0)), "reference_role": "direct",
-                                     "named_in": "main", "_tied": tied}
-                if entry is None:
+                                     "reference": re.sub(r"\s+", " ", wm.group(0)), "reference_role": "direct"}
+                    elif (not refs_c and kind != "other" and hits and art["scope"] not in ("chapter",)
+                          and COND_TITLE_RE.search(art["title"])):
+                        tied = list(hits)       # "관세범에 관하여는 … 고발이 없으면": the law's own offences
+                        entry = {"matched_via": "law_wide", "names_article": False, "reference": "",
+                                 "reference_role": "direct", "role_confidence": "low"}
+
+            def exceptions_for(cover) -> list[dict]:
+                res = []
+                for r in excl_c:
+                    if cover(r):
+                        res.append({"type": _exception_type(m_c, r), "reference": _ref_label(r, art["label"]),
+                                    "text": _line(cond, m_c, r["start"])})
+                for r in refs_e:
+                    if cover(r):
+                        res.append({"type": _exception_type(m_e, r), "reference": _ref_label(r, art["label"]),
+                                    "text": _line(exc, m_e, r["start"])})
+                return res
+
+            def art_cover(r):
+                return _covers_article(r, article, branch)
+
+            def hit_cover(h):
+                k = _hit_key(h)
+                return lambda r: _covers_hit(r, k, own, own_para)
+
+            if entry is None:
+                # named only where the condition is excepted: say plainly that it does not apply
+                exc_art = exceptions_for(art_cover)
+                exc_hits = [(h, exceptions_for(hit_cover(h))) for h in hits]
+                exc_hits = [(h, x) for h, x in exc_hits if x]
+                if exc_art or exc_hits:
+                    xs = exc_art or [x for _, xx in exc_hits for x in xx]
+                    entry = {"matched_via": "exception_only", "names_article": bool(exc_art),
+                             "reference": ", ".join(dict.fromkeys(x["reference"] for x in xs)),
+                             "reference_role": "exception", "applies": False, "exceptions": xs}
+                    if not exc_art:
+                        entry["applies_to"] = [_hit_label(h) for h, _ in exc_hits]
+            else:
+                if target_art:
+                    xs = exceptions_for(art_cover)
+                    entry["applies"] = not any(x["type"] == "full" for x in xs)
+                else:
+                    per = [(h, exceptions_for(hit_cover(h))) for h in tied]
+                    xs = [x for _, xx in per for x in xx]
+                    excepted = [h for h, xx in per if any(x["type"] == "full" for x in xx)]
+                    still = [h for h in tied if not any(h is e for e in excepted)]
+                    entry["applies"] = bool(still)
+                    entry["applies_to"] = [_hit_label(h) for h in (still or tied)]
+                    if excepted and still:
+                        entry["excepted"] = [_hit_label(h) for h in excepted]   # the 단서 takes these out
+                    if any(h.get("role_confidence") for h in still or tied):
+                        entry["role_confidence"] = "low"    # the penal clause itself may only describe the article
+                if xs:
+                    entry["exceptions"] = list({(x["type"], x["reference"], x["text"]): x for x in xs}.values())
+
+            # conditions written inside the 단서 ("(제124조제1항제3호의 경우에는 … 처벌하지 못한다)")
+            for a, b in nested:
+                sub = m_e[a:b]
+                srefs = [dict(r, start=r["start"] + a, group_start=r["group_start"] + a) for r in parse_ref_list(sub)
+                         if not r["other_law"]]
+                n_art = [r for r in srefs if art_cover(r)]
+                n_hits = [h for h in hits if any(hit_cover(h)(r) for r in srefs)]
+                if not (n_art or n_hits):
                     continue
-                key = (art["label"], cl["paragraph"], cl["item"])
-                if key in seen:
+                nkey = (art["label"], cl["paragraph"], cl["item"], "nested", a)
+                if nkey in seen:
                     continue
-                seen.add(key)
-                tied = entry.pop("_tied", None)
-                res = {"article": art["label"], "article_title": art["title"], "paragraph": cl["paragraph"],
-                       "item": cl["item"], "kind": kind, **entry}
-                if tied:
-                    res["applies_to"] = [h["article"] + (h["paragraph"] or "") + (h["item"] or "") for h in tied]
-                    if any(h.get("role_confidence") for h in tied):
-                        res["role_confidence"] = "low"    # the penal clause itself may only describe the article
-                    if entry["matched_via"] == "chapter_wording" and proviso:
-                        # a 단서 that names one of these penal clauses may except it from the condition
-                        ex = _penal_refs(_prep(proviso), art, cl["paragraph"], tied)
-                        if ex:
-                            res["proviso_names_penalty"] = list(dict.fromkeys(ref for _, ref, _ in ex))
-                res["clause_text"] = head if len(head) <= CLAUSE_TEXT_MAX else head[:CLAUSE_TEXT_MAX] + "…"
-                if len(head) > CLAUSE_TEXT_MAX:
-                    res["clause_text_truncated"] = True
-                if proviso:
-                    p = proviso.strip()
-                    res["proviso"] = p if len(p) <= COND_TEXT_MAX else p[:COND_TEXT_MAX] + "…"
-                if in_proviso:
-                    res["condition_in_proviso"] = True   # "…에 처한다. 다만, 제1호의 경우 … 공소를 제기할 수 없다"
-                out.append(res)
-    finally:
-        for h in hits:
-            h.pop("_number", None)
-            h.pop("_branch", None)
-    order = {"article": 0, "penal_article": 1, "chapter_wording": 2}
-    out.sort(key=lambda d: (order[d["matched_via"]], d["named_in"] != "main", _ROLE_ORDER[d["reference_role"]]))
+                seen.add(nkey)
+                ne = {"article": art["label"], "article_title": art["title"], "paragraph": cl["paragraph"],
+                      "item": cl["item"], "kind": condition_kind(sub), "applies": True,
+                      "names_article": bool(n_art),
+                      "matched_via": "article" if n_art else "penal_article",
+                      "reference": ", ".join(dict.fromkeys(_ref_label(r, art["label"]) for r in (n_art or srefs))),
+                      "reference_role": "direct", "nested_in_proviso": True,
+                      "condition_text": _line(exc, m_e, a)}
+                if n_art and all(r["항"] or r["호"] for r in n_art):
+                    ne["article_scope"] = [_ref_label(r) for r in n_art]
+                if not n_art:
+                    ne["applies_to"] = [_hit_label(h) for h in n_hits]
+                ne["clause_text"] = head if len(head) <= CLAUSE_TEXT_MAX else head[:CLAUSE_TEXT_MAX] + "…"
+                out.append(ne)
+
+            if entry is None:
+                continue
+            key = (art["label"], cl["paragraph"], cl["item"])
+            if key in seen:
+                continue
+            seen.add(key)
+            res = {"article": art["label"], "article_title": art["title"], "paragraph": cl["paragraph"],
+                   "item": cl["item"], "kind": kind, "applies": entry.pop("applies"), **entry}
+            res["clause_text"] = head if len(head) <= CLAUSE_TEXT_MAX else head[:CLAUSE_TEXT_MAX] + "…"
+            if len(head) > CLAUSE_TEXT_MAX:
+                res["clause_text_truncated"] = True
+            if proviso:
+                p = proviso.strip()
+                res["proviso"] = p if len(p) <= COND_TEXT_MAX else p[:COND_TEXT_MAX] + "…"
+            if in_proviso:
+                res["condition_in_proviso"] = True   # "…에 처한다. 다만, 제1호의 경우 … 공소를 제기할 수 없다"
+            out.append(res)
+    order = {"article": 0, "penal_article": 1, "chapter_wording": 2, "law_wide": 3, "exception_only": 4}
+    out.sort(key=lambda d: (not d["applies"], order[d["matched_via"]], _ROLE_ORDER[d["reference_role"]]))
     return out
 
 
