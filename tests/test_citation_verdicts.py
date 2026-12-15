@@ -205,6 +205,19 @@ def test_cache_and_dedupe(tool):
     assert [c["verdict"] for c in out["citations"]] == ["mismatch", "verified"] * 2
 
 
+@pytest.mark.parametrize("only_other,codes", [
+    (True, ["constitutional_incomplete", "constitutional_incomplete_other_titles"]),
+    (False, ["constitutional_incomplete"]),
+])
+def test_incomplete_other_titles_reason(only_other, codes):
+    """#110: when every unread 헌재 candidate is titled for another law, a distinct reason sits next to
+    constitutional_incomplete; ambiguous (the verdict input) does not change."""
+    cr = {"status": "ok", "decision_status": "incomplete_search", "adverse_decisions": [], "needs_review_decisions": [],
+          "searched_scope": {"incomplete_only_other_titles": only_other}, "statement": "x"}
+    out = cv._summarize_constitutional(cr, {}, None, "20261213", "형법")
+    assert out["ambiguous"] is True and out["reason_codes"] == codes
+
+
 def test_same_article_fetched_once_for_several_units(tool):
     out = tool(citations=[CITES[1], CITES[2], CITES[3]], check_constitutional=False)
     bodies = [p for e, p in ReplayClient.calls if e == "/DRF/lawService.do" and p.get("JO") == "084000"]

@@ -1210,6 +1210,10 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
     elif status == "incomplete_search":
         ambiguous = True
         codes.append("constitutional_incomplete")
+        if (cr.get("searched_scope") or {}).get("incomplete_only_other_titles"):
+            # #110: the only unread candidates are rows titled for another law (or no law); same verdict, the
+            # app may display it apart
+            codes.append("constitutional_incomplete_other_titles")
     return {"status": "ok", "decision_status": status, "applies": applies, "ambiguous": ambiguous and not applies,
             "adverse_decisions": rows, "article_last_amended": art_tag, "unit_last_amended": unit_tag,
             "statement": cr.get("statement"), "reason_codes": list(dict.fromkeys(codes))}

@@ -861,7 +861,8 @@ def test_unread_other_title_candidates_are_incomplete_never_clean(check):
     sc = out["searched_scope"]
     assert out["decision_status"] == "incomplete_search"
     assert sc["candidates"] == 2 and sc["other_title_rows_not_scanned"] == 1
-    assert "후보 2건 중 읽은 결정" in out["statement"] and "읽지 못한 후보 1건" in out["statement"]
+    assert "후보 2건 중 읽은 후보 1건(이 조문을 다룬 결정 1건), 읽지 못한 후보 1건" in out["statement"]
+    assert sc["incomplete_only_other_titles"] is True
     assert any("다른 법령만 있거나 법령명이 없는 후보 1건" in c for c in out["caveats"])
 
 
@@ -957,3 +958,75 @@ def test_limited_restated_subject_real_still_adverse():
     """96헌마172 (헌법재판소법 제68조 제1항 described and restated): still 한정위헌 after the N1 change."""
     lab, got = _lab(by_case("96헌마172")[1]["order"], 68, "헌법재판소법")
     assert "한정위헌" in lab and got["article_specific"] is True
+
+
+# ---- #110 / #115 review follow-ups ----
+
+def test_candidate_without_order_and_target_is_unread_never_dropped(check):
+    """2003헌마127 for 형법 제43조 (live): 전문 without a 주문 section and an empty 심판대상조문 was dropped as
+    unrelated, a clean result. Now it is unscannable (incomplete_search)."""
+    ORDERS["9201"] = {"case_number": "2003헌마127", "decision_date": "20040101", "target_provisions": "",   # synthetic body
+                      "case_name": "기본권 침해 위헌확인", "order": ""}
+    LISTS["형법 제43조"] = [row("2003헌마127")]
+    try:
+        out = check(law_name="형법", article=43)
+    finally:
+        del LISTS["형법 제43조"], ORDERS["9201"]
+    sc = out["searched_scope"]
+    assert out["decision_status"] == "incomplete_search" and not sc["dropped_no_article_in_order"]
+    assert sc["unscannable"][0]["case_number"] == "2003헌마127" and sc["unscannable"][0]["reason"] == "주문·심판대상조문 없음"
+    assert sc["incomplete_only_other_titles"] is True
+    assert "읽은 후보 0건(이 조문을 다룬 결정 0건), 읽지 못한 후보 1건" in out["statement"]
+
+
+def test_unread_tier1_is_not_other_titles_only(check):
+    out = check(law_name="형법", article=241, max_scan=2)
+    assert out["searched_scope"]["incomplete_only_other_titles"] is False
+
+
+def test_incomplete_statement_counts_read_and_dropped(check):
+    """S4: rows read and dropped count as read ("읽은 후보 N건(이 조문을 다룬 결정 M건)")."""
+    LISTS["민법 제996조"] = [row("2022헌마399"), row("2012헌바467"), NOISE[0]]
+    for r in LISTS["민법 제996조"][:2]:
+        r["사건명"] = "민법 제1조 등 위헌확인"          # tier 2: law named, article not: read and dropped
+    try:
+        out = check(law_name="민법", article=996, max_scan=2)
+    finally:
+        del LISTS["민법 제996조"]
+    assert out["decision_status"] == "incomplete_search"
+    assert "후보 3건 중 읽은 후보 2건(이 조문을 다룬 결정 0건), 읽지 못한 후보 1건" in out["statement"]
+
+
+@pytest.mark.parametrize("order,article,law,state", [
+    # S2: an adverse inner outcome (made inner by the #115 rules) next to a clean one of its own is review
+    ("1. 갑법 제7조 제1항은 헌법에 위반되지 아니한다. 2. 갑법 제5조가 정하는 ‘영업’ 및 제7조 제2항은 헌법에 위반된다.",
+     7, "갑법", "REV"),
+    ("1. 갑법 제3조 제1항은 헌법에 위반되지 아니한다. 2. 갑법 제3조 제2항 및 제5조는 ‘A’를 B로 해석하는 한도내에서, "
+     "갑법 제5조는 헌법에 위반된다.", 3, "갑법", "REV"),
+    ("1. 갑법 제7조 제1항은 헌법에 위반되지 아니한다. 2. 갑법 제5조가 제3조의 ‘A’ 부분, 제7조 제2항은 헌법에 위반된다.",
+     7, "갑법", "REV"),
+    # S3: "위반된다고 할 것" only as a holding
+    ("갑법 제5조는 헌법에 위반된다고 할 것은 아니다.", 5, "갑법", "REV"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이 아니므로 이 사건 심판청구를 기각한다.", 5, "갑법", "clean"),
+    ("갑법 제5조가 헌법에 위반된다고 할 것인지 여부에 관한 심판청구를 각하한다.", 5, "갑법", "clean"),
+    ("갑법 제5조는 헌법에 위반된다고 할 것이므로 이를 선언한다.", 5, "갑법", "ADV"),
+    # nits: "부분ㆍ…에 관한 부분" is one description; 같은 법 after the queried 시행령; 심판청구  중 (two spaces)
+    ("갑법 제5조 중 형법 제129조에 관한 부분ㆍ제130조에 관한 부분은 헌법에 위반된다.", 130, "형법", "REV"),
+    ("갑법 제5조 중 제3조 부분ㆍ제4조 부분은 헌법에 위반된다.", 4, "갑법", "REV"),
+    ("갑법 제5조 중 제3조에 관한 부분, 제4조에 관한 부분은 헌법에 위반된다.", 4, "갑법", "REV"),
+    ("갑법 제5조 중 ‘영업’ 부분ㆍ제7조 중 ‘판매’ 부분은 헌법에 위반된다.", 7, "갑법", "ADV"),
+    # ... and never clean next to the article's own 합헌 (adverse on main 706d354)
+    ("갑법 제5조 중 제3조에 관한 부분, 제4조에 관한 부분은 헌법에 위반된다. 갑법 제4조는 헌법에 위반되지 아니한다.",
+     4, "갑법", "REV"),
+    ("1. 갑법 시행령 제2조는 헌법에 위반되지 아니한다. 2. 같은 법 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "REV"),
+    ("갑법 시행령 제2조는 헌법에 위반되지 아니하고, 같은 법 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "REV"),
+    ("헌법재판소법 제68조 제2항에 의한 심판청구  중 갑법 제5조에 관한 부분은 헌법에 위반된다.", 5, "갑법", "ADV"),
+])
+def test_review_followups_synthetic(order, article, law, state):
+    assert _state(_rec(order, article, law)) == state
+
+
+def test_part_inner_next_to_own_holding_stays_clean_real():
+    """2024헌바22 (live): 집시법 제6조 is inside the 중-description of the 헌법불합치 제22조 and 합헌 on its own: clean."""
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2024헌바22"), 6, 0, DEMO)
+    assert rec["outcome"] == "합헌" and _state(rec) == "clean"
