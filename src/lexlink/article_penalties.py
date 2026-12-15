@@ -688,7 +688,11 @@ _COND_KINDS = (
 )
 _ATTEMPT_RE = re.compile(r"미수범은\s*처벌한다")
 # a 호 단서 that narrows or excepts: a subject before the condition, another law, 전호/전항, a second clause
-_ITEM_SCOPE_RE = re.compile(r"자는|자에\s*대하여는|자에\s*대해서는|죄는|\S\s+중\s|「|§|¶|전호|전항|으나|그러하지\s*아니하다")
+# (the text is masked by _prep, so another law 「…」 shows as § or ¶)
+_ITEM_SCOPE_RE = re.compile(r"자는|사람은|자에\s*대하여는|자에\s*대해서는|죄는|\S\s+중\s|§|¶|전호|전항|으나|경우에만|"
+                            r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
+# an exception the parser cannot tie to a reference, in the condition or its 단서 ("상습범은 제외한다", "그러하지 아니하다")
+_EXC_MARK_RE = re.compile(r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
 _REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
 _ANY_RE = re.compile(r"")
@@ -1346,8 +1350,8 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 # of the answer or the penal article queried itself; naming a duty or procedure article is not enough
                 # (가정폭력처벌법 제16조 for 제40조) (#112 review)
                 entry = None
-            if (entry is not None and m_e and not exc_refs and entry.get("applies") is not False
-                    and re.search(r"그러하지\s*아니하다|예외로\s*한다", m_e)):
+            if (entry is not None and not exc_refs and entry.get("applies") is not False
+                    and (_EXC_MARK_RE.search(m_e) or _EXC_MARK_RE.search(m_c))):
                 # "…공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다": an exception the parser cannot tie
                 # to a reference, so the condition may not hold for every offender (#112 review)
                 entry["_scope_marked"] = True

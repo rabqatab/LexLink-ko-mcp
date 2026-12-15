@@ -1973,6 +1973,12 @@ def test_item_proviso_statement_names_the_duty_within_the_item(tool):
     "1. 제39조제2항을 위반한 자. 다만, 전호의 죄는 고소가 있어야 공소를 제기할 수 있다.",
     "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없으나, 상습적으로 범한 자는 그러하지 아니하다.",
     "1. 제39조제2항을 위반한 자. 다만, 수사기관에 자수한 자에 대하여는 공소를 제기할 수 없다.",
+    # third review: 예외로 한다, (… 제외한다), 적용하지 아니한다, 경우에만, 사람은
+    "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 다만 상습범은 예외로 한다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 피해자의 명시한 의사(상습범은 제외한다)에 반하여 공소를 제기할 수 없다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 상습범에게는 적용하지 아니한다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 폭행의 경우에만 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 협박한 사람은 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
 ])
 def test_item_proviso_without_a_reference_but_narrowed_is_a_candidate(item):
     # #112 review: a 호 단서 with a subject, another law, 전호, a second clause or an `other` bar never asserts
@@ -1984,13 +1990,29 @@ def test_item_proviso_without_a_reference_but_narrowed_is_a_candidate(item):
         assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
 
 
-def test_unreferenced_exception_in_a_proviso_makes_a_candidate():
-    # "② 제1항의 죄는 … 공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다."
+@pytest.mark.parametrize("para", [
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다.",
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없으나, 상습범은 그러하지 아니하다.",
+    "② 제1항의 죄(상습범은 제외한다)는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 다만, 상습적으로 범한 자에 대하여는 이를 적용하지 아니한다.",
+])
+def test_unreferenced_exception_in_a_condition_makes_a_candidate(para):
+    # an exception without a reference, in the 단서 or in the condition itself
     body = law_body(extra_articles=[_art(97, "벌칙", paras=[
         {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
-        {"항번호": "②", "항내용": "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다."}])])
+        {"항번호": "②", "항내용": para}])])
     (c,) = _conds(body, 39)
     assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+def test_bare_conditions_stay_asserted():
+    for item in ("1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있어야 공소를 제기할 수 있다."):
+        body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+            {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
+             "호": [{"호번호": "1.", "호내용": item}]}])])
+        (c,) = _conds(body, 39)
+        assert c["assertion"] == "asserted", item
 
 
 def test_attempt_statement_names_the_scope_of_the_mutatis(tool):
