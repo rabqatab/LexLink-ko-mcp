@@ -51,7 +51,7 @@ class Upstream:
         disp = int(params.get("display") or params.get("numOfRows") or 20)
         rows = Upstream.rows[(page - 1) * disp: page * disp]
         target = params.get("target")
-        root, key = ("LawSearch", "law") if target == "law" else ("PrecSearch", "prec")
+        root, key = ("LawSearch", "law") if target in ("law", "lnkLs") else ("PrecSearch", "prec")
         raw = json.dumps({root: {"totalCnt": str(len(Upstream.rows)), "page": str(page), key: rows}}, ensure_ascii=False)
         return {"status": "ok", "request_id": "fake", "upstream_type": response_type, "raw_content": raw}
 
@@ -362,3 +362,144 @@ def test_every_search_tool_is_wrapped_and_paged_services_get_the_note(server):
     assert {"prec_service", "detc_service"} <= set(full)
     others = [n for n, f in tools.items() if n not in search and n not in full and hasattr(f, "lexlink_size_guard")]
     assert others == []
+
+
+# --- re-review (#106): served display > 100, 51-99 on page 2+, lnkLs, raw before rows, notes -----
+
+def _ids(out, key="law", idf="법령일련번호"):
+    return [r[idf] for r in out["ranked_data"][key]]
+
+
+def _limits(monkeypatch, soft="4000", hard="20000"):
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", soft)
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", hard)
+
+
+def _unlimited(server, monkeypatch, name, args, key="law", idf="법령일련번호"):
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "off")
+    return _ids(call(server, name, args), key, idf)
+
+
+def _follow(server, name, args, out, key="law", idf="법령일련번호", limit=100):
+    got = _ids(out, key, idf)
+    if out.get("refetch"):
+        rf = out["refetch"]
+        assert rf["pages"] <= sb.REFETCH_MAX_PAGES
+        for p in range(rf["page"], rf["page"] + rf["pages"]):
+            got += _ids(call(server, name, {**args, "page": p, "display": rf["display"]}), key, idf)
+        return got
+    nxt = out.get("next")
+    while nxt and len(got) < limit:
+        out = call(server, name, {**args, "page": nxt["page"], "display": nxt["display"]})
+        got += _ids(out, key, idf)[nxt.get("overlap_rows", 0):]
+        # an uncut page continues with the following page of the same display
+        nxt = out.get("next") if "rows_omitted" in out else {"page": nxt["page"] + 1, "display": nxt["display"]}
+    return got
+
+
+@pytest.mark.parametrize("page", [1, 2])
+def test_display_150_reranked_refetch_covers_the_served_block(server, monkeypatch, page):
+    """MF1: law_search serves display=150; hints must use 150, not the 100 cap (97 rows were lost)."""
+    Upstream.rows = [law_row(i) for i in range(1, 451)]
+    args = {"query": "시행령", "display": 150, "page": page}
+    full = _unlimited(server, monkeypatch, "law_search", args)
+    assert len(full) == 150
+    _limits(monkeypatch)
+    out = call(server, "law_search", args)
+    assert out["rows_omitted"] > 0 and out["next"] is None
+    if out.get("refetch"):
+        assert set(full) <= set(_follow(server, "law_search", args, out))
+    else:
+        assert "약수" in out["warnings"][-1]            # no plan: says how to re-read the block
+
+
+def test_display_150_upstream_order_next_starts_after_the_served_rows(server, monkeypatch):
+    args = {"query": "*", "display": 150, "page": 2}
+    Upstream.rows = [law_row(i) for i in range(1, 451)]
+    full = _unlimited(server, monkeypatch, "law_search", args)
+    _limits(monkeypatch)
+    out = call(server, "law_search", args)
+    n = out["rows_returned"]
+    nxt = out["next"]
+    assert (nxt["page"] - 1) * nxt["display"] + nxt.get("overlap_rows", 0) == 150 + n
+    assert _follow(server, "law_search", {"query": "*"}, out, limit=150)[:150] == full
+
+
+def test_display_60_page_2_reranked_next_is_exact(server, monkeypatch):
+    """51-99 on page 2 straddles the ranked window; smaller pages use the same global order."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    args = {"query": "시행령", "display": 60, "page": 2}
+    full = _unlimited(server, monkeypatch, "law_search", args)
+    _limits(monkeypatch, hard="12000")
+    out = call(server, "law_search", args)
+    assert out["rows_omitted"] > 0 and out["next"] is not None
+    assert _follow(server, "law_search", {"query": "시행령"}, out, limit=60)[:60] == full
+
+
+def test_lnkls_ranks_without_window_so_refetch_not_next(server, monkeypatch):
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    args = {"query": "시행령", "display": 100, "page": 1}
+    full = _unlimited(server, monkeypatch, "lnkLs_search", args)
+    assert full != sorted(full)
+    _limits(monkeypatch)
+    out = call(server, "lnkLs_search", args)
+    assert out["next"] is None and out["rows_omitted"] > 0
+    assert set(full) <= set(_follow(server, "lnkLs_search", args, out))
+    w = out["warnings"][-1]
+    assert "sort" not in w and "업스트림 순서" not in w       # SF1/N2: lnkLs sort keeps re-ranking
+
+
+def test_refetch_plan_is_bounded(server, monkeypatch):
+    """N1: display=97 (prime) would need 97 calls of display 1: no plan, a re-query instruction instead."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    _limits(monkeypatch)
+    out = call(server, "lnkLs_search", {"query": "시행령", "display": 97, "page": 2})
+    assert out["next"] is None and "refetch" not in out
+    assert "98~194번째" in out["warnings"][-1]
+    assert sb.refetch_hint(2, 97, 50) is None and sb.refetch_hint(2, 100, 50)["pages"] == 2
+
+
+def test_sort_advice_only_where_sort_stops_ranking():
+    rows = [prec_row(i) for i in range(1, 101)]
+    for i, r in enumerate(rows):
+        r["rank"] = str(100 - i)
+    for tool, want in (("prec_search", True), ("trty_search", False)):
+        res = {"status": "ok", "ranked_data": {"prec": [dict(r) for r in rows]}}
+        out = budget(tool, res, {"display": 100, "page": 2})
+        assert out["next"] is None and ("sort" in out["warnings"][-1]) is want
+
+
+def test_hard_only_still_drops_raw_before_rows(server, monkeypatch):
+    """SF2: soft off, hard on: raw goes before any row (it used to leave 1 row next to the whole raw)."""
+    _limits(monkeypatch, soft="off", hard="30000")
+    out = call(server, "prec_search", {"query": "합성", "display": 100})
+    assert "raw_content" not in out and out["raw_content_omitted"] is True
+    assert out["rows_returned"] > 40
+
+
+def test_requested_display_fields_stay(server, monkeypatch):
+    """N4: ranked_data keeps the requested display/numOfRows; rows_returned says what is on the page."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    _limits(monkeypatch)
+    out = call(server, "law_search", {"query": "시행령", "display": 100})
+    assert out["ranked_data"]["numOfRows"] == "100" and out["rows_returned"] < 100
+
+
+def test_no_display_tool_note_does_not_suggest_display():
+    out = budget("lstrm_rlt_jo_search", big(container="parsed_data"), {}, has_display=False)
+    assert "display" not in out["size_note"]
+
+
+def test_law_full_body_recommendation_uses_the_paged_field():
+    """N3: the paged body of a law is 조문단위 (many strings), not its longest string."""
+    units = [{"조문번호": str(i), "조문내용": "가" * 800} for i in range(1, 120)]
+    res = {"status": "ok", "upstream_type": "JSON",
+           "raw_content": json.dumps({"법령": {"기본정보": {"법령명_한글": "합성법"}, "조문": {"조문단위": units}}},
+                                     ensure_ascii=False)}
+
+    def law_service(id=None, jo=None, sections=None, offset=None, max_chars=None):
+        return res
+    out = sb.full_text_sized("law_service", law_service)(id="1", sections="full")
+    rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
+    assert rec >= 15_000 and "jo" in out["size_note"]

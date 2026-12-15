@@ -5,15 +5,18 @@ Why: a search with ``display=100`` used to be 60,000-320,000 characters of prett
 (``raw_content`` is the upstream body as one escaped string, ``ranked_data``/``parsed_data`` the
 same rows parsed). Generic MCP clients do not read results that large in place: Claude Code moves a
 tool result of about 50,000 characters or more to a file. (The LexAgent app is not the reason: it
-reads ``ranked_data`` (else the parsed ``raw_content``), serializes it compactly without links and
-cuts that at 24,000 characters, so it never saw the duplication and does not see ``size_note``.)
+reads ``ranked_data``, else the parsed ``raw_content``, else the whole dict, serializes it compactly
+without links and cuts that at 24,000 characters. For tools with ``ranked_data`` it never saw the
+duplication and does not see ``size_note``/``statement``; for ``parsed_data``-only tools it falls back
+to the whole dict once ``raw_content`` is gone, so it then does.)
 
 The limits count the text the client receives: the pretty JSON (indent=2) the MCP SDK makes from
 the tool's dict. They apply to the MCP-facing call of the search tools only (``server.py``), on
 every deployment (also without SLIM_RESPONSE). Two thresholds:
 
 1. A result within ``LEXLINK_SEARCH_MAX_CHARS`` (soft, default 22,000) is returned unchanged.
-2. Over it, ``raw_content`` (and its ``id_note``) is left out when ``ranked_data``/``parsed_data``
+2. Over it, ``raw_content`` (and its ``id_note``) is left out (also when only the hard limit is on,
+   before any row is cut) when ``ranked_data``/``parsed_data``
    carries the same rows; ``raw_content_omitted: true`` and ``size_note`` say so. No row is lost.
 3. Only if the result is still over ``LEXLINK_SEARCH_HARD_MAX_CHARS`` (hard, default 45,000, a
    margin under the ~50,000-character spill) are trailing rows of the page's row list dropped (tools
@@ -23,10 +26,15 @@ every deployment (also without SLIM_RESPONSE). Two thresholds:
    after the last returned row) say what was left out, and a Korean line goes into ``warnings``
    (the field clients such as LexAgent forward to the model). Rows are never dropped silently.
 
-``next`` is null when following it could skip rows: when the rows were re-ranked within the page
-(display=100 on page 2+, or a tool that ranks without an over-fetch window), for ``aiSearch``
+Offsets use the display the tool served (law_search, ordin_search and lnkLs_search serve more than
+100; a ``display_capped`` warning means 100). ``next`` is null when following it could skip rows:
+when the rows were re-ranked within the one upstream page (keyword search with display=100 on page
+2+, display > 100, or ``lnkLs_search``, which ranks without the over-fetch window), for ``aiSearch``
 (``page`` is ignored) and for ``prec_search`` with ``case_type``. For a re-ranked page ``refetch``
-names page/display values that return the same upstream rows again in upstream order.
+names page/display values (at most REFETCH_MAX_PAGES calls) that read the same block of upstream rows
+again; when that would take more calls the warning names the block to re-read with a smaller display.
+``sort`` is suggested only where it turns the re-ranking off (prec, detc, expc, decc, special_decc).
+``ranked_data``'s ``display``/``numOfRows`` keep the requested values.
 
 Service tools are not cut. On the service tools with ``offset``/``max_chars`` paging, a whole-text
 answer over the soft limit keeps everything and gains a ``size_note`` naming that paging.
@@ -166,11 +174,32 @@ def next_hint(offset: int, n: int) -> dict:
     return {"page": page, "display": n, "overlap_rows": offset - (page - 1) * n}
 
 
-def refetch_hint(page: int, display: int, n: int) -> dict:
-    """page/display that return the same block of ``display`` upstream rows (page ``page``) again,
-    in upstream order, ``pages`` calls of at most ``n`` rows (a divisor of ``display``)."""
-    d = max(x for x in range(1, min(n, display) + 1) if display % x == 0)
+REFETCH_MAX_PAGES = 5
+
+
+def refetch_hint(page: int, display: int, n: int) -> Optional[dict]:
+    """page/display that return the same block of ``display`` upstream rows (page ``page`` of the
+    served display) again: ``pages`` calls of at most ``n`` rows (``n`` <= 100, a divisor of ``display``).
+    None when that takes more than REFETCH_MAX_PAGES calls."""
+    cap = max(1, min(n, display, MAX_DISPLAY))
+    d = max(x for x in range(1, cap + 1) if display % x == 0)
+    if display // d > REFETCH_MAX_PAGES:
+        return None
     return {"page": (page - 1) * display // d + 1, "display": d, "pages": display // d}
+
+
+# tools whose explicit ``sort`` turns the relevance re-ranking off (ranking_field is None when sort is set)
+SORT_DISABLES_RANKING = frozenset({"prec_search", "detc_search", "expc_search", "decc_search", "special_decc_search"})
+
+
+def served_display(result: dict, args: dict, page_rows: int) -> int:
+    """The display the tool actually served: the requested value, or 100 when the tool capped it
+    (``display_capped`` warning). Some tools (law_search, ordin_search, lnkLs_search) serve more than 100."""
+    d = max(1, _int(args.get("display"), page_rows))
+    warns = result.get("warnings") or []
+    if d > MAX_DISPLAY and any(isinstance(w, str) and w.startswith("display_capped") for w in warns):
+        return MAX_DISPLAY
+    return d
 
 
 def _reranked(rows: list) -> bool:
@@ -186,11 +215,8 @@ def _reranked(rows: list) -> bool:
 
 
 def _adjust_after_cut(tool: str, out: dict, container: Optional[dict], kept: list) -> None:
-    """Keep per-page side fields in step with the kept rows."""
-    if isinstance(container, dict):
-        for k in ("display", "numOfRows"):
-            if k in container:
-                container[k] = str(len(kept))
+    """Keep per-page side fields in step with the kept rows (``display``/``numOfRows`` keep the
+    requested values; ``rows_returned`` says how many rows are on the page)."""
     if tool != "prec_search":
         return
     groups = out.get("duplicate_groups")
@@ -216,9 +242,9 @@ def _adjust_after_cut(tool: str, out: dict, container: Optional[dict], kept: lis
                                    "rows_after_filter_before_size_cut": ctf.get("rows_after_filter")}
 
 
-def _raw_note(soft: int, grouped: bool) -> str:
-    note = (f"응답 크기 기준({soft:,}자)을 넘어 raw_content(업스트림 원문 문자열)를 뺐습니다. 행은 ranked_data/parsed_data에 "
-            "모두 있습니다. 원문이 필요하면 display를 줄여 받으세요.")
+def _raw_note(limit: int, grouped: bool, has_display: bool) -> str:
+    note = (f"응답 크기 기준({limit:,}자)을 넘어 raw_content(업스트림 원문 문자열)를 뺐습니다. 행은 ranked_data/parsed_data에 "
+            "모두 있습니다." + (" 원문이 필요하면 display를 줄여 받으세요." if has_display else ""))
     if grouped:
         note += (" 같은 사건으로 묶인 행(same_case_ids)은 duplicate_groups의 요약 필드만 남고 나머지 필드(상세링크 등)는 "
                  "raw_content와 함께 빠졌으니 prec_service(id=판례일련번호)로 조회하세요.")
@@ -257,7 +283,8 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     total = _total(result)
     raw = False
     note = None
-    if soft is not None and "raw_content" in body and any(isinstance(body.get(ck), dict) for ck in ROW_CONTAINERS):
+    # duplicated raw goes first, also when only the hard limit is on (rows are never cut while it stays)
+    if "raw_content" in body and any(isinstance(body.get(ck), dict) for ck in ROW_CONTAINERS):
         body.pop("raw_content")
         # id_note explains the ids inside raw_content; its ordinance part (which id ordin_service takes) stays
         from ._helpers import ORDIN_ID_NOTE
@@ -267,7 +294,7 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
             body.pop("id_note", None)
         body["raw_content_omitted"] = True
         raw = True
-        note = _raw_note(soft, bool(body.get("duplicate_groups")))
+        note = _raw_note(soft if soft is not None else hard, bool(body.get("duplicate_groups")), has_display)
     cand = _front(body, orig_statement, note) if note else result
     if hard is None or text_len(cand) <= hard:
         return cand
@@ -280,16 +307,17 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         return _front(body, orig_statement, note + extra)
     rows = found[2] if found else raw_found[3]
     page = max(1, _int(args.get("page"), 1))
-    display = min(max(1, _int(args.get("display"), len(rows))), MAX_DISPLAY)
-    refetch = None
+    display = served_display(result, args, len(rows))
     if tool in NO_PAGE_TOOLS:
         why = "이 도구는 page를 지원하지 않아 나머지 행은 이 도구로 받을 수 없습니다(검색어를 좁히세요)."
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
         why = ("case_type 필터 결과는 page/display로 나눌 수 없습니다(page는 업스트림 100행 단위). "
                "나머지는 curt/prnc_yd 등으로 범위를 좁혀 받으세요.")
-    elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or (page >= 2 and display >= OVER_FETCH_WINDOW)):
+    elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or display > OVER_FETCH_WINDOW
+                               or (page >= 2 and display >= OVER_FETCH_WINDOW)):
+        # ranked within this one upstream page; smaller pages rank another set (the first-100 window, or
+        # each small page), so a continuation by offset would skip rows
         why = "이 쪽은 관련도 순으로 쪽 안에서 다시 정렬되어, 작은 display로 이어 받으면 행이 빠질 수 있습니다."
-        refetch = None  # set per n below
     else:
         why = ""
 
@@ -321,8 +349,14 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
             tail = f"다음: page={nxt['page']}, display={nxt['display']}" + (
                 f"(앞 {nxt['overlap_rows']}건은 이미 받은 행과 겹침)" if nxt.get("overlap_rows") else "")
         elif rf:
-            tail = (why + f" 이 쪽의 행을 모두 받으려면 sort를 지정하거나 page={rf['page']}부터 {rf['page'] + rf['pages'] - 1}까지 "
-                    f"display={rf['display']}로 받으세요(업스트림 순서, 이미 받은 행 포함).")
+            sort_txt = "sort를 지정해 다시 조회하거나 " if tool in SORT_DISABLES_RANKING else ""
+            tail = (why + f" 이 쪽의 행을 모두 받으려면 {sort_txt}page={rf['page']}부터 {rf['page'] + rf['pages'] - 1}까지 "
+                    f"display={rf['display']}로 받으세요(이 쪽과 같은 업스트림 행 묶음, 이미 받은 행 포함).")
+        elif why.startswith("이 쪽은 관련도"):
+            sort_txt = "sort를 지정하거나 " if tool in SORT_DISABLES_RANKING else ""
+            start = (page - 1) * display + 1
+            tail = (why + f" 나머지는 {sort_txt}더 작은 display(100 이하, {display}의 약수)로 업스트림 {start}~{start + display - 1}번째 행 "
+                    "묶음을 다시 조회하세요(이미 받은 행 포함).")
         else:
             tail = why
         warn = f"크기 상한({hard:,}자)으로 이 쪽 {len(rows)}건 중 앞 {n}건만 표시했습니다(생략 {len(rows) - n}건). {tail}"
@@ -383,38 +417,29 @@ def search_budgeted(tool: str, fn):
 
 
 # Page size to recommend: the first page also carries every other field of the document.
-def recommend_max_chars(limit: int, overhead: int) -> int:
-    room = (limit - overhead - 2_000) // 1_000 * 1_000
+def recommend_max_chars(limit: int, ratio: float) -> int:
+    """max_chars whose page stays within ``limit`` characters of final text (2,000 kept for the page banner)."""
+    room = int((limit - 2_000) / max(ratio, 1.0)) // 1_000 * 1_000
     return max(1_000, min(24_000, room))
 
 
-def _overhead(res: dict) -> int:
-    """Characters of ``res`` that are not the body text (the longest string inside it)."""
+def _chars_per_text_char(res: dict) -> float:
+    """Characters of final text per character of document text (keys, structure and escaping).
+    The paging tools count ``max_chars`` in document text (case pages include the other fields;
+    law pages put 부칙/별표 on the first page only when they fit), so a page of ``max_chars`` text
+    is about this many times ``max_chars`` in the answer."""
     from .article_struct import parse_body
-    data = parse_body(res.get("raw_content"), str(res.get("upstream_type") or "JSON")) if isinstance(res.get("raw_content"), str) else None
-    nested = data is not None
-    longest = 0
-
-    def walk(v):
-        nonlocal longest
-        if isinstance(v, str):
-            s = json.dumps(v, ensure_ascii=False)
-            if nested:  # inside raw_content the body is escaped once more
-                s = json.dumps(s, ensure_ascii=False)
-            longest = max(longest, len(s))
-        elif isinstance(v, dict):
-            for x in v.values():
-                walk(x)
-        elif isinstance(v, list):
-            for x in v:
-                walk(x)
-    walk(data if nested else res)
-    return max(0, text_len(res) - longest)
+    from .sizing import count_text_chars
+    raw = res.get("raw_content")
+    data = parse_body(raw, str(res.get("upstream_type") or "JSON")) if isinstance(raw, str) else None
+    text = count_text_chars(data if data is not None else res)
+    return max(1.0, text_len(res) / max(text, 1))
 
 
-def full_text_note(limit: int, size: int, rec: int) -> str:
+def full_text_note(limit: int, size: int, rec: int, tool: str = "") -> str:
+    jo = " 조문 하나만 필요하면 jo를 주세요." if tool in ("law_service", "eflaw_service") else ""
     return (f"응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(본문 전체를 그대로 실음). 클라이언트가 자를 수 있으니 "
-            f"offset=0, max_chars={rec}로 나누어 받고 next_offset으로 이어 받으세요.")
+            f"offset=0, max_chars={rec}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
 
 
 def full_text_sized(tool: str, fn):
@@ -436,10 +461,10 @@ def full_text_sized(tool: str, fn):
         try:
             if text_len(res) <= limit:
                 return res
-            rec = recommend_max_chars(limit, _overhead(res))
+            rec = recommend_max_chars(limit, _chars_per_text_char(res))
 
             def build(size):
-                note = full_text_note(limit, size, rec)
+                note = full_text_note(limit, size, rec, tool)
                 if "statement" in res:
                     return {"statement": res["statement"], "size_note": note,
                             **{k: v for k, v in res.items() if k != "statement"}}
