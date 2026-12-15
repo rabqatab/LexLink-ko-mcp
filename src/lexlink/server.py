@@ -3926,7 +3926,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                  140303 상위어, 140304 하위어, 140305 연관어 (Korean names accepted)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default) or "XML"
-            ctx: MCP context (injected automatically)
 
         Note: display/page are not supported by this upstream endpoint.
 
@@ -3978,7 +3977,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                  140303 상위어, 140304 하위어, 140305 연관어 (Korean names accepted)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default) or "XML"
-            ctx: MCP context (injected automatically)
 
         Note: display/page are not supported by this upstream endpoint.
 
@@ -4078,7 +4076,6 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             law_id: 법령ID of the law (upstream param ID; alternative to query)
             oc: Optional OC override (defaults to env var)
             type: Response format - "JSON" (default) or "XML"
-            ctx: MCP context (injected automatically)
 
         Note: display/page are not supported by this upstream endpoint.
 

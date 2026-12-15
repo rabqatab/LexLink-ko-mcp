@@ -57,6 +57,10 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", 
                   ("tools/list", "tools", "lstrm_rlt_jo_search", "description"),
                   ("tools/list", "tools", "lstrm_rlt_jo_search", "_meta", "lexlink/policy", "notes"),
                   ("tools/list", "tools", "aiSearch", "description")}
+# tools/list size ceiling (room for #124's annex_as_of): the three sibling linkage tools drop the Args line for
+# `ctx`, which is injected by the server and is not in their input schema (description only).
+ALLOWED_DIFFS |= {("tools/list", "tools", t, "description")
+                  for t in ("lstrm_rlt_search", "dlytrm_rlt_search", "jo_rlt_lstrm_search")}
 
 
 def _diff(a, b, path=()):
