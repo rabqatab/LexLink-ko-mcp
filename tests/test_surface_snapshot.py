@@ -36,6 +36,9 @@ for _t in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
     ALLOWED_DIFFS |= {("tools/list", "tools", _t, "inputSchema", "properties", "include_raw"),
                       ("tools/list", "tools", _t, "description")}
 
+# #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
+ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
+
 
 def _diff(a, b, path=()):
     if path in ALLOWED_DIFFS:
