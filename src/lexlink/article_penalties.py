@@ -660,7 +660,8 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
         if own:       # its own condition paragraph ("② … 제1항의 죄 중 …는 … 공소를 제기할 수 없다") is read too
             cond_arts = cond_arts + [a for a in self_art if a["label"] not in {c["label"] for c in cond_arts}]
     conditions = find_prosecution_conditions(cond_arts, article, branch,
-                                             [h for h in penalties if h["reference_role"] == "direct"] + own, sources)
+                                             [h for h in penalties if h["reference_role"] == "direct"] + own, sources,
+                                             next((a for a in all_arts if (a["number"], a["branch"]) == (article, branch)), None))
     return {"penalties": penalties, "prosecution_conditions": conditions, "scanned": [a["label"] for a in arts],
             "chapter_found": chapter_found, "warnings": warnings,
             "own_penal": [_hit_label(h) for h in own if not h["is_fine"]]}
@@ -685,6 +686,8 @@ _COND_KINDS = (
     ("고발필요", _MUT_RE),
     ("other", re.compile(r"공소를\s*제기할\s*수\s*없|공소를\s*제기하지\s*못")),
 )
+_ATTEMPT_RE = re.compile(r"미수범은\s*처벌한다")
+_REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
 _ANY_RE = re.compile(r"")
 _HANJA_RE = re.compile(r"\([\u4e00-\u9fff]+\)")
@@ -731,8 +734,10 @@ def condition_kind(text: Any) -> Optional[str]:
     t = _HANJA_RE.sub("", _prep(text)) if isinstance(text, str) else ""     # "공소(公訴)를"
     for kind, rx in _COND_KINDS:
         if rx.search(t):
-            if kind == "other" and "공소시효" in t:
-                return None      # "공소시효가 완성되어 공소를 제기할 수 없는": a time bar, not a condition (#112)
+            if kind == "other" and ("공소시효" in t or _REFILING_RE.search(t)):
+                # "공소시효가 완성되어 공소를 제기할 수 없는" (a time bar) and "보호처분이 확정된 경우에는 … 같은 범죄사실로
+                # 다시 공소를 제기할 수 없다" (재소 금지, 가정폭력처벌법 제16조) are no conditions (#112)
+                return None
             return kind
     return None
 
@@ -1022,8 +1027,11 @@ def condition_articles(all_arts: list[dict], penal: list[dict], sources: Optiona
     for a in all_arts:
         if a["label"] in labels or a["scope"] != "condition_title":
             continue
-        if (COND_TITLE_RE.search(a["title"]) or COND_TEXT_SCAN_RE.search(a["text"]) or a["label"] in sources
-                or ("준용" in a["text"] and any(
+        if COND_TITLE_RE.search(a["title"]) or COND_TEXT_SCAN_RE.search(a["text"]):
+            out.append(a)
+        elif a["label"] in sources:
+            out.append(dict(a, by_wording=True))      # found by its wording only: see find_prosecution_conditions
+        elif (("준용" in a["text"] and any(
                     m.group(0) in sources and m.group(0) != a["label"]
                     for rx in (_MUTREF_A_RE, _MUTREF_B_RE) for mm in rx.finditer(_prep(a["text"]))
                     for m in _TOKEN_RE.finditer(mm.group("src"))))):
@@ -1032,7 +1040,7 @@ def condition_articles(all_arts: list[dict], penal: list[dict], sources: Optiona
 
 
 def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hits: list[dict],
-                                mutatis_sources: Optional[dict] = None) -> list[dict]:
+                                mutatis_sources: Optional[dict] = None, query_art: Optional[dict] = None) -> list[dict]:
     """The clauses that limit prosecution (반의사불벌, 친고 = 고소가 있어야, 고발이 있어야, 전속고발의 준용, …) of the law's
     벌칙 provisions and of articles titled 고발/고소/공소 (``arts``), for the article. ``hits`` are the direct penalties
     (plus, when the article is itself penal, its own sanction clauses); 과태료 clauses are not prosecuted and are left out.
@@ -1062,6 +1070,9 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
 
     out: list[dict] = []
     seen = set()
+    attempt_refs = []
+    if query_art is not None and _ATTEMPT_RE.search(_prep(query_art["text"])):
+        attempt_refs = [r for r in parse_ref_list(_prep(query_art["text"])) if r["조"] and not r["other_law"]]
 
     def mutatis_entries(art: dict, cl: dict, own: tuple) -> list[dict]:
         """"제328조의 규정은 제329조 내지 제332조의 죄 … 에 준용한다", "…본장의 죄에 준용한다", "…피해자의 친족인 경우에는
@@ -1091,7 +1102,17 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                     tied += [h for h, _ in keys if same_part(h, art, 2 if unit == "장" else 3, number)
                              and not any(h is x for x in tied)]
                     ref_text = ref_text or re.sub(r"\s+", " ", wm.group(0))
-                if not (art_refs or tied):
+                attempt = False
+                if not (art_refs or tied) and attempt_refs:
+                    # the queried article punishes attempts ("제329조 내지 제341조의 미수범은 처벌한다", 형법 제342조): the
+                    # 준용 reaches it when it names 미수범 of those offences, or speaks for the whole chapter (형법 제352조)
+                    attempt = ("미수범" in tgt and any(r["조"] and a["조"][0] <= r["조"][1] and r["조"][0] <= a["조"][1]
+                                                    for r in trefs for a in attempt_refs)) or bool(
+                        wm and (wm.group("unit") or wm.group("nunit")) in ("장", "절") and query_art is not None
+                        and same_part({"article": query_art["label"], "headings": query_art.get("headings")}, art,
+                                      2 if (wm.group("unit") or wm.group("nunit")) == "장" else 3,
+                                      f"제{wm.group('no')}{wm.group('nunit')}" if wm.group("no") else None))
+                if not (art_refs or tied or attempt):
                     continue
                 key = (art["label"], cl["paragraph"], cl["item"], "mutatis", mm.start())
                 if key in seen:
@@ -1106,6 +1127,11 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                      "condition_text": src["text"]}
                 if tied and not art_refs:
                     e["applies_to"] = [_hit_label(h) for h in tied]
+                if attempt:
+                    e["applies_to"] = [query_art["label"]]
+                    e["attempt"] = True          # the 미수범 of the offences the 준용 names
+                    if "미수범" in tgt and trefs:
+                        e["reference"] = ref_text + "의 미수범"
                 pre = _prerequisite(tgt, trefs)
                 if rx is _MUTREF_B_RE:     # "…지은 사람이 피해자의 친족인 경우에는 제328조를": read through "경우"
                     lead = masked[:mm.start("src")]
@@ -1201,6 +1227,12 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 entry = {"matched_via": "penal_article", "names_article": bool(art_refs) or any(h.get("own") for h in tied),
                          "reference": ", ".join(dict.fromkeys(_ref_label(r, art["label"] if r["조"] is None else "") for _, r in cov)),
                          "reference_role": min((_role(m_c, r["start"]) for _, r in cov), key=lambda x: _ROLE_ORDER[x])}
+            elif in_item and not refs_c and ckeys:
+                # an 호 단서 naming nothing ("…폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다",
+                # 약사법 제93조제1항제2호의3) speaks for that 호 itself (#112)
+                tied = [h for h, _ in ckeys]
+                entry = {"matched_via": "penal_article", "names_article": any(h.get("own") for h in tied),
+                         "reference": _hit_label(tied[0]), "reference_role": "direct"}
             else:
                 wm = _WIDE_RE.search(m_c)
                 if wm:
@@ -1230,7 +1262,10 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                     named = {r["조"] for r in pos_c if r["조"]}
                     tied = [h for h, _ in ckeys if h.get("own") and named & arts_of(h.get("text", ""))]
                     if tied:
-                        labels = list(dict.fromkeys(_ref_label(r) for r in pos_c if r["조"]))
+                        # the scope lists the duty articles named outside parentheses ("제21조제2항(제40조의2제4항에서
+                        # 준용하는 경우를 포함한다)": 제21조제2항 only)
+                        direct = [r for r in pos_c if r["조"] and _role(m_c, r["start"]) == "direct"]
+                        labels = list(dict.fromkeys(_ref_label(r) for r in (direct or [r for r in pos_c if r["조"]])))
                         entry = {"matched_via": "own_article_duties", "names_article": True, "reference": ", ".join(labels),
                                  "reference_role": "direct", "article_scope": labels}
 
@@ -1298,6 +1333,12 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                         entry["role_confidence"] = "low"    # the penal clause itself may only describe the article
                 if xs:
                     entry["exceptions"] = list({(x["type"], x["reference"], x["text"]): x for x in xs}.values())
+            if (entry is not None and art.get("by_wording") and kind == "other" and entry["matched_via"] != "penal_article"
+                    and not (entry["matched_via"] == "article" and any(h.get("own") for h, _ in keys))):
+                # a bare "공소를 제기할 수 없다" in an article found by its wording only counts when it names a penal clause
+                # of the answer or the penal article queried itself; naming a duty or procedure article is not enough
+                # (가정폭력처벌법 제16조 for 제40조) (#112 review)
+                entry = None
             if entry is not None and subset:
                 entry["offence_subset"] = True      # "제1항의 죄 중 …": only some offences of the clause
                 entry["role_confidence"] = "low"
@@ -1395,13 +1436,22 @@ def _prerequisite(masked: str, refs: list[dict]) -> Optional[str]:
     if not m:
         return None
     end = m.end()
-    tail = re.match(r"[^\s,.]{0,4}\s*(?:경우|때)", text[end:cut])     # "친족" -> "친족인 경우"
+    kin = re.match(r"친족|배우자|동거|직계|가족", m.group(0))
+    # "친족" -> "친족인 경우"; "직계" -> "직계혈족ㆍ배우자ㆍ동거친족 또는 그 배우자 간"
+    tail = re.match(r"[^.,]{0,40}?(?:\s간|사이|경우|때)" if kin else r"[^\s,.]{0,4}\s*(?:경우|때)", text[end:cut])
     if tail and not m.group(0).endswith(("경우", "때")):
         end += tail.end()
     head = text[:m.start()]
     k = len(head) - len(head.rstrip())
     word_start = len(head.rstrip()) if k else len(head) - len(re.search(r"\S*$", head).group(0))   # "회수한 경우": from "회수"
-    words = text[:word_start].split()[-2:]
+    words = text[:word_start].split()[-4:]
+    # start after the subject or a masked reference: "…지은 사람이 | 피해자의 친족인 경우", "…작성한 자가 | 그 수표를
+    # 회수한 경우", "「…」 §에 따른 | 보험 또는 공제에 가입된 경우"
+    for i in range(len(words) - 1, -1, -1):
+        w = words[i]
+        if (len(w) >= 2 and w[-1] in "이가" and w not in ("같이",)) or re.search(r"[§¶\d()]|따른$|의한$|^다만", w):
+            words = words[i + 1:]
+            break
     while words and words[0] in ("는", "은", "이", "가", "을", "를", "의", "에", "도", "와", "과"):
         words = words[1:]           # a particle left over from a masked reference ("제2항의 죄는 …")
     wording = " ".join(words + [text[word_start:end]])

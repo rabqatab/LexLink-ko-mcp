@@ -1900,3 +1900,66 @@ def test_nested_condition_in_a_proviso_item_covers_the_clause_it_hangs_on():
                                                    "반하여 처벌하지 못한다)에 해당하는 행위를 한 경우"}]})])
     nested = [c for c in _conds(body, 84) if c.get("nested_in_proviso")]
     assert [(c["kind"], c["applies_to"], c["assertion"]) for c in nested] == [("반의사불벌", ["제84조제1항제4호"], "candidate")]
+
+
+# ---------------------------------------------------------------------------
+# #112 review: 재소 금지, 호 단서 without a reference, 미수범, prerequisite wording, "중 … 위반" statement
+# ---------------------------------------------------------------------------
+
+def test_refiling_bar_is_no_condition_and_untitled_other_needs_a_penal_clause():
+    # 가정폭력처벌법 제16조 "…보호처분이 확정된 경우에는 … 같은 범죄사실로 다시 공소를 제기할 수 없다"
+    assert ap.condition_kind("제40조에 따른 보호처분이 확정된 경우에는 그 행위자에 대하여 같은 범죄사실로 다시 공소를 제기할 수 없다.") is None
+    body = law_body(extra_articles=[
+        _art(99, "벌칙", paras=[{"항번호": "①", "항내용": "① 제52조에 따른 처분을 이행하지 아니한 자는 2년 이하의 징역에 처한다."}]),
+        _heading("제3장 보칙"),
+        _art(100, "처분의 효력", text="제100조(처분의 효력) 제52조에 따른 처분이 있는 경우에는 그 행위자에 대하여 공소를 제기할 수 없다."),
+    ])
+    assert _conds(body, 52) == []          # names the procedure article 제52조 only, not a penal clause of the answer
+
+
+def test_item_proviso_without_a_reference_is_about_that_item():
+    # 약사법 제93조제1항제2호의3 "…폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다."
+    # 주민등록법 제37조제1항제10호 "…다만, 직계혈족ㆍ배우자ㆍ동거친족 또는 그 배우자 간에는 … 공소를 제기할 수 없다."
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
+         "호": [{"호번호": "1.", "호내용": "1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다."},
+                {"호번호": "2.", "호내용": "2. 제52조를 위반한 자"},
+                {"호번호": "3.", "호내용": "3. 다른 사람의 번호를 부정하게 사용한 자. 다만, 직계혈족ㆍ배우자ㆍ동거친족 또는 그 배우자 간에는 "
+                                       "피해자가 명시한 의사에 반하여 공소를 제기할 수 없다."}]}])])
+    (c,) = _conds(body, 39)
+    assert (c["item"], c["kind"], c["assertion"], c["applies_to"]) == ("제1호", "반의사불벌", "asserted", ["제97조제1항제1호"])
+    assert _conds(body, 52) == []
+    cs = {c["item"]: c for c in _conds(body, 97)}
+    assert cs["제1호"]["assertion"] == "asserted"
+    assert cs["제3호"]["assertion"] == "candidate"
+    assert "전제 요건(직계혈족ㆍ배우자ㆍ동거친족 또는 그 배우자 간)" in cs["제3호"]["candidate_reasons"]
+
+
+def test_kinship_mutatis_reaches_the_attempt_articles():
+    # 형법 제342조 "제329조 내지 제341조의 미수범은 처벌한다" (344 "…또는 미수범에 준용한다"), 제352조 (354 "본장의 죄")
+    body = law_body(extra_articles=PENAL_CODE_112 + [
+        _heading("제38장 절도와 강도의 죄"),
+        _art(342, "미수범", text="제342조(미수범) 제329조 내지 제341조의 미수범은 처벌한다."),
+        _heading("제39장 사기와 공갈의 죄"),
+        _art(352, "미수범", text="제352조(미수범) 제347조 내지 제348조의2, 제350조와 제351조의 미수범은 처벌한다."),
+    ])
+    # the extra headings repeat the chapters, so 344/354 and 342/352 share them
+    (c,) = _conds(body, 342)
+    assert (c["article"], c["assertion"], c["applies_to"], c["attempt"]) == ("제344조", "candidate", ["제342조"], True)
+    assert c["reference"] == "제329조부터 제332조까지의 미수범"
+    (c,) = _conds(body, 352)
+    assert (c["article"], c["assertion"], c["applies_to"]) == ("제354조", "candidate", ["제352조"])
+
+
+def test_prerequisite_wording_starts_after_the_subject():
+    body = law_body(extra_articles=PENAL_CODE_112)
+    assert "전제 요건(피해자의 친족인 경우)" in _conds(body, 329)[0]["candidate_reasons"]
+    assert ap._prerequisite("교통사고를 일으킨 차가 § 에 따른 보험 또는 공제에 가입된 경우에는 공소를 제기할 수 없다", []) \
+        == "보험 또는 공제에 가입된 경우"
+
+
+def test_item_proviso_statement_names_the_duty_within_the_item(tool):
+    # "제87조의2제2항제2호 중 제12조제3항 위반(반의사불벌)"
+    FakeClient.bodies["5001"] = law_body(extra_articles=MEDICAL_LIKE)
+    st = tool(law_name="시험법", article=52)["statement"]
+    assert "처벌 조건 조항 1건(prosecution_conditions): 제98조제2항제2호 중 제52조 위반(반의사불벌)" in st
