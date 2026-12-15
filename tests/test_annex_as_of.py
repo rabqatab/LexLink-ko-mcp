@@ -1,0 +1,420 @@
+"""Offline tests for the 별표 as of a date (#124): annex_as_of and article_penalties(as_of).
+
+Synthetic fixtures only. The fake law.go.kr answers name searches like the real one (measured 2026-12-16): every
+연혁/현행/시행예정 row of the matching laws, sorted by name and, within one law, newest 시행일 first, numbered by ``id``;
+a 법령ID history (LID) newest first with sort=efdes; and one whole body per (MST, efYd)."""
+
+import json
+
+import pytest
+
+import lexlink.server as server_mod
+from lexlink import article_penalties as ap
+from lexlink.tool_policy import TOOL_POLICIES
+
+from test_article_penalties import REAL_SHAPE, law_body, _art
+
+TODAY = "20261216"
+
+# the same table drawn with heavy/mixed lines, as older 별표 are (근로기준법 시행령 별표 7, 2012-2018)
+HEAVY_SHAPE = """[별표 2] <개정 2014.9.24.>
+  과태료의 부과기준(제60조 관련)
+   1. 일반기준
+    가. 일반기준은 최근 1년간 같은 위반행위로 과태료 부과처분을 받은 경우에 적용한다.
+   2. 개별기준
+┏━━━━━━━━━━━━━━━━━┯━━━━━━┯━━━━━━━━━━━━━┓
+┃위반행위                          │근거 법조문 │과태료 금액(만원)         ┃
+┃                                  │            ├──┬──┬───────┨
+┃                                  │            │1차 │2차 │3차 이상      ┃
+┠─────────────────┼──────┼──┼──┼───────┨
+┃                                  │            │    │    │              ┃
+┃가. 법 제13조에 따른 요구가 있는  │법 제33조   │    │    │              ┃
+┃경우에 보고ㆍ출석하지 않은 경우   │제1항제1호  │    │    │              ┃
+┃ 1) 보고 또는 출석을 하지 않은 경 │            │40  │80  │160           ┃
+┃우                                │            │    │    │              ┃
+┃ 2) 거짓된 보고를 한 경우         │            │200 │200 │200           ┃
+┃                                  │            │    │    │              ┃
+┃나. 법 제14조에 따른 게시 또는 비 │법 제33조   │20  │40  │80            ┃
+┃치의무를 위반한 경우              │제1항제1호  │    │    │              ┃
+┗━━━━━━━━━━━━━━━━━┷━━━━━━┷━━┷━━┷━━━━━━━┛
+"""
+
+# an old table whose 근거 column is titled "해당 법조문" and whose amounts are one column
+OLD_COLUMN_SHAPE = """  과태료의 부과기준
+┏━━━━━━━━━━━━━━━━━━━━┯━━━━━━━━┯━━━━┓
+┃위반행위                                │해당 법조문     │금액    ┃
+┠────────────────────┼────────┼────┨
+┃1. 법 제14조에 따른 게시의무를 위반한 자│법 제33조제1항  │100만원 ┃
+┃2. 법 제39조를 위반한 자                │법 제33조제1항  │300만원 ┃
+┗━━━━━━━━━━━━━━━━━━━━┷━━━━━━━━┷━━━━┛
+"""
+
+
+def unit(text, *, no="0002", br="00", title="과태료의 부과기준(제60조 관련)", kind="별표", ef="20150101"):
+    return {"별표번호": no, "별표가지번호": br, "별표구분": kind, "별표제목": title, "별표시행일자": ef,
+            "별표서식PDF파일링크": "/LSW/flDownload.do?flSeq=9", "별표서식파일링크": "/LSW/flDownload.do?flSeq=8",
+            "별표내용": [text.splitlines()]}
+
+
+def body(name, ef, *units, arts=None):
+    law = {"기본정보": {"법령명_한글": name, "시행일자": ef}, "조문": {"조문단위": arts or [_art(1, "목적")]}}
+    if units:
+        law["별표"] = {"별표단위": list(units)}
+    return {"법령": law}
+
+
+def row(name, law_id, mst, ef, announced, status="연혁", kind="법률"):
+    return {"현행연혁코드": status, "법령일련번호": mst, "법령명한글": name, "법령구분명": kind, "소관부처명": "시험부",
+            "공포번호": mst[-3:], "법령ID": law_id, "시행일자": ef, "공포일자": announced, "법령약칭명": "",
+            "제개정구분명": "일부개정"}
+
+
+LAW = "시험법"
+DEC = "시험법 시행령"
+LAW_ROWS = [row(LAW, "999001", "5001", "20260101", "20251201", "현행"),
+            row(LAW, "999001", "4001", "20150101", "20141201")]
+DEC_ROWS = [row(DEC, "999002", "6002", "20270101", "20261201", "시행예정", "대통령령"),
+            row(DEC, "999002", "5002", "20260101", "20251201", "현행", "대통령령"),
+            row(DEC, "999002", "4502", "20200701", "20200101", kind="대통령령"),    # a staged MST: 2020-01-01 and 2020-07-01
+            row(DEC, "999002", "4502", "20200101", "20200101", kind="대통령령"),
+            row(DEC, "999002", "4002", "20150101", "20141201", kind="대통령령")]
+
+
+class Fake:
+    calls: list = []
+    rows: list = []
+    bodies: dict = {}
+    page_size: int = 100
+
+    def __init__(self, *a, **k):
+        pass
+
+    @staticmethod
+    def _answer(rows, total=None):
+        rows = [dict(r, id=str(i + 1)) for i, r in enumerate(rows)]
+        return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+            {"LawSearch": {"target": "eflaw", "totalCnt": str(total if total is not None else len(rows)), "page": 1,
+                           "law": rows}}, ensure_ascii=False)}
+
+    def get(self, endpoint, params, response_type="JSON"):
+        Fake.calls.append((endpoint, dict(params)))
+        if endpoint == "/DRF/lawSearch.do":
+            if params.get("LID"):
+                rows = sorted((r for r in Fake.rows if r["법령ID"] == params["LID"]),
+                              key=lambda r: r["시행일자"], reverse=True)
+                page = int(params.get("page") or 1)
+                return self._answer(rows[(page - 1) * 100: page * 100], len(rows))
+            q = (params.get("query") or "").replace(" ", "")
+            rows = [r for r in Fake.rows if q in r["법령명한글"].replace(" ", "")]
+            if params.get("nw") == "3":
+                rows = [r for r in rows if r["현행연혁코드"] == "현행"]
+            rows.sort(key=lambda r: r["시행일자"], reverse=True)
+            rows.sort(key=lambda r: r["법령명한글"])       # stable: name, then newest 시행일 first
+            return self._answer(rows[:Fake.page_size], len(rows))
+        key = (str(params.get("MST")), str(params.get("efYd")))
+        if key not in Fake.bodies:
+            return {"status": "error", "error_code": "NOT_FOUND", "message": "일치하는 법령이 없습니다", "request_id": "f"}
+        return {"status": "ok", "request_id": "f", "upstream_type": "JSON",
+                "raw_content": json.dumps(Fake.bodies[key], ensure_ascii=False)}
+
+
+def law_bodies():
+    return {("5001", "20260101"): {"법령": {**law_body()["법령"], "기본정보": {"법령명_한글": LAW, "시행일자": "20260101"}}},
+            ("4001", "20150101"): {"법령": {**law_body()["법령"], "기본정보": {"법령명_한글": LAW, "시행일자": "20150101"}}},
+            ("6002", "20270101"): body(DEC, "20270101", unit(REAL_SHAPE, ef="20270101")),
+            ("5002", "20260101"): body(DEC, "20260101", unit(REAL_SHAPE, ef="20260101")),
+            ("4502", "20200701"): body(DEC, "20200701", unit(OLD_COLUMN_SHAPE, ef="20200701")),
+            ("4502", "20200101"): body(DEC, "20200101", unit(HEAVY_SHAPE.replace("40  │80  │160", "45  │90  │180"), ef="20200101")),
+            ("4002", "20150101"): body(DEC, "20150101", unit(HEAVY_SHAPE), unit("서식", no="0001", kind="서식"))}
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", Fake)
+    monkeypatch.setattr(server_mod, "_today", lambda: TODAY)
+    monkeypatch.setenv("OC", "test")
+    Fake.calls, Fake.rows, Fake.bodies, Fake.page_size = [], LAW_ROWS + DEC_ROWS, law_bodies(), 100
+    from lexlink.cache import get_cache
+    get_cache().invalidate()
+    server = server_mod.create_server()
+
+    def call(tool, **kw):
+        get_cache().invalidate()
+        Fake.calls = []
+        return server._tool_manager.get_tool(tool).fn(**kw)
+    yield call
+    get_cache().invalidate()
+
+
+def services():
+    return [(p.get("MST"), p.get("efYd")) for e, p in Fake.calls if e == "/DRF/lawService.do"]
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def test_normalize_box_keeps_lengths_and_reads_heavy_tables():
+    assert ap.normalize_box("┏━┯┓┃┠─┼┨┗━┷┛╋║═") == "┌─┬┐│├─┼┤└─┴┘┼│─"
+    assert len(ap.normalize_box(HEAVY_SHAPE)) == len(HEAVY_SHAPE)
+    assert ap.box_tables(HEAVY_SHAPE) == []                       # the light-only reader does not see it
+    res = ap.annex_rows(unit(HEAVY_SHAPE))
+    assert res["parsed"] and res["unit"] == "만원" and res["columns"]["amounts"] == ["1차", "2차", "3차이상"]
+    ga, na = res["rows"]
+    assert ga["basis"] == "법 제33조제1항제1호" and ga["sub_rows"][0]["amounts"] == {"1차": "40", "2차": "80", "3차이상": "160"}
+    assert na["amounts"]["1차"] == "20"
+
+
+def test_fine_rows_default_path_is_unchanged_and_normalize_is_opt_in():
+    u = unit(HEAVY_SHAPE)
+    assert ap.fine_rows_for(u, 14, 0)["parsed"] is False            # current-text behaviour kept (#124 regression rule)
+    res = ap.fine_rows_for(u, 14, 0, normalize=True)
+    assert res["parsed"] and [r["label"] for r in res["rows"]] == ["나."]
+    assert res["rows"][0]["source_lines"][0].startswith("┃나.")     # the published (heavy) line, not the normalized one
+    assert res["header_lines"][0].startswith("┏")
+    old = ap.fine_rows_for(unit(OLD_COLUMN_SHAPE), 14, 0, normalize=True)
+    assert old["columns"]["basis"] == "해당법조문" and old["rows"][0]["amounts"] == {"금액": "100만원"}
+    assert ap.parse_fine_table(ap.box_tables(ap.normalize_box(OLD_COLUMN_SHAPE))[0])["columns"]["basis"] is None
+
+
+def test_parse_annex_no():
+    assert ap.parse_annex_no(7) == (7, 0) and ap.parse_annex_no("별표 7") == (7, 0) and ap.parse_annex_no("[별표 7의2]") == (7, 2)
+    assert ap.parse_annex_no("7-2") == (7, 2) and ap.parse_annex_no("7", 3) == (7, 3)
+    for bad in ("", None, "칠", "7의2의3", True):
+        with pytest.raises(ValueError):
+            ap.parse_annex_no(bad)
+    with pytest.raises(ValueError):
+        ap.parse_annex_no("7의2", 3)
+
+
+def test_text_state():
+    assert ap.annex_text_state("[별표 2]\n과태료의 부과기준") == "empty"
+    assert ap.annex_text_state(HEAVY_SHAPE) == "text"
+
+
+# ---------------------------------------------------------------------------
+# annex_as_of
+# ---------------------------------------------------------------------------
+
+def test_annex_as_of_reads_the_version_in_force(fake):
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="2016-03-01")
+    assert out["status"] == "ok" and out["in_force"] is True and list(out)[0] == "statement"
+    assert out["version"]["mst"] == "4002" and out["version"]["effective_date"] == "20150101"
+    assert out["in_force_period"] == {"start": "20150101", "end": "20191231", "end_inclusive": True, "open_ended": False}
+    assert services() == [("4002", "20150101")]                  # never the current body
+    assert [r["label"] for r in out["rows"]] == ["가.", "나."] and out["rows"][1]["amounts"]["1차"] == "20"
+    assert out["table"]["amount_unit"] == "만원" and out["rows_total"] == 2 and out["next_offset"] is None
+    assert "20160301" in out["statement"] and "MST 4002" in out["statement"] and "시행 20150101" in out["statement"]
+    assert out["source_url"].endswith("lsiSeq=4002&efYd=20150101")
+    assert out["annex"]["pdf_url"].startswith("https://www.law.go.kr/") and out["annex"]["text_available"] is True
+    assert out["upstream_calls"] <= TOOL_POLICIES["annex_as_of"]["upstream_calls"] == 5
+    assert len([1 for e, _ in Fake.calls if e == "/DRF/lawSearch.do"]) == 1   # the name page held the history
+
+
+def test_annex_as_of_staged_mst_reads_each_date(fake):
+    a = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20200301")
+    b = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20200701")
+    assert a["version"]["mst"] == b["version"]["mst"] == "4502"
+    assert a["version"]["effective_date"] == "20200101" and b["version"]["effective_date"] == "20200701"
+    assert a["rows"][0]["sub_rows"][0]["amounts"]["1차"] == "45"
+    assert b["table"]["columns"]["amounts"] == ["금액"] and b["rows"][0]["amounts"] == {"금액": "100만원"}
+    assert a["staged"]["later_date_of_staged_mst"] is False and b["staged"]["later_date_of_staged_mst"] is True
+    assert b["staged"]["mst_effective_dates"] == ["20200101", "20200701"] and "단계 시행" in b["statement"]
+    assert a["promulgated_not_yet_effective"][0]["effective_date"] == "20200701"
+
+
+def test_annex_as_of_not_yet_effective_and_default_today(fake):
+    out = fake("annex_as_of", law_name=DEC, annex_no=2)
+    assert out["as_of"] == TODAY and out["version"]["mst"] == "5002"
+    assert out["promulgated_not_yet_effective"][0]["mst"] == "6002" and "시행 전인 개정 1건" in out["statement"]
+    fut = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20270301")
+    assert fut["version"]["mst"] == "6002" and fut["not_yet_effective_today"] is True
+    assert "오늘 기준 아직 시행 전" in fut["statement"] and any("미래 날짜" in w for w in fut["warnings"])
+
+
+def test_annex_as_of_text_view_offsets_and_article_filter(fake):
+    out = fake("annex_as_of", law_name=DEC, annex_no="별표 2", as_of="20160301", view="text")
+    lines = HEAVY_SHAPE.splitlines()
+    assert out["text"]["lines"] == [ln.rstrip() for ln in lines] and out["lines_total"] == len(lines)
+    nxt = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301", view="text", offset=5)
+    assert nxt["text"]["lines"][0] == lines[5].rstrip() and nxt["text"]["line_offset"] == 5
+    only = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301", article=14)
+    assert [r["label"] for r in only["rows"]] == ["나."] and only["rows_total"] == 1 and "법 제14조를" in only["statement"]
+    sub = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301", article=13)   # named by the parent row
+    assert [r["label"] for r in sub["rows"]] == ["가."] and len(sub["rows"][0]["sub_rows"]) == 2
+
+
+def test_continued_table_starting_with_a_sub_row_label_reads_siblings():
+    cont = """┌──┬──┬──┐
+│위반행위│해당 법조문│과태료 금액│
+├──┼──┼──┤
+│1) 법 제17조를 위반한 경우│법 제51조│30만원│
+│2) 법 제18조를 위반한 경우│법 제51조│50만원│
+└──┴──┴──┘"""
+    res = ap.annex_rows(unit(cont))
+    assert [(r["label"], r["amounts"]["과태료금액"]) for r in res["rows"]] == [("1)", "30만원"), ("2)", "50만원")]
+    old = ap.parse_fine_table(ap.box_tables(cont)[0])          # current-text reader unchanged
+    assert old is None or [r["label"] for r in old["rows"]] == ["1)"]
+    assert ap.fine_rows_for(unit(cont), 18, 0, normalize=True)["rows"][0]["amounts"] == {"과태료금액": "50만원"}
+
+
+def test_annex_as_of_article_filter_keeps_only_the_sub_rows_that_name_it(fake):
+    table = """┌──┬──┬──┐
+│위반행위│근거 법조문│금액│
+├──┼──┼──┤
+│가. 게시 의무 위반│법 제33조│    │
+│ 1) 법 제17조를 위반한 경우│    │30만원│
+│ 2) 법 제18조를 위반한 경우│    │50만원│
+└──┴──┴──┘"""
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit(table))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301", article=18)
+    (r,) = out["rows"]
+    assert r["matched_in"] == "sub_row" and [s["label"] for s in r["sub_rows"]] == ["2)"]
+    assert r["sub_rows"][0]["amounts"] == {"금액": "50만원"}
+
+
+def test_annex_as_of_size_budget_pages_rows(fake):
+    big = "\n".join(["┌──┬──┬──┐", "│위반행위│근거 법조문│금액│", "├──┼──┼──┤"]
+                    + [f"│{i}. 법 제14조를 위반한 경우 {'가' * 300}│법 제33조│{i}0│" for i in range(1, 91)] + ["└──┴──┴──┘"])
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit(big))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    size = len(json.dumps(out, ensure_ascii=False, indent=2))
+    assert out["rows_total"] == 90 and 0 < out["rows_returned"] < 90 and size <= 24000
+    assert out["next_offset"] == out["rows_returned"] and f"offset={out['next_offset']}" in out["statement"]
+    more = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301", offset=out["next_offset"])
+    assert more["rows"][0]["label"] == f"{out['rows_returned'] + 1}."
+
+
+def test_annex_as_of_text_not_available_never_falls_back(fake):
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit("[별표 2]\n과태료의 부과기준"))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["status"] == "ok" and out["annex"]["text_available"] is False
+    assert "rows" not in out and "text" not in out
+    assert "텍스트 본문이 제공되지 않습니다" in out["statement"] and "현행 별표로 대신하지 않았습니다" in out["statement"]
+    assert services() == [("4002", "20150101")]
+
+
+def test_annex_as_of_unreadable_table_gives_published_lines(fake):
+    broken = "┌──┬──┐\n│위반행위│금액│\n├──┼──┤\n│가. 법 제14조│10│20│\n└──┴──┘"
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit(broken))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["table"]["parsed"] is False and "rows" not in out and out["text"]["lines"] == broken.splitlines()
+    assert "표를 확실하게 읽지 못해" in out["statement"]
+
+
+def test_annex_as_of_missing_annex_before_first_and_errors(fake):
+    out = fake("annex_as_of", law_name=DEC, annex_no=9, as_of="20160301")
+    assert out["status"] == "error" and out["reason"] == "ANNEX_NOT_FOUND" and "별표 2" in " ".join(out["hints"])
+    out = fake("annex_as_of", law_name=DEC, annex_no=1, as_of="20160301")       # 서식 1 is not 별표 1
+    assert out["reason"] == "ANNEX_NOT_FOUND"
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20100101")
+    assert out["status"] == "ok" and out["in_force"] is False and out["reason"] == "BEFORE_FIRST_ENFORCEMENT"
+    assert "rows" not in out and services() == []
+    assert fake("annex_as_of", law_name="없는법", annex_no=2)["status"] == "error"
+    assert fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160231")["status"] == "error"
+    assert fake("annex_as_of", law_name=DEC, annex_no=2, view="x")["status"] == "error"
+
+
+def test_annex_as_of_body_of_another_date_is_refused(fake):
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20200101", unit(HEAVY_SHAPE))
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["status"] == "error" and out["reason"] == "BODY_EFFECTIVE_DATE_MISMATCH"
+
+
+def test_annex_as_of_short_name_page_uses_the_history_and_by_id(fake):
+    Fake.page_size = 2         # the name page holds only the two newest rows: not enough for 2016
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["version"]["mst"] == "4002"
+    lids = [p for e, p in Fake.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+    assert len(lids) == 1 and lids[0].get("sort") == "efdes"
+    out = fake("annex_as_of", law_name="999002", annex_no=2, as_of="20160301")
+    assert out["version"]["mst"] == "4002" and out["law"]["law_id"] == "999002"
+    assert not [p for e, p in Fake.calls if e == "/DRF/lawSearch.do" and p.get("query")]
+
+
+def test_annex_as_of_hard_call_cap(fake, monkeypatch):
+    import lexlink.upstream_count as uc
+    orig = uc.count_logical_call
+
+    def twice():        # every request counts twice: name + history + body = 6 > the cap of 5
+        orig()
+        orig()
+    monkeypatch.setattr(uc, "count_logical_call", twice)
+    Fake.page_size = 2
+    out = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
+    assert services() == []          # stopped before the body: no unverified answer
+
+
+def test_annex_policy():
+    pol = TOOL_POLICIES["annex_as_of"]
+    assert pol["upstream_calls"] == 5 and pol["evidence"] == "derived" and pol["category"] == "law_history"
+    assert pol["may_expose_credential"] is False
+
+
+# ---------------------------------------------------------------------------
+# article_penalties(as_of)
+# ---------------------------------------------------------------------------
+
+def test_penalties_as_of_reads_law_decree_and_annex_of_that_date(fake):
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="2016-03-01")
+    assert out["status"] == "ok" and out["as_of"] == "20160301"
+    assert out["law"]["mst"] == "4001" and out["law"]["effective_date"] == "20150101"
+    assert set(services()) == {("4001", "20150101"), ("4002", "20150101")}
+    (r,) = out["fine_schedule"]
+    assert r["label"] == "나." and r["amounts"] == {"1차": "20", "2차": "40", "3차이상": "80"}
+    assert r["source_lines"][0].startswith("┃")                         # published lines
+    src = out["fine_schedule_source"]
+    assert src["mst"] == "4002" and src["decree_effective_date"] == "20150101"
+    vu = out["versions_used"]
+    assert vu["law"]["version"]["mst"] == "4001" and vu["decree"]["version"]["mst"] == "4002"
+    st = out["statement"]
+    assert st.startswith("기준일 20160301에 시행 중이던 버전 기준(") and "시험법 MST 4001(시행 20150101" in st
+    assert "시험법 시행령 MST 4002(시행 20150101)" in st
+    assert out["source_url"].endswith("lsiSeq=4001&efYd=20150101")
+    assert out["upstream_calls"] <= 5
+
+
+def test_penalties_as_of_staged_decree_date(fake):
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20200801")
+    assert out["fine_schedule_source"]["mst"] == "4502" and out["fine_schedule_source"]["decree_effective_date"] == "20200701"
+    assert out["fine_schedule"][0]["amounts"] == {"금액": "100만원"}
+    assert out["versions_used"]["decree"]["staged"]["later_date_of_staged_mst"] is True
+    assert "단계 시행 MST의 뒤 시행일" in out["statement"]
+
+
+def test_penalties_without_as_of_is_unchanged(fake):
+    out = fake("article_penalties", law_name=LAW, article=14)
+    assert "as_of" not in out and "versions_used" not in out and not out["statement"].startswith("기준일")
+    assert out["law"]["mst"] == "5001" and out["fine_schedule_source"]["mst"] == "5002"
+
+
+def test_penalties_as_of_unavailable_annex_text_and_before_first(fake):
+    Fake.bodies[("4002", "20150101")] = body(DEC, "20150101", unit("[별표 2]\n과태료의 부과기준"))
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
+    assert out["fine_schedule"] == [] and out["fine_schedule_source"]["text_available"] is False
+    assert any("텍스트 본문이 제공되지 않습니다" in w and "현행 별표로 대신하지 않았습니다" in w for w in out["warnings"])
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20100101")
+    assert out["status"] == "error" and out["reason"] == "BEFORE_FIRST_ENFORCEMENT"
+    Fake.rows = LAW_ROWS + [r for r in DEC_ROWS if r["시행일자"] >= "20200101"]   # the 시행령 began in 2020
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
+    assert out["fine_schedule"] == [] and any("시행되기 전입니다" in w for w in out["warnings"])
+    assert ("5002", "20260101") not in services()                       # never the current 별표 instead
+
+
+def test_penalties_as_of_decree_history_over_budget_is_said(fake, monkeypatch):
+    import lexlink.upstream_count as uc
+    real = uc.run_counted
+    first = []
+
+    def fake_counted(fn):
+        r, n = real(fn)
+        if not first:
+            first.append(1)
+            return r, n + 3          # the law step used 3 calls: no room for a 시행령 history page
+        return r, n
+    monkeypatch.setattr(uc, "run_counted", fake_counted)
+    Fake.page_size = 2
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
+    assert out["fine_schedule"] == [] and any("호출 상한" in w and "현행 별표로 대신하지 않음" in w for w in out["warnings"])
+    assert ("5002", "20260101") not in services()
