@@ -1173,3 +1173,55 @@ def test_side_fields_keep_rows_the_order_cannot_place():
     # no signal anywhere: dropped as before
     out = _side_case("위 법률조항은 헌법에 위반된다.", "", "을법 제9조")
     assert out["decision_status"] == "no_adverse_decision_in_searched_set"
+
+
+# ---- final review of 73da071: 기소유예처분 취소 decisions are not kept through 참조조문 ----
+
+# live 주문 and 참조조문, verbatim (fetched 2026-12-16)
+PROSECUTION_CANCEL = [
+    ("군형법", 92, 6, "2017헌마1033",
+     "피청구인이 2017. 8. 10. 서울서부지방검찰청 2017년 형제23103호 사건에서 청구인에 대하여 한 기소유예처분은 청구인의 "
+     "평등권과 행복추구권을 침해한 것이므로 이를 취소한다.",
+     "헌법 제10조, 제11조 제1항군형법(2009. 11. 2. 법률 제9820호로 개정된 것) 제1조 제1항, 제2항군형법(2013. 4. 5. 법률 "
+     "제11734호로 개정된 것) 제92조의6"),
+    ("의료법", 56, 0, "2011헌마651",
+     "부산지방검찰청 2011년 형제49659호 의료법위반 피의사건에서 피청구인이 2011. 7. 28. 청구인에 대하여 한 기소유예처분은 "
+     "청구인의 평등권과 행복추구권을 침해한 것이므로 이를 취소한다.",
+     "헌법재판소법 제68조 제1항의료법(2009. 1. 30. 법률 제9386호로 개정된 것) 제56조 제2항 제3호, 제3항, 제89조"),
+    ("의료법", 91, 0, "2009헌마205",
+     "대전지방검 찰청 천안지청 2008년 형제28767 호 의료법위반 피의사건에서 피청구인이 2009. 1. 22. 청구인에 대하여 한 "
+     "기소유예처분은 청구인의 평등권과 행복추구권을 침해한 것이므로 이를 취소한다.",
+     "헌법 제10조, 제1조 제1항헌법재판소법 제47조 제2항의료법 (2007. 4. 11. 법률 제8366호로 전부 개정되고, 2009. 12. 31. "
+     "법률 제9906호로 개정되기 전의 것) 제27조, 제87조, 제91조 제2항"),
+]
+
+
+def _side_check(law, art, branch, case, order, ref, target=""):
+    rows = [{"헌재결정례일련번호": "1", "사건번호": case, "종국일자": "20200101", "사건명": "기소유예처분취소"}]
+    f = {"사건번호": case, "종국일자": "20200101", "사건명": "기소유예처분취소", "심판대상조문": target, "판시사항": "",
+         "참조조문": ref, "결정요지": "", "전문": f"【주　　문】{order}【이　　유】1. 사건개요"}
+    return cn.check_article(law_name=law, article=art, branch=branch, search=lambda q: {"rows": rows, "total": 1},
+                            service=lambda i: dict(f))
+
+
+@pytest.mark.parametrize("law,art,branch,case,order,ref", PROSECUTION_CANCEL)
+def test_prosecution_cancel_is_dropped_not_review_real(law, art, branch, case, order, ref):
+    """A 주문 with no article and no adverse / hedged outcome is dropped even when 참조조문 names the article
+    (73da071 made these three outcome_unknown review)."""
+    out = _side_check(law, art, branch, case, order, ref)
+    sc = out["searched_scope"]
+    assert [d["case_number"] for d in sc["dropped_no_article_in_order"]] == [case]
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set" and not out["decisions"]
+
+
+@pytest.mark.parametrize("order,status,code", [
+    ("위 법률조항은 헌법에 위반된다.", "needs_review", "adverse_unattributed"),
+    ("이 사건 법률조항은 헌법에 합치되지 아니한다.", "needs_review", "adverse_unattributed"),
+    ("위 법률조항은 헌법에 위반된다고 할 것이나 이 사건 심판청구를 기각한다.", "needs_review", "adverse_unattributed"),
+    ("이 사건 심판청구를 각하한다.", "no_adverse_decision_in_searched_set", None),
+    ("이 사건 심판청구를 기각한다.", "no_adverse_decision_in_searched_set", None),
+])
+def test_order_without_article_uses_side_fields_only_for_adverse(order, status, code):
+    out = _side_check("갑법", 7, 0, "2099헌바1", order, "갑법 제7조")
+    assert out["decision_status"] == status
+    assert [d["needs_review_code"] for d in out["decisions"]] == ([code] if code else [])

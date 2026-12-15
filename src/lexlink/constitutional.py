@@ -732,10 +732,13 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
                                 "case_name": r.get("사건명", ""), "tier": tier, "reason": "본문 미제공"})
             continue
         order_text = extract_order(fields)
-        # with no 주문 section, or a 주문 that names no article at all ("위 법률조항은 헌법에 위반된다"), 참조조문 /
-        # 결정요지 are the remaining signals (2014헌바148 lists 민법 제766조 there)
-        side = ("" if _ANY_ARTICLE_RE.search(order_text) else
-                " ".join(str(fields.get(k) or "") for k in ("참조조문", "결정요지")))
+        # 참조조문 / 결정요지 are a signal only when the 주문 cannot place the article: no 주문 section at all
+        # (2014헌바148 lists 민법 제766조 there; outcome_unknown review), or a 주문 that names no article but holds an
+        # adverse or hedged outcome ("위 법률조항은 헌법에 위반된다"; adverse_unattributed review). A 주문 with no
+        # article and no such outcome ("…기소유예처분은 … 이를 취소한다", 2017헌마1033; "…각하한다") is dropped.
+        side_ok = not order_text or (not _ANY_ARTICLE_RE.search(order_text) and any(
+            label in ADVERSE or note == "hedged" for _, _, label, note in _outcome_matches(order_text)))
+        side = (" ".join(str(fields.get(k) or "") for k in ("참조조문", "결정요지")) if side_ok else "")
         side_names = bool(side.strip()) and names_article(side, law_name, article, branch)
         if tier >= 2 and not order_text and not _clean(fields.get("심판대상조문")) and not side_names:
             # #110 review: no 주문 section, no 심판대상조문, and 참조조문 / 결정요지 do not name the article
