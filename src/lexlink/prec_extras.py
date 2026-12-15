@@ -177,8 +177,10 @@ def group_duplicate_rows(response: dict) -> dict:
     사건종류, 판결유형 and in whether 판시사항 is filled. ``ranked_data["prec"]`` keeps one row per group (preferring the
     court's own 데이터출처명 ``대법원``, then a row with a non-empty 판시사항 when the row shows it, else upstream order)
     and gives it ``same_case_ids``. ``duplicate_groups`` lists every member with 데이터출처명/판결유형/사건종류명/사건명
-    and ``differs_from_representative``, so nothing is lost when ``raw_content`` is dropped. ``rows_before_grouping`` is the
-    count before grouping; ``rank`` can have gaps and the page can hold fewer rows than ``display``. ``raw_content`` is untouched."""
+    and ``differs_from_representative``. Those summary fields are all that is left of a grouped-away row when
+    ``raw_content`` is dropped (SLIM_RESPONSE, the #106 search budget): its other fields (detail link, 사건종류코드, ...)
+    go with it; prec_service(id=<판례일련번호>) reads it. ``rows_before_grouping`` is the count before grouping; ``rank``
+    can have gaps and the page can hold fewer rows than ``display``. This function leaves ``raw_content`` untouched."""
     ranked, rows = _prec_rows(response)
     if ranked is None or len(rows) < 2:
         return response
