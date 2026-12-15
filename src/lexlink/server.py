@@ -7146,9 +7146,18 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         _COND_CAND = {"반의사불벌": "반의사불벌 관련 문구", "친고": "고소 관련 문구", "고발필요": "고발 관련 문구",
                       "other": "공소 제한 문구"}
 
+        def _in_item(c: dict) -> bool:     # an 호 단서 naming the queried article (#112): "제88조제1호 중 제19조 위반"
+            return bool(c.get("item_proviso")) and c["matched_via"] == "article"
+
+        def _where(c: dict) -> str:
+            where = c["article"] + (c["paragraph"] or "") + (c["item"] or "")
+            if _in_item(c):
+                where += " 중 " + "·".join(c.get("article_scope") or [c["reference"]]) + " 위반"
+            return where
+
         def _names(c: dict) -> list:
             notes = []
-            if c.get("article_scope"):
+            if c.get("article_scope") and not _in_item(c):
                 notes.append("·".join(c["article_scope"]) + " 위반에 한함")
             if c["matched_via"] != "article" and c.get("applies_to"):
                 at = c["applies_to"]
@@ -7159,7 +7168,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             """An asserted condition (ap._assess): every exception full or none, no prerequisite."""
             xs = c.get("exceptions") or []
             not_, free = _COND_NOT.get(c["kind"], _COND_NOT["other"])
-            where = c["article"] + (c["paragraph"] or "") + (c["item"] or "")
+            where = _where(c)
             if c["applies"] is False:
                 full = list(dict.fromkeys(x["reference"] for x in xs if x["type"] == "full"))
                 return (f"{where}({not_}(단서로 제외" + (f": {'·'.join(full)}" if full else "") + ")"
@@ -7170,12 +7179,16 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return where + "(" + _COND_LABEL.get(c["kind"], c["kind"]) + ("; " + ", ".join(notes) if notes else "") + ")"
 
         def _cand_brief(c: dict) -> str:
-            where = c["article"] + (c["paragraph"] or "") + (c["item"] or "")
+            where = _where(c)
             notes = _names(c) + list(c.get("candidate_reasons") or [])
             vm = c.get("via_mutatis_mutandis")
-            if vm:
+            if vm and not vm.get("same_law"):     # a same-law 준용 is named in candidate_reasons ("제328조 준용")
                 notes.append(f"{vm.get('law', '다른 법')} {vm.get('article', '')} 준용".replace("  ", " "))
-            return where + "(" + _COND_CAND.get(c["kind"], "공소 제한 문구") + ("; " + ", ".join(notes) if notes else "") + ")"
+            # an attempt article reached by 준용 says how far the 준용 goes ("제344조(제329조부터 제332조까지의 미수범에 준용; …)"),
+            # so that 형법 제342조 does not read as covering every 미수범 it lists (강도 미수)
+            scope = f"{c['reference']}에 준용; " if c.get("attempt") and c.get("reference") else ""
+            return (where + "(" + scope + _COND_CAND.get(c["kind"], "공소 제한 문구") + ("; " + ", ".join(notes) if notes else "")
+                    + ")")
 
         def _cond_tail(shown: int) -> str:
             sure_c = [c for c in conditions if c.get("assertion") == "asserted"]
