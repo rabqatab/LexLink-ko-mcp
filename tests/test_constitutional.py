@@ -298,7 +298,7 @@ def test_budget_unread_candidates_make_it_incomplete(check):
     assert sc["scanned"] == 2 and len(sc["not_scanned"]) == 6 and out["upstream_calls"] == 2 + 2
     assert sc["other_title_rows_not_scanned"] == 2
     assert out["decision_status"] in ("adverse_decision_found", "incomplete_search")
-    assert any("후보 8건 중 읽은 후보 2건(이 조문을 다룬 결정 2건, 쓸 수 없는 후보 0건), 읽지 못한 후보 6건" in c
+    assert any("후보 8건 중 읽은 후보 2건(이 조문을 다룬 결정 2건, 관련 없는 후보 0건, 쓸 수 없는 후보 0건), 읽지 못한 후보 6건" in c
                for c in out["caveats"])
     LISTS["형법 제999조"] = [row(n) for n in ("2015헌바67", "2014헌마276")]
     ORDERS_TITLE = {"형법 제999조": "형법 제999조 위헌소원"}
@@ -503,7 +503,7 @@ GACHUK = "가축분뇨의 관리 및 이용에 관한 법률"
     ("89헌가97", "국유재산법", 5, "한정위헌"),         # "…에 대하여 적용하는 것은 헌법에 위반된다"
     ("92헌가6", "지방재정법", 74, "한정위헌"),         # "…이를 적용하는 것이 헌법에 위반된다"
     ("2024헌바22", DEMO, 22, "헌법불합치"),            # "…헌법에 합치되지 아니함을 확인한다" (was 각하, unattributed)
-    ("2024헌바22", DEMO, 6, "합헌"),                   # inner in sentence 1, the subject of sentence 2
+    # 2024헌바22 for 집시법 제6조 (합헌 in sentence 2) moved to test_part_inner_next_to_own_holding_is_review_real
     ("2021헌바301", "공직선거법", 90, "헌법불합치"),
     ("2021헌바301", "공직선거법", 256, "헌법불합치"),
     ("2021헌바301", "공직선거법", 58, "합헌"),
@@ -862,7 +862,7 @@ def test_unread_other_title_candidates_are_incomplete_never_clean(check):
     sc = out["searched_scope"]
     assert out["decision_status"] == "incomplete_search"
     assert sc["candidates"] == 2 and sc["other_title_rows_not_scanned"] == 1
-    assert "후보 2건 중 읽은 후보 1건(이 조문을 다룬 결정 1건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
+    assert "후보 2건 중 읽은 후보 1건(이 조문을 다룬 결정 1건, 관련 없는 후보 0건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
     assert sc["incomplete_only_other_titles"] is True
     assert any("다른 법령만 있거나 법령명이 없는 후보 1건" in c for c in out["caveats"])
 
@@ -978,7 +978,7 @@ def test_candidate_without_order_and_target_is_unread_never_dropped(check):
     assert sc["unscannable"][0]["case_number"] == "2003헌마127" and sc["unscannable"][0]["reason"].startswith("주문·심판대상조문 없음")
     assert sc["incomplete_only_other_titles"] is True
     # read but not usable counts as read, the same way in the statement and the caveat
-    assert "후보 1건 중 읽은 후보 1건(이 조문을 다룬 결정 0건, 쓸 수 없는 후보 1건), 읽지 못한 후보 0건" in out["statement"]
+    assert "후보 1건 중 읽은 후보 1건(이 조문을 다룬 결정 0건, 관련 없는 후보 0건, 쓸 수 없는 후보 1건), 읽지 못한 후보 0건" in out["statement"]
 
 
 def test_unread_tier1_is_not_other_titles_only(check):
@@ -996,7 +996,7 @@ def test_incomplete_statement_counts_read_and_dropped(check):
     finally:
         del LISTS["민법 제996조"]
     assert out["decision_status"] == "incomplete_search"
-    assert "후보 3건 중 읽은 후보 2건(이 조문을 다룬 결정 0건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
+    assert "후보 3건 중 읽은 후보 2건(이 조문을 다룬 결정 0건, 관련 없는 후보 2건, 쓸 수 없는 후보 0건), 읽지 못한 후보 1건" in out["statement"]
 
 
 @pytest.mark.parametrize("order,article,law,state", [
@@ -1028,10 +1028,12 @@ def test_review_followups_synthetic(order, article, law, state):
     assert _state(_rec(order, article, law)) == state
 
 
-def test_part_inner_next_to_own_holding_stays_clean_real():
-    """2024헌바22 (live): 집시법 제6조 is inside the 중-description of the 헌법불합치 제22조 and 합헌 on its own: clean."""
+def test_part_inner_next_to_own_holding_is_review_real():
+    """2024헌바22 (live): 집시법 제6조 is 합헌 on its own (sentence 2) and inside the 중-description of the 헌법불합치
+    제22조 제2항 (sentence 1). An adverse inner outcome is never hidden by the article's own 합헌: review (the only
+    real-corpus change of the third review, clean -> review)."""
     rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2024헌바22"), 6, 0, DEMO)
-    assert rec["outcome"] == "합헌" and _state(rec) == "clean"
+    assert rec["outcome"] == "합헌" and _state(rec) == "REV" and rec["needs_review_code"] == "inner_reference"
 
 
 # ---- final review: hedged "할 것", quote restore, 참조조문 / 결정요지 ----
@@ -1098,3 +1100,76 @@ def test_reference_fields_are_a_signal_without_order(check, monkeypatch):
         del LISTS["민법 제766조"], ORDERS["9301"]
     assert out["decision_status"] == "needs_review" and not out["searched_scope"]["unscannable"]
     assert out["decisions"][0]["needs_review_code"] == "outcome_unknown"
+
+
+# ---- third review: quotes with two designators, 중-descriptions, side fields ----
+
+RESTORE2 = [   # reviewer's restore2.txt (the queried law as a later designator inside one quote)
+    "갑법 시행령 제3조 중 ‘을법 제6조 및 갑법 제5조’ 부분 및 제7조는 헌법에 위반된다. 갑법 제7조는 헌법에 위반되지 아니한다.",
+    "갑법 시행령 제3조 중 ‘을법 제6조, 갑법 제5조’ 부분 및 제7조는 헌법에 위반된다. 갑법 제7조는 헌법에 위반되지 아니한다.",
+    "갑법 시행령 제3조 중 ‘부칙 제6조 및 갑법 제5조’ 부분 및 제7조는 헌법에 위반된다. 갑법 제7조는 헌법에 위반되지 아니한다.",
+    "갑법 시행령 제3조 중 ‘갑법 시행규칙 제6조 및 갑법 제5조’ 부분 및 제7조는 헌법에 위반된다. 갑법 제7조는 헌법에 위반되지 "
+    "아니한다.",
+]
+
+
+@pytest.mark.parametrize("order", RESTORE2)
+def test_quote_with_the_queried_law_as_second_designator(order):
+    """main read 제7조 as 갑법's (adverse); 9be4753 handed it back to the 시행령 (clean). Now never clean."""
+    assert _state(_rec(order, 7, "갑법")) in ("ADV", "REV")
+
+
+@pytest.mark.parametrize("order,article,state", [
+    # S1: a designator inside a 중-description does not scope the next subject item
+    ("1. 갑법 제5조 중 갑법 시행령 제5조 제1항에 관한 부분ㆍ제7조는 헌법에 합치되지 아니한다.", 7, "ADV"),
+    ("1. 갑법 제5조 중 갑법 시행령 제5조 제1항에 관한 부분ㆍ제7조는 헌법에 합치되지 아니한다. 2. 갑법 제3조는 헌법에 위반되지 "
+     "아니한다.", 7, "ADV"),
+    ("1. 갑법 제5조 중 갑법 시행령 제5조 제1항에 관한 부분, 제7조는 헌법에 위반된다. 2. 갑법 시행령 제3조의 ‘갑법 제5조’ "
+     "부분 및 제7조에 대한 심판청구를 각하한다.", 7, "ADV"),
+    ("1. 부칙 제5조 중 갑법 시행령 제5조 제1항에 관한 부분ㆍ제7조은 헌법에 합치되지 아니한다. 2. 갑법 시행령 제3조 제2항의 "
+     "‘구 갑법(2000. 1. 1. 법률 제1호로 개정된 것) 제5조 제1항에 따른’ 부분 및 제7조 제1항이 제3조 제2항에 규정된 사항은 "
+     "헌법에 위반되지 아니한다.", 7, "REV"),
+    # a 시행령 subject list without a 중-description: 제7조 is the 시행령's in sentence 1 and unsure under a 각하 in
+    # sentence 2; no adverse outcome reaches 갑법 제7조 (clean, as on main 706d354)
+    ("1. 갑법 시행령 제5조 및 제7조는 헌법에 위반된다. 2. 갑법 시행령 제3조의 ‘갑법 제5조’ 부분 및 제7조에 대한 심판청구를 "
+     "각하한다.", 7, "clean"),
+])
+def test_designator_inside_part_description(order, article, state):
+    assert _state(_rec(order, article, "갑법")) == state
+
+
+@pytest.mark.parametrize("order,article,state,code", [
+    # S2: leaving a quote (or a 중-description) with no designator before it keeps "no scope", so a back-reference
+    # takes the scope carried from the previous sentence (을법), not this law by default
+    ("1. 을법 제2조는 헌법에 위반되지 아니한다. 2. 제3조 중 ‘갑법 제5조’ 부분 및 같은 법 제6조는 헌법에 위반된다.", 6, "REV",
+     "other_law"),
+    ("1. 을법 제2조는 헌법에 위반되지 아니한다. 2. 제3조의 ‘갑법 제5조에 따른’ 부분, 같은 법 제6조는 헌법에 위반된다.", 6,
+     "REV", "other_law"),
+    # S1 with no designator before the description and only a 시행령 named: unsure, not the 시행령's
+    ("제5조 중 갑법 시행령 제5조 제1항에 관한 부분ㆍ제7조는 헌법에 합치되지 아니한다.", 7, "REV", "instrument_unsure"),
+])
+def test_scope_after_quote_or_description_without_designator(order, article, state, code):
+    rec = _rec(order, article, "갑법")
+    assert (_state(rec), rec["needs_review_code"]) == (state, code)
+
+
+def _side_case(order, target, ref):
+    rows = [{"헌재결정례일련번호": "1", "사건번호": "2099헌바1", "종국일자": "20990101", "사건명": "기본권 침해 위헌소원"}]
+    f = {"사건번호": "2099헌바1", "종국일자": "20990101", "사건명": "기본권 침해 위헌소원", "심판대상조문": target,
+         "판시사항": "", "참조조문": ref, "결정요지": "",
+         "전문": (f"【주　　문】{order}【이　　유】1. 사건개요" if order else "【이　　유】1. 사건개요")}
+    return cn.check_article(law_name="갑법", article=7, branch=0, search=lambda q: {"rows": rows, "total": 1},
+                            service=lambda i: dict(f))
+
+
+def test_side_fields_keep_rows_the_order_cannot_place():
+    # (b) no 주문, 심판대상조문 names another article, 참조조문 names this one: kept, outcome_unknown review
+    out = _side_case("", "갑법 제3조", "갑법 제7조")
+    assert out["decision_status"] == "needs_review" and out["decisions"][0]["needs_review_code"] == "outcome_unknown"
+    # (c) an adverse 주문 that names no article, 참조조문 names this one: adverse_unattributed review
+    out = _side_case("위 법률조항은 헌법에 위반된다.", "", "갑법 제7조")
+    assert out["decision_status"] == "needs_review"
+    assert out["decisions"][0]["needs_review_code"] == "adverse_unattributed"
+    # no signal anywhere: dropped as before
+    out = _side_case("위 법률조항은 헌법에 위반된다.", "", "을법 제9조")
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set"

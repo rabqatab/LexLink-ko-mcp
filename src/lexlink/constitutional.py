@@ -192,17 +192,11 @@ def _masked(sentence: str) -> str:
 
 
 def _ref_role(masked: str, seg_start: int, pos: int) -> str:
-    """'subject', 'inner', or 'soft' (inner only by a #115 rule: an open 을/를/이/가 description or a
-    "부분, 제N조에 관한 부분" item); a 'soft' inner adverse outcome is never hidden by a clean own one."""
-    if _is_subject(masked, seg_start, pos):
-        return "subject"
-    if (_is_subject(masked, seg_start, pos, want_kind=True) == "obj"
-            or _is_subject(masked, seg_start, pos, part_items=False)):
-        return "soft"
-    return "inner"
+    """'subject' or 'inner' (see :func:`_is_subject`)."""
+    return "subject" if _is_subject(masked, seg_start, pos) else "inner"
 
 
-def _is_subject(masked: str, seg_start: int, pos: int, want_kind: bool = False, part_items: bool = True) -> Any:
+def _is_subject(masked: str, seg_start: int, pos: int) -> bool:
     """Is the article reference at ``pos`` a subject of the next outcome, not a reference inside it?
 
     Inner references (#107 review): inside quotes or parentheses ("제20조 제3호 중 ‘제10조 본문’",
@@ -220,7 +214,7 @@ def _is_subject(masked: str, seg_start: int, pos: int, want_kind: bool = False, 
     # "부분ㆍ제7조는" starts a new subject, but "중 제3조에 관한 부분ㆍ제4조에 관한 부분" (also with "," / "및")
     # lists two parts of one description (#115 review): an item that is only "제N조 [제M항] [에 관한] 부분"
     # does not close the description ("부분ㆍ제7조 중 ‘B’ 부분" still does)
-    for d in (_AFTER_PART_ITEM_RE.finditer(masked, first.start(), pos) if part_items else ()):
+    for d in _AFTER_PART_ITEM_RE.finditer(masked, first.start(), pos):
         if _PART_ONLY_ITEM_RE.match(masked, d.end()):
             masked = masked[:d.start("sep")] + " " * (d.end("sep") - d.start("sep")) + masked[d.end("sep"):]
     seg = masked[first.start():pos]
@@ -239,8 +233,6 @@ def _is_subject(masked: str, seg_start: int, pos: int, want_kind: bool = False, 
             kind = None
         kind = mk if kind is None else ("obj" if mk == "obj" else kind)
         last = en
-    if want_kind:
-        return kind
     return _desc_closes(seg, last, len(seg), kind)
 
 
@@ -305,6 +297,14 @@ def _restored(scope: str, quoted: str) -> str:
     return "unsure" if quoted == "this" and scope == "other" else scope
 
 
+def _pop_restore(restore: list, default: str) -> tuple[int, Optional[str]]:
+    """Leave a quoted designator's scope: back to the scope before it (None when there was no designator before
+    the quote, so a later back-reference still falls back to the carried scope), or unsure per :func:`_restored`."""
+    qe, before, quoted = restore.pop()
+    r = _restored(before or default, quoted)
+    return qe, (before if r == (before or default) else r)
+
+
 def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool,
             carry: Optional[str] = None) -> tuple[Callable[[int], str], Optional[str]]:
     """Which instrument an article reference at a position belongs to (#107 review):
@@ -351,18 +351,41 @@ def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool,
             continue
         marks.append((m.start(), kind))
     marks += [(m.start(), "supp") for m in _SUPP_RE.finditer(masked)]
-    marks.sort()
     kinds = {k for _, k in marks}
+    # #115 review: "갑법 제5조 중 갑법 시행령 제5조 제1항에 관한 부분ㆍ제7조": the 시행령 named inside the 중-description
+    # does not scope 제7조. After such a description closes ("부분" + separator) the scope goes back to the one before
+    # it when that was this law / another law, else unsure (never the other instrument)
+    for d in re.finditer(r"(?<![가-힣])(?:중|가운데)(?![가-힣])", masked):
+        close = re.compile(r"부분\s*(?:[,，·ㆍ・]|및)").search(masked, d.end())
+        if close and "다." not in masked[d.end():close.start()] and any(
+                d.end() < p < close.start() and k not in ("desc_open", "desc_close") for p, k in marks):
+            marks += [(d.start(), "desc_open"), (close.end() - 1, "desc_close")]
+    marks.sort()
     default = "other" if "other" in kinds and "this" not in kinds else "this"
     resolved: list[tuple[int, str]] = []
     cur: Optional[str] = None
     # (quote end, scope before the quoted designator, the quoted designator's scope)
     restore: list[tuple[int, Optional[str], str]] = []
+    desc_saved: list[Optional[str]] = []
     for pos, kind in marks:
         while restore and restore[-1][0] <= pos:
-            qe, cur, quoted = restore.pop()
-            cur = _restored(cur or default, quoted)
-            resolved.append((qe, cur))
+            qe, cur = _pop_restore(restore, default)
+            resolved.append((qe, cur or default))
+        if kind == "desc_open":
+            desc_saved.append(cur)
+            continue
+        if kind == "desc_close":
+            if desc_saved:
+                saved = desc_saved.pop()
+                if saved is None:
+                    # no designator before the description: keep "none" (a back-reference then takes the carried
+                    # scope), unless the sentence default is the other instrument
+                    cur = None if default != "other" else "unsure"
+                    resolved.append((pos, cur or default))
+                else:
+                    cur = saved if saved in ("this", "foreign") else "unsure"
+                    resolved.append((pos, cur))
+            continue
         before = cur
         if kind == "same":
             base = cur or carry or default
@@ -379,10 +402,12 @@ def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool,
         q = next(((qs, qe) for qs, qe in quotes if qs < pos < qe), None)
         if q and art and art.start() < q[1] and not (restore and restore[-1][0] == q[1]):
             restore.append((q[1], before, cur))
+        elif q and restore and restore[-1][0] == q[1] and cur == "this":
+            # the queried law as a later designator in the same quote ("‘을법 제6조 및 갑법 제5조’") counts too
+            restore[-1] = (restore[-1][0], restore[-1][1], "this")
     while restore:
-        qe, cur, quoted = restore.pop()
-        cur = _restored(cur or default, quoted)
-        resolved.append((qe, cur))
+        qe, cur = _pop_restore(restore, default)
+        resolved.append((qe, cur or default))
 
     def scope(pos: int) -> str:
         prev = [k for p, k in resolved if p < pos]
@@ -435,7 +460,6 @@ def classify_order(order: str, article: int, branch: int, law_name: Optional[str
     other_law: list[dict] = []
     unattributed: list[dict] = []
     named = False
-    obj_inner: list[dict] = []
     carry: Optional[str] = None       # the scope a sentence ends with, for a back-reference opening the next
     for s in sentences:
         masked = _masked(s)
@@ -456,14 +480,11 @@ def classify_order(order: str, article: int, branch: int, law_name: Optional[str
         events.sort(key=lambda e: (e[0], e[1] == "out"))
         subjects: list = []       # (article, scope): this | other | foreign | unsure (see _scopes)
         inners: list = []
-        soft: list = []           # inner refs made inner by the #115 rules (an open 을/를/이/가 description, N1)
         seg_start = 0
         for pos, kind, val in events:
             if kind == "ref":
                 role = _ref_role(masked, seg_start, pos)
                 (subjects if role == "subject" else inners).append(val)
-                if role == "soft":
-                    soft.append(val)
                 continue
             label, note, end = val
             restated = span_refs.get(pos, [])
@@ -472,7 +493,6 @@ def classify_order(order: str, article: int, branch: int, law_name: Optional[str
                 # the one restated after the qualifier; an earlier, different article only describes the reading
                 arts = {r for r, _ in restated}
                 inners = inners + [x for x in subjects if x[0] not in arts]
-                soft += [x for x in subjects if x[0] not in arts]
                 subjects = [x for x in subjects if x[0] in arts]
             subjects = subjects + restated
             if (me, "this") in subjects:
@@ -489,20 +509,19 @@ def classify_order(order: str, article: int, branch: int, law_name: Optional[str
             elif (me, "foreign") in subjects or (me, "foreign") in inners:
                 other_law.append(rec)
             elif (me, "this") in inners or (me, "unsure") in inners:
-                if (me, "this") in soft or (me, "unsure") in soft:
-                    obj_inner.append(rec)     # inner only by the #115 을/를/이/가 or restated-subject rules
                 inner.append(rec)
-            subjects, inners, soft, seg_start = [], [], [], end
+            subjects, inners, seg_start = [], [], end
         if (me, "this") in subjects or (me, "unsure") in subjects:   # subjects after the last outcome
             named = True
     adverse_unattributed = [u for u in unattributed if _risky(u)]
     if mine:
         # a same-numbered 부칙 / 시행령-back-reference / other-law article under an adverse outcome is not
         # this article's outcome, but a clean 합헌 next to it must not hide it ("제2조는 합헌. 부칙 제2조는 위헌")
-        # an adverse inner outcome for this article next to a clean one of its own is review, never clean
-        # ("1. 제7조 제1항 합헌. 2. 제5조가 정하는 ‘영업’ 및 제7조 제2항은 위헌", #115 review)
+        # an adverse (or hedged) inner outcome for this article next to a clean one of its own is review, never
+        # clean ("1. 제7조 제1항 합헌. 2. 제5조가 정하는 ‘영업’ 및 제7조 제2항은 위헌", #115 review; also 2024헌바22 for
+        # 집시법 제6조: 합헌 on its own, inside the 헌법불합치 description of 제22조 제2항)
         inner_adverse = (not any(o["outcome"] in ADVERSE for o in mine)
-                         and any(_risky(o) and (o.get("note") == "hedged" or any(o is x for x in obj_inner)) for o in inner))
+                         and any(_risky(o) for o in inner))
         reason = ("adverse_unattributed" if adverse_unattributed
                   else "hedged_holding" if (any(o.get("note") == "hedged" for o in mine)
                                             and not any(o["outcome"] in ADVERSE for o in mine))
@@ -713,8 +732,9 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
                                 "case_name": r.get("사건명", ""), "tier": tier, "reason": "본문 미제공"})
             continue
         order_text = extract_order(fields)
-        # with no 주문 section, 참조조문 / 결정요지 are the remaining signals (2014헌바148 lists 민법 제766조 there)
-        side = ("" if order_text else
+        # with no 주문 section, or a 주문 that names no article at all ("위 법률조항은 헌법에 위반된다"), 참조조문 /
+        # 결정요지 are the remaining signals (2014헌바148 lists 민법 제766조 there)
+        side = ("" if _ANY_ARTICLE_RE.search(order_text) else
                 " ".join(str(fields.get(k) or "") for k in ("참조조문", "결정요지")))
         side_names = bool(side.strip()) and names_article(side, law_name, article, branch)
         if tier >= 2 and not order_text and not _clean(fields.get("심판대상조문")) and not side_names:
@@ -782,8 +802,9 @@ def _read_counts(scope: dict) -> str:
     """One wording for the statement and the caveat: rows read and dropped, and rows read but not usable
     (unscannable), count as read; only not_scanned rows are unread."""
     read = scope["scanned"] + len(scope["dropped_no_article_in_order"]) + len(scope["unscannable"])
-    return (f"후보 {scope['candidates']}건 중 읽은 후보 {read}건(이 조문을 다룬 결정 {scope['scanned']}건, 쓸 수 없는 후보 "
-            f"{len(scope['unscannable'])}건), 읽지 못한 후보 {len(scope['not_scanned'])}건")
+    return (f"후보 {scope['candidates']}건 중 읽은 후보 {read}건(이 조문을 다룬 결정 {scope['scanned']}건, 관련 없는 후보 "
+            f"{len(scope['dropped_no_article_in_order'])}건, 쓸 수 없는 후보 {len(scope['unscannable'])}건), "
+            f"읽지 못한 후보 {len(scope['not_scanned'])}건")
 
 
 CAVEATS = [
