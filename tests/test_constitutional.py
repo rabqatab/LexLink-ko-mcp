@@ -775,3 +775,28 @@ def test_middle_dots_in_law_names_are_interchangeable():
     rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2004헌가18"), 20, 0, "음반·비디오물 및 게임물에 관한 법률")
     assert rec["outcome"] == "위헌" and rec["adverse"] is True
 
+
+# ---- #107 fourth review: an object particle closes only its own subject item ----
+
+@pytest.mark.parametrize("order,article,law,outcome,state", [
+    ("갑법 제12조 중 제4조를 위반한 자에 관한 부분과 제13조 중 제4조를 위반한 자에 관한 부분은 각 헌법에 위반된다.",
+     13, "갑법", "위헌", "ADV"),
+    ("갑법 제10조 중 제4조 제1항을 위반한 자에 관한 부분 및 제12조는 헌법에 위반된다.", 12, "갑법", "위헌", "ADV"),
+    ("갑법 제10조 중 제4조 제1항을 위반한 자에 관한 부분 및 제12조는 헌법에 위반된다.", 4, "갑법", "위헌", "REV"),
+    ("갑법 제3조 제1항 제2호가 정하는 ‘영업’ 부분 및 제7조 제2항은 헌법에 위반된다.", 7, "갑법", "위헌", "ADV"),
+    # 2006헌바112 shape
+    ("종합부동산세법(2005. 12. 31. 법률 제7836호로 개정된 것) 제7조 제1항 전문 중 괄호 부분을 제외한 부분, 제8조 제1항, "
+     "제9조 제1항ㆍ제2항은 헌법에 합치되지 아니한다.", 8, "종합부동산세법", "헌법불합치", "ADV"),
+    ("종합부동산세법(2005. 12. 31. 법률 제7836호로 개정된 것) 제7조 제1항 전문 중 괄호 부분을 제외한 부분, 제8조 제1항, "
+     "제9조 제1항ㆍ제2항은 헌법에 합치되지 아니한다.", 9, "종합부동산세법", "헌법불합치", "ADV"),
+    # the particle still ends the item when no list item follows (H4 / H5 of the third review)
+    ("갑법 제5조를 제3조의 A에 B가 포함되는 것으로 해석하는 한 헌법에 위반된다.", 3, "갑법", "한정위헌", "REV"),
+    ("갑법 제5조가 제3조에 규정된 자에게도 적용되는 것으로 해석하는 한 헌법에 위반된다.", 3, "갑법", "한정위헌", "REV"),
+    # S2: the queried instrument is the 시행령, so "같은 영" is its own
+    ("갑법 시행령 제2조 및 같은 영 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "위헌", "ADV"),
+    ("갑법 시행령 제2조 및 같은 영 제3조는 헌법에 위반된다.", 3, "갑법", "불명", "REV"),
+])
+def test_fourth_review_subject_items(order, article, law, outcome, state):
+    rec = _rec(order, article, law)
+    assert (rec["outcome"], _state(rec)) == (outcome, state)
+

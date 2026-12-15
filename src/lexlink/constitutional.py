@@ -148,7 +148,11 @@ _TOGGLE = {'"', "'"}
 # full-width and ASCII parentheses close each other ("(1999. 1. 21. … 개정되기 전의 것）제80조", 2010헌바307)
 _PAREN = str.maketrans({"（": "(", "）": ")"})
 # what follows the subject of an outcome: '부분은', '제1항은', '…목은', '(…)은'
-_TOPIC_RE = re.compile(r"(?:부분|조|항|호|목|전단|후단|본문|단서|조항|규정|§)\s*[은는을를이가](?=[\s,，])")
+_TOPIC_RE = re.compile(r"(?:부분|조|항|호|목|전단|후단|본문|단서|조항|규정|§)\s*[은는](?=[\s,，])")
+# an object / subject particle ends a subject item too ("제5조를 제3조의 …", "제5조가 제3조에 규정된 …"), but
+# only that item: like a 중-description it closes at "… 부분, / 부분 및 / 부분과" and the next article is a new
+# subject ("제12조 중 제4조를 위반한 자에 관한 부분과 제13조 …", "제3조 제1항 제2호가 정하는 ‘영업’ 부분 및 제7조")
+_OBJ_RE = re.compile(r"(?:부분|조|항|호|목|전단|후단|본문|단서|조항|규정|§)\s*[을를이가](?=[\s,，])")
 # "제1조 중 …", "가운데 …", "제1조의 ‘…’": a reference after these describes a part of the subject
 _PART_RE = re.compile(r"(?<![가-힣])(?:중|가운데)(?![가-힣])|의\s*§")
 # a new item of the subject list
@@ -191,10 +195,10 @@ def _is_subject(masked: str, seg_start: int, pos: int) -> bool:
     seg = masked[first.start():pos]
     if _TOPIC_RE.search(seg):
         return False
-    parts = list(_PART_RE.finditer(seg))
+    parts = list(_PART_RE.finditer(seg)) + list(_OBJ_RE.finditer(seg))
     if not parts:
         return True
-    last = parts[-1].end()
+    last = max(m.end() for m in parts)
     for it in _ITEM_RE.finditer(seg, last):
         desc = seg[last:it.end()]
         if "부분" in desc or "§" in desc:
@@ -266,6 +270,8 @@ def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool) -> Calla
         end = m.end("inst") if m.group("inst") else m.end("name")
         if any(en == end for _, en in this):
             kind = "this"
+        elif word in _REG_WORDS and law_name and _sq(law_name).endswith("시행령"):
+            kind = "same"         # the queried instrument is the 시행령: "같은 영 제3조" is its own article
         elif m.group("inst") or word.endswith(("시행령", "시행규칙")) or word in _REG_WORDS:
             kind = "other"
         elif word in _SAME_WORDS and (word not in ("법", "법률") or _bare_back_reference(masked, m.start())):
