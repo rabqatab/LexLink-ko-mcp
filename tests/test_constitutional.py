@@ -446,7 +446,7 @@ def test_limited_unconstitutional_record_is_adverse_but_not_void():
 def test_limited_constitutional_record_is_not_adverse():
     rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("89헌가118"), 50, 0, "도로교통법")
     assert rec["outcome"] == "한정합헌" and rec["adverse"] is False and rec["needs_review"] is False
-    assert rec["limited_only"] is False and "위헌 결정이 아니며" in rec["outcome_note"]
+    assert rec["limited_only"] is False and "위헌 결정이 아닙니다(adverse 아님)" in rec["outcome_note"]
 
 
 def test_assembly_act_article_10_tool_output(check):
@@ -514,8 +514,6 @@ def test_review_round_real_orders(case, law, article, outcome):
     ("92헌가6", "지방재정법", 72),          # "제74조 제2항은 같은 법 제72조 제2항에 정한 …"
     ("2010헌가10", GACHUK, 50),            # quoted inside "제52조 중 "… 제50조 제5호 …"는 부분"
     ("2011헌바117", "형법", 299),           # "제129조 제1항의 ‘공무원’에 … 제299조 제2항의 …"
-    ("89헌가104", "군사기밀보호법", 2),      # after the topic: "제6조, 제7조, 제10조는 같은 법 제2조 …"
-    ("94헌가8", "증권거래법", 15),          # "제197조 제2항은 같은 법 제15조의 규정 중 …"
 ])
 def test_inner_references_are_review_not_outcomes(case, law, article):
     _, v = by_case(case)
@@ -587,3 +585,121 @@ def test_assembly_act_article_22_confirmation_form(check):
     assert out["decision_status"] == "adverse_decision_found"
     assert out["adverse_decisions"][0]["outcome"] == "헌법불합치"
     assert "한정위헌" not in out["statement"]
+
+
+# ---- #107 second review ----
+
+def _lab(order, article, law="갑법", branch=0):
+    got = cn.classify_order(order, article, branch, law)
+    return "/".join(dict.fromkeys(o["outcome"] for o in got["outcomes"])), got
+
+
+@pytest.mark.parametrize("order,article,outcome", [
+    # M1: a subject restated inside the 한정 phrase is a subject of that outcome, never an unattributed 각하
+    ("1. 갑법 제3조의 ‘A’에 B가 포함되는 것으로 해석하는 한도내에서, 갑법 제5조는 헌법에 위반된다. "
+     "2. 나머지 심판청구를 각하한다.", 5, "한정위헌"),
+    ("갑법 제3조를 A에 적용하는 한, 같은 법 제5조 제1항은 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.", 5, "한정위헌"),
+    # "범위에서" inside an unquoted 부분 description is not a qualifier; 제5조 is its own subject
+    ("갑법 제3조 중 대통령령으로 정하는 범위에서 부분, 제5조는 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.", 3, "위헌"),
+    ("갑법 제3조 중 대통령령으로 정하는 범위에서 부분, 제5조는 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.", 5, "위헌"),
+    # "헌법에 위반되고," ends an outcome
+    ("갑법 제3조는 헌법에 위반되고, 제5조는 헌법에 위반되지 아니한다.", 3, "위헌"),
+    ("갑법 제3조는 헌법에 위반되고, 제5조는 헌법에 위반되지 아니한다.", 5, "합헌"),
+    # the literal "한정위헌" only as a holding
+    ("갑법 제3조 중 한정위헌 사유에 관한 부분은 헌법에 위반되지 아니한다.", 3, "합헌"),
+    # past tense: "포함시킨 것은 헌법에 위반된다" (95헌마172)
+    ("갑법 제3조에 A를 포함시킨 것은 헌법에 위반된다.", 3, "한정위헌"),
+    ("갑법 제3조를 A에 적용한 것은 헌법에 위반된다.", 3, "한정위헌"),
+])
+def test_second_review_synthetic(order, article, outcome):
+    lab, got = _lab(order, article)
+    assert lab == outcome and got["article_specific"] is True
+
+
+def test_limited_quoted_qualifier_and_past_tense_real():
+    lab, got = _lab(by_case("95헌마172")[1]["order"], 53, "공직선거및선거부정방지법")
+    assert lab == "한정위헌" and got["article_specific"] is True
+
+
+def test_mixed_parentheses_close_each_other():
+    """2010헌바307 opens with '(' and closes with '）': 관광진흥법 제80조 is the subject of both sentences."""
+    lab, got = _lab(by_case("2010헌바307")[1]["order"], 80, "관광진흥법")
+    assert lab == "위헌/합헌" and got["article_specific"] is True and got["needs_review"] is False
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body("2010헌바307"), 80, 0, "관광진흥법")
+    assert rec["adverse"] is True
+
+
+@pytest.mark.parametrize("case,law,article", [
+    ("2021헌바329", "감염병의 예방 및 관리에 관한 법률", 49),   # "제79조의3 제5호 중 ‘제49조 …’ 부분은 … 위반되지 아니한다"
+    ("2011헌바17", "공직선거법", 93),
+    ("2010헌바425", "공무원연금법", 3),
+    ("89헌가104", "군사기밀보호법", 2),
+    ("94헌가8", "증권거래법", 15),
+])
+def test_non_adverse_inner_reference_stays_clean(case, law, article):
+    _, got = _lab(by_case(case)[1]["order"], article, law)
+    assert got["article_specific"] is False and got["needs_review"] is False
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body(case), article, 0, law)
+    assert rec["adverse"] is False and rec["needs_review"] is False
+
+
+def test_inner_list_after_part_marker_stays_inner():
+    order = "특정범죄 가중처벌 등에 관한 법률 제2조 제1항 제1호 중 형법 제129조, 제130조에 관한 부분은 헌법에 위반된다."
+    for art in (129, 130):
+        _, got = _lab(order, art, "형법")
+        assert got["article_specific"] is False and got["review_reason"] == "inner_reference"
+
+
+@pytest.mark.parametrize("case,law,article", [
+    ("96헌바22", "소득세법", 23),     # "…대통령령에 위임한 부분 이외에는 헌법에 위반되지 아니한다"
+    ("96헌마61", "헌법재판소법", 68),
+])
+def test_except_part_is_review_not_clean(case, law, article):
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, body(case), article, 0, law)
+    assert rec["adverse"] is False and rec["needs_review"] is True and rec["needs_review_code"] == "except_part"
+    assert "부분합헌" in rec["outcome_note"]
+
+
+@pytest.mark.parametrize("order", [
+    "1. 갑법 시행령 제4조 및 법 제10조는 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.",
+    "1. 갑법 시행령 제4조 제1항은 헌법에 위반되지 아니하고, 같은 법 제10조는 헌법에 위반된다. 2. 나머지 심판청구를 각하한다.",
+])
+def test_article_after_a_regulation_is_review_not_clean(order):
+    _, got = _lab(order, 10)
+    assert got["article_specific"] is False and got["needs_review"] is True
+    assert got["review_reason"] == "named_without_outcome"
+
+
+def test_regulation_and_law_in_one_sentence_are_told_apart():
+    """2007헌마106: the law's articles and the 시행령/시행규칙 articles are 각하 in one sentence."""
+    law = "게임산업진흥에 관한 법률"
+    lab, got = _lab(by_case("2007헌마106")[1]["order"], 21, law)
+    assert lab == "각하" and got["article_specific"] is True
+    # 시행규칙 제7조 is not the law's 제7조 … but 부칙 제7조 of the law is in the same list: law's subject
+    lab, got = _lab("갑법 시행령 제4조는 헌법에 위반된다.", 4)
+    assert got["article_specific"] is False
+
+
+def test_mixed_limited_constitutional_note_does_not_say_not_adverse():
+    order = "1. 갑법 제3조는 A로 해석하는 한 헌법에 위반되지 아니한다. 2. 갑법 제3조 제2항은 헌법에 위반된다."
+    rec = cn.decision_record({"헌재결정례일련번호": "1"}, {"전문": f"【주 문】{order}【이 유】"}, 3, 0, "갑법")
+    assert rec["outcome"] == "한정합헌/위헌" and rec["adverse"] is True
+    assert "adverse 아님" not in rec["outcome_note"] and "adverse입니다" in rec["outcome_note"]
+
+
+def test_adverse_statement_counts_review_decisions(check):
+    ORDERS["990001"] = {"case_number": "2099헌가9", "decision_date": "20990101",       # synthetic adverse decision
+                        "case_name": f"{GACHUK} 제50조 위헌제청", "order": f"{GACHUK} 제50조는 헌법에 위반된다.",
+                        "target_provisions": ""}
+    saved = LISTS[f"{GACHUK} 제50조"]
+    LISTS[f"{GACHUK} 제50조"] = [row("2099헌가9"), row("2010헌가10")]
+    try:
+        out = check(law_name=GACHUK, article=50)
+    finally:
+        LISTS[f"{GACHUK} 제50조"] = saved
+        del ORDERS["990001"]
+    assert out["decision_status"] == "adverse_decision_found"
+    assert out["statement"].endswith("검토 필요(needs_review) 1건.")
+    rev = next(d for d in out["decisions"] if d["case_number"] == "2010헌가10")
+    assert rev["needs_review_code"] == "inner_reference"
+

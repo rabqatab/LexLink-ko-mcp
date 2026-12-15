@@ -1199,7 +1199,12 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
                 codes.append("constitutional_limited")
         rows.append(row)
     status = cr.get("decision_status")
-    if status == "needs_review":
+    # #107: an adverse status whose adverse decisions do not apply (e.g. decided after as_of) can still
+    # carry needs_review decisions (an adverse 주문 not tied to the article); those dated on or before
+    # as_of make the citation ambiguous, as they would under a needs_review status
+    review_before = [r for r in cr.get("needs_review_decisions") or []
+                     if not r.get("decision_date") or str(r.get("decision_date")) <= d]
+    if status == "needs_review" or (status == "adverse_decision_found" and not applies and review_before):
         ambiguous = True
         codes.append("constitutional_needs_review")
     elif status == "incomplete_search":
