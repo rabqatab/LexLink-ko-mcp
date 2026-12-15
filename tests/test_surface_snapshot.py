@@ -36,6 +36,21 @@ for _t in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
     ALLOWED_DIFFS |= {("tools/list", "tools", _t, "inputSchema", "properties", "include_raw"),
                       ("tools/list", "tools", _t, "description")}
 
+# #109: article_penalties describes the new prosecution_conditions field (description only; schema, meta unchanged).
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "description")}
+# #108: article_amendment_diff gained law_name/as_of_old/as_of_new (mst_old/mst_new/article now optional in the
+# schema, checked at call time), a new description and upstream_calls 5 (hard cap); law_amendment_summary's description
+# names mst_later_effective_dates and its date_basis text is shorter (tools/list size ceiling).
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema"),
+                  ("tools/list", "tools", "article_amendment_diff", "description"),
+                  ("tools/list", "tools", "article_amendment_diff", "_meta", "lexlink/policy", "upstream_calls"),
+                  ("tools/list", "tools", "article_amendment_diff", "_meta", "lexlink/policy", "notes"),
+                  ("tools/list", "tools", "law_amendment_summary", "description"),
+                  ("tools/list", "tools", "law_amendment_summary", "inputSchema", "properties", "date_basis",
+                   "description")}
+# #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
+ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
+
 
 def _diff(a, b, path=()):
     if path in ALLOWED_DIFFS:
