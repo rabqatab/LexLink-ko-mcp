@@ -334,7 +334,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
         return wrapper
 
     # #106: the MCP-facing call of every search tool keeps its final text within the search
-    # response budget (search_budget.py: raw_content first, then trailing rows with rows_omitted/next);
+    # size limits (search_budget.py: duplicated raw_content over 22K, trailing rows over 45K with warnings/next);
     # service tools with offset/max_chars paging get a size_note when a whole text is over it.
     def _size_wrap(name, fn):
         if name.endswith("_search") or name == "aiSearch":

@@ -85,7 +85,8 @@ HTTP 배포(인증, TLS 프록시, 속도 제한, 로깅)는 [docs/OPERATIONS.md
 | `LEXLINK_BASE_URL` | `http://www.law.go.kr` | 업스트림 기본 URL |
 | `LEXLINK_TIMEOUT` | `60` | 업스트림 요청 타임아웃(초) |
 | `SLIM_RESPONSE` | 미설정 | `1`/`true`/`yes`/`on`이면 PlayMCP 같은 크기 제한 환경용 압축 모드: `ranked_data`가 있으면 `raw_content` 제거, 압축 상한 유지(발췌 500자, 상위 10/3건, 위임 항목 80건), 20,000바이트를 넘는 결과는 줄이고 `truncated`, `truncated_notes`로 표시. 미설정이면 이미 가져온 내용은 자르지 않음(예외: 검색 응답 예산 `LEXLINK_SEARCH_MAX_CHARS`, `simplify_article`은 법률 용어를 최대 20개까지만 조회) |
-| `LEXLINK_SEARCH_MAX_CHARS` | `22000` | 검색 도구(`*_search`, `aiSearch`) 응답 예산(글자 수). `SLIM_RESPONSE`와 무관하게 적용: 넘으면 `raw_content`를 먼저 빼고, 그래도 넘으면 뒤쪽 행을 빼며 `rows_omitted`/`next`/`size_note`로 알림(#106). `0`/`off`면 끔 |
+| `LEXLINK_SEARCH_MAX_CHARS` | `22000` | 검색 도구(`*_search`, `aiSearch`), `SLIM_RESPONSE`와 무관: 최종 텍스트가 이 글자 수를 넘으면 `ranked_data`/`parsed_data`에 같은 행이 있는 `raw_content`를 뺌(행은 그대로, `raw_content_omitted`, `size_note`)(#106). `0`/`off`면 끔 |
+| `LEXLINK_SEARCH_HARD_MAX_CHARS` | `45000` | 검색 도구: 그래도 이 글자 수를 넘으면 뒤쪽 행을 빼고 `warnings`, `rows_omitted`, `next`(또는 `refetch`)로 알림. Claude Code 같은 MCP 클라이언트가 약 50,000자부터 결과를 파일로 빼므로 그 아래로 맞춤(#106). `0`/`off`면 끔 |
 | `TRANSPORT` | `sse` | HTTP 서버 전용: `http`(권장) 또는 `sse` |
 
 HTTP 전용 변수(`HOST`, `PORT`, `LEXLINK_AUTH_TOKENS`, 속도 제한, 로깅 등)는 [docs/OPERATIONS.md](docs/OPERATIONS.md)에 있습니다.

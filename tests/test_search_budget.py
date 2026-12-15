@@ -1,8 +1,10 @@
-"""Search response-size budget (#106): offline, fake upstream, no OC, no network.
+"""Search response-size limits (#106): offline, fake upstream, no OC, no network.
 
 Rows are SYNTHETIC (invented ids, case numbers and names; field layout of the live prec/law search
-rows, checked 2026-12-15). The budget counts the text the MCP SDK sends (pretty JSON, indent=2),
+rows, checked 2026-12-15). The limits count the text the MCP SDK sends (pretty JSON, indent=2),
 so the end-to-end tests read ``server.call_tool(...)``'s text content.
+Soft limit (LEXLINK_SEARCH_MAX_CHARS): raw_content is dropped. Hard limit
+(LEXLINK_SEARCH_HARD_MAX_CHARS): rows are dropped, with warnings/next.
 """
 import asyncio
 import json
@@ -17,7 +19,8 @@ from lexlink.cache import get_cache
 pytestmark = pytest.mark.unit
 
 FAKE_OC = "unit-test-oc"
-LIMIT = sb.SEARCH_MAX_CHARS_DEFAULT
+SOFT = sb.SEARCH_MAX_CHARS_DEFAULT
+HARD = sb.SEARCH_HARD_MAX_CHARS_DEFAULT
 
 
 def prec_row(i):
@@ -27,9 +30,16 @@ def prec_row(i):
             "판례상세링크": f"/DRF/lawService.do?target=prec&ID={900000 + i}&type=HTML&mobileYn="}
 
 
+def law_row(i):
+    """Names whose relevance to "시행령" differs from upstream order, so ranking reorders them."""
+    name = ("시행령" + "가" * (i % 7)) if i % 3 == 0 else ("나" * (1 + i % 5) + " 법 시행령" + "다" * (i % 4))
+    return {"id": str(i), "법령일련번호": str(500000 + i), "법령명한글": name, "법령ID": f"{i:06d}",
+            "법령구분명": "대통령령", "현행연혁코드": "현행", "시행일자": "20240101", "공포일자": "20240101",
+            "소관부처명": "합성부", "법령상세링크": f"/DRF/lawService.do?target=law&MST={500000 + i}&type=HTML"}
+
+
 class Upstream:
     rows: list = []
-    total: int = 0
     calls: list = []
 
     def __init__(self, *a, **k):
@@ -38,10 +48,11 @@ class Upstream:
     def get(self, endpoint, params, response_type="JSON"):
         Upstream.calls.append(dict(params))
         page = int(params.get("page", 1))
-        disp = int(params.get("display", 20))
+        disp = int(params.get("display") or params.get("numOfRows") or 20)
         rows = Upstream.rows[(page - 1) * disp: page * disp]
-        raw = json.dumps({"PrecSearch": {"totalCnt": str(Upstream.total or len(Upstream.rows)), "page": str(page),
-                                         "prec": rows}}, ensure_ascii=False)
+        target = params.get("target")
+        root, key = ("LawSearch", "law") if target == "law" else ("PrecSearch", "prec")
+        raw = json.dumps({root: {"totalCnt": str(len(Upstream.rows)), "page": str(page), key: rows}}, ensure_ascii=False)
         return {"status": "ok", "request_id": "fake", "upstream_type": response_type, "raw_content": raw}
 
 
@@ -50,107 +61,136 @@ def server(monkeypatch):
     get_cache().invalidate()
     monkeypatch.setattr(server_mod, "LawAPIClient", Upstream)
     monkeypatch.setenv("OC", FAKE_OC)
-    monkeypatch.delenv("LEXLINK_SEARCH_MAX_CHARS", raising=False)
-    monkeypatch.delenv("SLIM_RESPONSE", raising=False)
-    Upstream.rows, Upstream.total, Upstream.calls = [prec_row(i) for i in range(1, 301)], 0, []
+    for k in ("LEXLINK_SEARCH_MAX_CHARS", "LEXLINK_SEARCH_HARD_MAX_CHARS", "SLIM_RESPONSE"):
+        monkeypatch.delenv(k, raising=False)
+    Upstream.rows, Upstream.calls = [prec_row(i) for i in range(1, 301)], []
     yield server_mod.create_server()
     get_cache().invalidate()
 
 
 def text(server, name, args) -> str:
+    get_cache().invalidate()
     res = asyncio.run(server.call_tool(name, args))
     return res.content[0].text
 
 
-# --- end to end: prec_search ----------------------------------------------------------------
+def call(server, name, args) -> dict:
+    return json.loads(text(server, name, args))
 
-def test_large_search_fits_the_budget_and_says_what_was_cut(server):
+
+# --- soft limit: only raw_content goes -------------------------------------------------------------
+
+def test_between_soft_and_hard_only_raw_goes_and_every_row_stays(server, monkeypatch):
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "off")
+    full = call(server, "prec_search", {"query": "합성", "display": 100})
+    monkeypatch.delenv("LEXLINK_SEARCH_MAX_CHARS")
+    monkeypatch.delenv("LEXLINK_SEARCH_HARD_MAX_CHARS")
     t = text(server, "prec_search", {"query": "합성", "display": 100})
-    assert len(t) <= LIMIT
     out = json.loads(t)
-    rows = out["ranked_data"]["prec"]
-    n = len(rows)
-    assert 1 <= n < 100
-    assert out["rows_returned"] == n and out["rows_omitted"] == 100 - n
-    assert out["total_count"] == 300
-    assert out["next"] == {"page": 2, "display": n}
-    # first N rows, upstream order (full-text search keeps it)
-    assert [r["판례일련번호"] for r in rows] == [str(900000 + i) for i in range(1, n + 1)]
-    assert "raw_content" not in out and out["raw_content_omitted"] is True and "id_note" not in out
-    keys = list(out)
-    assert keys[:2] == ["statement", "size_note"]
-    assert f"앞 {n}건만" in out["size_note"] and f"page=2, display={n}" in out["size_note"]
-    assert f"총 300건 중 {n}건" in out["statement"] and "size_note" in out["statement"]
-    # one upstream call, as before
-    assert len(Upstream.calls) == 1
-
-
-def test_next_hint_continues_without_gaps(server):
-    first = json.loads(text(server, "prec_search", {"query": "합성", "display": 100}))
-    nxt = first["next"]
-    second = json.loads(text(server, "prec_search", {"query": "합성", **nxt}))
-    got = [r["판례일련번호"] for r in first["ranked_data"]["prec"] + second["ranked_data"]["prec"]]
-    assert got == [str(900000 + i) for i in range(1, len(got) + 1)]
-
-
-def test_later_page_next_offset(server):
-    out = json.loads(text(server, "prec_search", {"query": "합성", "display": 100, "page": 2}))
-    n = out["rows_returned"]
-    assert out["ranked_data"]["prec"][0]["판례일련번호"] == str(900101)
-    nxt = out["next"]
-    start = (nxt["page"] - 1) * nxt["display"] + nxt.get("overlap_rows", 0)
-    assert start == 100 + n and (nxt["page"] - 1) * nxt["display"] <= 100 + n
+    assert SOFT < len(t) <= HARD
+    assert out["ranked_data"] == full["ranked_data"] and len(out["ranked_data"]["prec"]) == 100
+    assert out["raw_content_omitted"] is True and "raw_content" not in out and "id_note" not in out
+    assert not {"rows_returned", "rows_omitted", "next"} & set(out)
+    assert out.get("warnings") == full.get("warnings")    # nothing lost: no warning
+    assert out["statement"] == full["statement"]
+    assert list(out)[:2] == ["statement", "size_note"] and "raw_content" in out["size_note"]
 
 
 def test_small_response_is_byte_identical(server, monkeypatch):
     on = text(server, "prec_search", {"query": "합성", "display": 5})
     monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
-    get_cache().invalidate()
-    off = text(server, "prec_search", {"query": "합성", "display": 5})
-    assert on == off
-    assert len(on) <= LIMIT and "raw_content" in json.loads(on)
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "off")
+    assert on == text(server, "prec_search", {"query": "합성", "display": 5})
+    assert "raw_content" in json.loads(on)
 
 
-def test_dropping_raw_alone_keeps_every_row(server, monkeypatch):
+# --- hard limit: rows go, in a forwarded channel ------------------------------------------------------
+
+def test_over_hard_cuts_rows_with_warning_and_next(server, monkeypatch):
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "30000")
+    t = text(server, "prec_search", {"query": "합성", "display": 100})
+    assert len(t) <= 30000
+    out = json.loads(t)
+    rows = out["ranked_data"]["prec"]
+    n = len(rows)
+    assert 1 <= n < 100 and out["rows_returned"] == n and out["rows_omitted"] == 100 - n
+    assert out["total_count"] == 300 and out["next"] == {"page": 2, "display": n}
+    assert [r["판례일련번호"] for r in rows] == [str(900000 + i) for i in range(1, n + 1)]
+    warn = out["warnings"][-1]
+    assert f"100건 중 앞 {n}건만" in warn and f"다음: page=2, display={n}" in warn
+    assert warn in out["size_note"] and f"총 300건 중 {n}건" in out["statement"]
+    assert len(Upstream.calls) == 1                       # no extra upstream call
+
+
+def test_next_continues_without_gaps_on_upstream_order(server, monkeypatch):
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "30000")
+    got, args = [], {"query": "합성", "display": 100, "page": 2}
+    out = call(server, "prec_search", args)
+    got += [r["판례일련번호"] for r in out["ranked_data"]["prec"]]
+    while out.get("next") and len(got) < 100:
+        out = call(server, "prec_search", {"query": "합성", **out["next"]})
+        got += [r["판례일련번호"] for r in out["ranked_data"]["prec"]]
+    assert got[:100] == [str(900000 + i) for i in range(101, 201)]
+
+
+def _law_full_page(server, monkeypatch, page):
     monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
-    full = json.loads(text(server, "prec_search", {"query": "합성", "display": 40}))
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "off")
+    full = call(server, "law_search", {"query": "시행령", "display": 100, "page": page})
     monkeypatch.delenv("LEXLINK_SEARCH_MAX_CHARS")
-    get_cache().invalidate()
-    t = text(server, "prec_search", {"query": "합성", "display": 40})
-    out = json.loads(t)
-    assert len(json.dumps(full, ensure_ascii=False, indent=2)) > LIMIT >= len(t)
-    assert out["ranked_data"] == full["ranked_data"]
-    assert out["raw_content_omitted"] is True and "raw_content" not in out
-    assert not {"rows_returned", "rows_omitted", "next"} & set(out)
-    assert out["statement"] == full["statement"]  # rows unchanged: same statement
-    assert "raw_content" in out["size_note"] and "display를 줄여" in out["size_note"]
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "12000")
+    return [r["법령일련번호"] for r in full["ranked_data"]["law"]]
 
 
-def test_budget_can_be_set_or_turned_off(server, monkeypatch):
-    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "8000")
-    t = text(server, "prec_search", {"query": "합성", "display": 100})
-    assert len(t) <= 8000 and json.loads(t)["rows_omitted"] > 0
-    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
-    t = text(server, "prec_search", {"query": "합성", "display": 100})
-    out = json.loads(t)
-    assert len(t) > 50_000 and "raw_content" in out and "rows_omitted" not in out
+def test_reranked_page_two_never_points_next_past_rows(server, monkeypatch):
+    """M1: display=100 on page 2 ranks within that upstream page; a smaller display pages in upstream
+    order. A `next` from the cut would skip rows (the old code lost 17-18 of 100 live), so it is null and
+    `refetch` re-reads the same 100 upstream rows."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    full = _law_full_page(server, monkeypatch, 2)
+    assert full != sorted(full)                           # the fake really re-ranks
+    out = call(server, "law_search", {"query": "시행령", "display": 100, "page": 2})
+    assert out["rows_omitted"] > 0 and out["next"] is None
+    assert "관련도" in out["warnings"][-1]
+    rf = out["refetch"]
+    got = [r["법령일련번호"] for r in out["ranked_data"]["law"]]
+    for p in range(rf["page"], rf["page"] + rf["pages"]):
+        page = call(server, "law_search", {"query": "시행령", "display": rf["display"], "page": p})
+        got += [r["법령일련번호"] for r in page["ranked_data"]["law"]]
+    assert set(got) == set(full)                          # every row of the page is reachable
 
 
-def test_budget_env_parsing(monkeypatch):
-    for v, want in (("", LIMIT), ("off", None), ("0", None), ("30000", 30000), ("30_000", 30000),
-                    ("10", sb.SEARCH_MAX_CHARS_MIN), ("abc", LIMIT)):
+def test_reranked_page_one_next_is_exact(server, monkeypatch):
+    """Page 1: display=100 ranks upstream page 1, the same window smaller pages rank, so `next` is exact."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    full = _law_full_page(server, monkeypatch, 1)
+    out = call(server, "law_search", {"query": "시행령", "display": 100})
+    got = [r["법령일련번호"] for r in out["ranked_data"]["law"]]
+    while out.get("next") and len(got) < 100:
+        out = call(server, "law_search", {"query": "시행령", **out["next"]})
+        got += [r["법령일련번호"] for r in out["ranked_data"]["law"]]
+    assert got[:100] == full
+
+
+def test_limits_env(monkeypatch):
+    for v, want in (("", SOFT), ("off", None), ("0", None), ("30000", 30000), ("30_000", 30000),
+                    ("10", sb.SEARCH_MAX_CHARS_MIN), ("abc", SOFT)):
         monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", v)
         assert sb.search_max_chars() == want, v
+    monkeypatch.delenv("LEXLINK_SEARCH_HARD_MAX_CHARS", raising=False)
+    assert sb.search_hard_max_chars() == HARD
 
 
 def test_error_responses_are_untouched(server):
-    out = json.loads(text(server, "prec_search", {"query": "합성", "sort": "nope"}))
+    out = call(server, "prec_search", {"query": "합성", "sort": "nope"})
     assert out["status"] == "error" and "size_note" not in out
 
 
-def test_budget_off_returns_the_same_object(monkeypatch):
+def test_both_off_returns_the_same_object(monkeypatch):
     monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
-    res = {"status": "ok", "raw_content": "x" * 30_000, "ranked_data": {"prec": [prec_row(i) for i in range(100)]}}
+    monkeypatch.setenv("LEXLINK_SEARCH_HARD_MAX_CHARS", "off")
+    res = {"status": "ok", "raw_content": "x" * 60_000, "ranked_data": {"prec": [prec_row(i) for i in range(100)]}}
     assert sb.apply_search_budget("prec_search", res, {}, True) is res
 
 
@@ -167,73 +207,94 @@ def big(n=100, key="prec", container="ranked_data", raw=True, **extra):
     return out
 
 
-def test_ai_search_has_no_next_page():
-    out = sb.apply_search_budget("aiSearch", big(), {"display": 100}, True, limit=LIMIT)
-    assert sb.text_len(out) <= LIMIT and out["rows_omitted"] > 0
-    assert out["next"] is None and "page를 지원하지 않아" in out["size_note"]
+def budget(tool, res, args, has_display=True, soft=SOFT, hard=30_000):
+    return sb.apply_search_budget(tool, res, args, has_display, soft=soft, hard=hard)
 
 
-def test_case_type_filter_has_no_next_page():
+def test_ai_search_says_the_rest_is_unreachable():
+    out = budget("aiSearch", big(), {"display": 100})
+    assert sb.text_len(out) <= 30_000 and out["rows_omitted"] > 0 and out["next"] is None
+    assert "받을 수 없습니다" in out["warnings"][-1]
+
+
+def test_case_type_filter_counts_follow_the_cut():
     res = big(case_type_filter={"case_type": "민사", "rows_after_filter": 100})
-    out = sb.apply_search_budget("prec_search", res, {"display": 100, "case_type": "민사"}, True, limit=LIMIT)
-    assert out["next"] is None and "case_type" in out["size_note"]
-    assert out["case_type_filter"] == res["case_type_filter"]
+    out = budget("prec_search", res, {"display": 100, "case_type": "민사"})
+    assert out["next"] is None and "case_type" in out["warnings"][-1]
+    assert out["case_type_filter"]["rows_after_filter"] == out["rows_returned"]
+    assert out["case_type_filter"]["rows_after_filter_before_size_cut"] == 100
 
 
-def test_duplicate_groups_follow_the_kept_rows():
+def test_duplicate_groups_and_counts_follow_the_kept_rows():
     groups = [{"representative": "900001", "판례일련번호": ["900001", "800001"]},
               {"representative": "900099", "판례일련번호": ["900099", "800099"]}]
-    res = big(duplicate_groups=groups, duplicate_groups_note="note")
+    res = big(duplicate_groups=groups, duplicate_groups_note="note", rows_before_grouping=102)
+    res["ranked_data"]["prec"][0]["same_case_ids"] = ["800001"]
+    res["ranked_data"]["prec"][98]["same_case_ids"] = ["800099"]
     res["ranked_data"]["prec"][0]["date_warning"] = "w"
     res["ranked_data"]["prec"][98]["date_warning"] = "w"
     res["date_warning_rows"] = 2
-    out = sb.apply_search_budget("prec_search", res, {"display": 100}, True, limit=LIMIT)
-    assert out["rows_returned"] < 99
+    out = budget("prec_search", res, {"display": 100})
+    n = out["rows_returned"]
+    assert n < 99
     assert [g["representative"] for g in out["duplicate_groups"]] == ["900001"]
-    assert out["date_warning_rows"] == 1
-    assert res["duplicate_groups"] == groups  # the input is not changed
+    assert out["date_warning_rows"] == 1 and out["rows_before_grouping"] == n + 1
+    assert "same_case_ids" in out["size_note"]             # grouped-away rows lost their raw fields
+    assert res["duplicate_groups"] == groups              # the input is not changed
 
 
 def test_tool_without_display_drops_raw_only():
     res = big(container="parsed_data")
-    out = sb.apply_search_budget("lstrm_rlt_jo_search", res, {}, False, limit=LIMIT)
+    out = budget("lstrm_rlt_jo_search", res, {}, has_display=False)
     assert out["parsed_data"] == res["parsed_data"] and "raw_content" not in out
     assert out["raw_content_omitted"] is True and "rows_omitted" not in out
     assert "쪽 나누기가 없어" in out["size_note"]
 
 
 def test_parsed_data_rows_are_paged():
-    res = big(container="parsed_data", raw=False)
-    out = sb.apply_search_budget("drlaw_search", res, {"display": 100, "page": 1}, True, limit=LIMIT)
-    assert sb.text_len(out) <= LIMIT and out["rows_returned"] == len(out["parsed_data"]["prec"])
+    out = budget("drlaw_search", big(container="parsed_data", raw=False), {"display": 100, "page": 1})
+    assert sb.text_len(out) <= 30_000 and out["rows_returned"] == len(out["parsed_data"]["prec"])
     assert out["total_count"] == 300 and "raw_content_omitted" not in out
 
 
-def test_without_duplicate_or_rows_the_result_is_unchanged():
-    res = {"status": "ok", "raw_content": "<html>" + "x" * 40_000 + "</html>", "upstream_type": "HTML"}
-    assert sb.apply_search_budget("prec_search", res, {"display": 100}, True, limit=LIMIT) is res
+def test_raw_only_rows_are_cut_inside_raw_content():
+    """S1: elaw_search without ranking has no ranked_data; the rows are cut inside the JSON string."""
+    rows = [prec_row(i) for i in range(1, 101)]
+    res = {"status": "ok", "upstream_type": "JSON",
+           "raw_content": json.dumps({"ElawSearch": {"totalCnt": "500", "law": rows}}, ensure_ascii=False)}
+    out = budget("elaw_search", res, {"display": 100, "page": 1})
+    assert sb.text_len(out) <= 30_000
+    inner = json.loads(out["raw_content"])["ElawSearch"]
+    n = out["rows_returned"]
+    assert inner["law"] == rows[:n] and out["raw_content_partial"] is True
+    assert out["total_count"] == 500 and out["next"] == sb.next_hint(n, n)
+
+
+def test_html_is_unchanged():
+    res = {"status": "ok", "raw_content": "<html>" + "x" * 60_000 + "</html>", "upstream_type": "HTML"}
+    assert budget("prec_search", res, {"display": 100}) is res
 
 
 def test_ordinance_id_hint_survives():
     res = big(key="law")
     res["id_note"] = "raw_content의 id는 행 번호입니다." + ORDIN_ID_NOTE
-    out = sb.apply_search_budget("ordin_search", res, {"display": 100}, True, limit=LIMIT)
+    out = budget("ordin_search", res, {"display": 100})
     assert out["id_note"] == ORDIN_ID_NOTE.strip()
 
 
-def test_single_row_over_budget_keeps_that_row():
+def test_single_row_over_limit_keeps_that_row():
     res = big(n=3)
     for r in res["ranked_data"]["prec"]:
         r["사건명"] = "가" * 30_000
-    out = sb.apply_search_budget("prec_search", res, {"display": 3}, True, limit=LIMIT)
+    out = budget("prec_search", res, {"display": 3})
     assert out["rows_returned"] == 1 and out["rows_omitted"] == 2
 
 
 @pytest.mark.parametrize("offset,n,want", [
     (50, 50, {"page": 2, "display": 50}),
-    (100, 49, {"page": 5, "display": 25}),          # exact boundary at a smaller page
+    (100, 49, {"page": 5, "display": 25}),
     (145, 45, {"page": 6, "display": 29}),
-    (101, 40, {"page": 3, "display": 40, "overlap_rows": 21}),  # 101 is prime: overlap, never a gap
+    (101, 40, {"page": 3, "display": 40, "overlap_rows": 21}),
     (7, 1, {"page": 8, "display": 1}),
 ])
 def test_next_hint(offset, n, want):
@@ -242,7 +303,18 @@ def test_next_hint(offset, n, want):
     assert (got["page"] - 1) * got["display"] + got.get("overlap_rows", 0) == offset
 
 
-# --- service tools: whole text over the budget gets a paging note --------------------------------
+@pytest.mark.parametrize("page,display,n,want", [
+    (2, 100, 47, {"page": 5, "display": 25, "pages": 4}),
+    (1, 20, 13, {"page": 1, "display": 10, "pages": 2}),
+    (3, 100, 100, {"page": 3, "display": 100, "pages": 1}),
+])
+def test_refetch_hint_covers_the_same_block(page, display, n, want):
+    got = sb.refetch_hint(page, display, n)
+    assert got == want
+    assert (got["page"] - 1) * got["display"] == (page - 1) * display and got["pages"] * got["display"] == display
+
+
+# --- service tools: whole text over the soft limit gets a paging note -------------------------------
 
 def _svc(res):
     def detc_service(id=None, sections=None, offset=None, max_chars=None):
@@ -251,10 +323,15 @@ def _svc(res):
 
 
 def test_full_text_keeps_everything_and_names_paging():
-    res = {"statement": "헌법재판소 결정: 전문 전체.", "status": "ok", "raw_content": "가" * 60_000}
+    body = "가" * 60_000
+    res = {"statement": "헌법재판소 결정: 전문 전체.", "status": "ok", "upstream_type": "JSON",
+           "raw_content": json.dumps({"DetcService": {"사건명": "합성", "전문": body}}, ensure_ascii=False)}
     out = _svc(res)(id="1", sections="full")
     assert out["raw_content"] == res["raw_content"]
-    assert list(out)[:2] == ["statement", "size_note"] and "offset/max_chars" in out["size_note"]
+    assert list(out)[:2] == ["statement", "size_note"]
+    assert f"{sb.text_len(out):,}자" in out["size_note"]   # the size named is the final size
+    rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
+    assert 1000 <= rec <= SOFT - 2000
     assert _svc(res)(id="1", sections="full", offset=0) is res
     assert _svc(res)(id="1", sections="summary") is res
     small = {"status": "ok", "raw_content": "가" * 100}
@@ -267,8 +344,8 @@ def test_law_article_and_toc_views_get_no_paging_note():
     def law_service(id=None, jo=None, sections=None, offset=None, max_chars=None):
         return big_res
     fn = sb.full_text_sized("law_service", law_service)
-    assert fn(id="1", jo="750") is big_res                       # one article: offset paging cannot split it
-    assert "size_note" in fn(id="1", sections="full")            # whole law: page it
+    assert fn(id="1", jo="750") is big_res
+    assert "size_note" in fn(id="1", sections="full")
     toc = {**big_res, "lexlink_toc": []}
 
     def law_service_toc(id=None, jo=None, sections=None, offset=None, max_chars=None):
@@ -276,7 +353,7 @@ def test_law_article_and_toc_views_get_no_paging_note():
     assert sb.full_text_sized("law_service", law_service_toc)(id="1") is toc
 
 
-def test_every_search_tool_is_budgeted_and_paged_services_get_the_note(server):
+def test_every_search_tool_is_wrapped_and_paged_services_get_the_note(server):
     tools = {t.name: server._tool_manager.get_tool(t.name).fn for t in asyncio.run(server.list_tools())}
     search = [n for n in tools if n.endswith("_search") or n == "aiSearch"]
     assert len(search) >= 30

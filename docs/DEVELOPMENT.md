@@ -32,7 +32,7 @@ Tests mock the upstream API (fixtures in `tests/fixtures/`). There is no coverag
 | `constitutional.py` | `law_constitutional_check`: 헌재 decisions naming a law article, 주문 outcome classification |
 | `citation_verdicts.py` | `citation_verdicts` (app-internal, #65): per-citation verdicts reusing `law_as_of`, `article_struct`, `prec_status` and `law_constitutional_check`; number normalization, unit lookup, conservative text extraction |
 | `statements.py` | one-line `statement` added first to the MCP response of the core search/service tools (#71); additive, skipped when a statement already exists |
-| `search_budget.py` | response-size budget of the search tools' MCP response (#106, `LEXLINK_SEARCH_MAX_CHARS`, default 22,000 chars of final text): drops `raw_content`, then trailing rows with `rows_omitted`/`next`/`size_note`; `size_note` on paged service tools' whole-text answers over it |
+| `search_budget.py` | size limits of the search tools' MCP response (#106): over `LEXLINK_SEARCH_MAX_CHARS` (22,000) drop the duplicated `raw_content`; over `LEXLINK_SEARCH_HARD_MAX_CHARS` (45,000) drop trailing rows with `warnings`/`rows_omitted`/`next`/`refetch`; `size_note` on paged service tools' whole-text answers |
 | `article_text.py` | article text extraction (조문내용, 항/호/목 flattening) |
 | `citation.py` | HTML citation extraction (BeautifulSoup) for `article_citation` |
 | `parser.py`, `ranking.py` | response parsing and relevance ranking |
