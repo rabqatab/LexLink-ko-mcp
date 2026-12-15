@@ -123,6 +123,12 @@ NOISE = [
      "사건명": "특정범죄 가중처벌 등에 관한 법률 제6조 제5항 등 위헌소원"},
     {"헌재결정례일련번호": "998", "사건번호": "2013헌바388", "종국일자": "2015.10.21", "사건명": "관세법 제241조 제1항 등 위헌소원"},
 ]
+# #110: rows titled for another law are candidates now; these two are read and dropped (their 주문 does not
+# name 형법 제241조). Synthetic 주문, not live text.
+ORDERS["999"] = {"case_number": "2022헌바187", "decision_date": "20251023", "target_provisions": "",
+                 "case_name": NOISE[0]["사건명"], "order": "특정범죄 가중처벌 등에 관한 법률 제6조 제5항은 헌법에 위반되지 아니한다."}
+ORDERS["998"] = {"case_number": "2013헌바388", "decision_date": "20151021", "target_provisions": "",
+                 "case_name": NOISE[1]["사건명"], "order": "관세법 제241조 제1항은 헌법에 위반되지 아니한다."}
 FAM = "가족관계의 등록 등에 관한 법률"
 LISTS = {
     "형법 제241조": NOISE + [row(n) for n in ("2015헌바67", "2009헌바17", "2014헌마276", "2013헌바357", "2013헌마362", "2007헌가17")],
@@ -214,7 +220,10 @@ def test_adultery_article_struck_down_is_found_as_a_lead(check):
     assert "제241조는 헌법에 위반된다" in adv[0]["order"]
     assert {d["case_number"] for d in out["decisions"]} == {"2015헌바67", "2009헌바17", "2014헌마276", "2013헌바357", "2013헌마362", "2007헌가17"}
     assert next(d for d in out["decisions"] if d["case_number"] == "2007헌가17")["outcome"] == "합헌"
-    assert out["upstream_calls"] == 2 + 6
+    # tiers 1, 2, then (#110) the two rows titled for another law (the one naming 제241조 first): read and dropped
+    assert [d["case_number"] for d in out["searched_scope"]["dropped_no_article_in_order"]] == ["2013헌바388", "2022헌바187"]
+    assert out["searched_scope"]["other_title_rows_from_phrase_search"] == 2 and out["searched_scope"]["candidates"] == 8
+    assert out["upstream_calls"] == 2 + 8
     assert any("in_force는 바꾸지 않습니다" in c for c in out["caveats"])
     assert any("결정 이후 개정" in c for c in out["caveats"])        # the current text may have been amended
 
@@ -286,7 +295,8 @@ def test_malformed_name_search_body_is_an_upstream_error(check, monkeypatch):
 def test_budget_unread_candidates_make_it_incomplete(check):
     out = check(law_name="형법", article="제241조", max_scan=2)
     sc = out["searched_scope"]
-    assert sc["scanned"] == 2 and len(sc["not_scanned"]) == 4 and out["upstream_calls"] == 2 + 2
+    assert sc["scanned"] == 2 and len(sc["not_scanned"]) == 6 and out["upstream_calls"] == 2 + 2
+    assert sc["other_title_rows_not_scanned"] == 2
     assert out["decision_status"] in ("adverse_decision_found", "incomplete_search")
     assert any("읽었습니다" in c for c in out["caveats"])
     LISTS["형법 제999조"] = [row(n) for n in ("2015헌바67", "2014헌마276")]
@@ -800,3 +810,150 @@ def test_fourth_review_subject_items(order, article, law, outcome, state):
     rec = _rec(order, article, law)
     assert (rec["outcome"], _state(rec)) == (outcome, state)
 
+
+
+# ---- #110: phrase-search rows whose 사건명 names no law or another law are candidates ----
+
+INFECT = "감염병의 예방 및 관리에 관한 법률"
+LAW_ROWS[INFECT] = [lrow(INFECT, "001790")]
+
+
+def test_decision_titled_for_another_law_is_read(check):
+    """2024헌바22 (live 사건명 '감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원') decides 집시법 제22조
+    제2항 (헌법불합치); main d75d591 / 706d354 never read it (no_adverse)."""
+    saved = LISTS[f"{DEMO} 제22조"]
+    LISTS[f"{DEMO} 제22조"] = [row("2024헌바22")]
+    try:
+        out = check(law_name=DEMO, article=22)
+    finally:
+        LISTS[f"{DEMO} 제22조"] = saved
+    assert out["decision_status"] == "adverse_decision_found"
+    d = out["adverse_decisions"][0]
+    assert (d["case_number"], d["outcome"]) == ("2024헌바22", "헌법불합치")
+    assert d["found_via"].startswith("본문 검색(사건명에 다른 법령)")
+    sc = out["searched_scope"]
+    assert (sc["title_matches"], sc["law_title_matches_from_phrase_search"], sc["other_title_rows_from_phrase_search"]) == (0, 0, 1)
+
+
+def test_other_law_article_in_the_same_decision_never_becomes_adverse(check):
+    """감염병예방법 제22조 is not decided by 2024헌바22 (its 제22조 is 집시법's): review, never adverse."""
+    LISTS[f"{INFECT} 제22조"] = [row("2024헌바22")]
+    try:
+        out = check(law_name=INFECT, article=22)
+    finally:
+        del LISTS[f"{INFECT} 제22조"]
+    assert out["decision_status"] == "needs_review" and not out["adverse_decisions"]
+    assert out["decisions"][0]["needs_review_code"] == "instrument_unsure"
+
+
+def test_unread_other_title_candidates_are_incomplete_never_clean(check):
+    """Every candidate tier counts: a 합헌 decision read and an unread row titled for another law is
+    incomplete_search, with the counts in the statement."""
+    ORDERS["9101"] = {"case_number": "2099헌바1", "decision_date": "20990101", "target_provisions": "",   # synthetic
+                      "case_name": "형법 제998조 위헌소원", "order": "형법 제998조는 헌법에 위반되지 아니한다."}
+    LISTS["형법 제998조"] = [row("2099헌바1"), NOISE[0]]
+    try:
+        out = check(law_name="형법", article=998, max_scan=1)
+        full = check(law_name="형법", article=998, max_scan=2)
+    finally:
+        del LISTS["형법 제998조"], ORDERS["9101"]
+    assert full["decision_status"] == "no_adverse_decision_in_searched_set"     # both read, NOISE[0] dropped
+    sc = out["searched_scope"]
+    assert out["decision_status"] == "incomplete_search"
+    assert sc["candidates"] == 2 and sc["other_title_rows_not_scanned"] == 1
+    assert "후보 2건 중 읽은 결정" in out["statement"] and "읽지 못한 후보 1건" in out["statement"]
+    assert any("다른 법령만 있거나 법령명이 없는 후보 1건" in c for c in out["caveats"])
+
+
+def test_non_statute_case_types_are_not_candidates(check):
+    """헌사 (가처분 신청), 헌나, 헌다, 헌라 never hold a statute 위헌: left out, listed, no call."""
+    rows = [dict(NOISE[0], 헌재결정례일련번호="9001", 사건번호="2020헌사1", 사건명="효력정지가처분신청"),
+            dict(NOISE[0], 헌재결정례일련번호="9002", 사건번호="2013헌다1", 사건명="통합진보당 해산"),
+            dict(NOISE[0], 헌재결정례일련번호="9003", 사건번호="2016헌나1", 사건명="대통령(박근혜) 탄핵"),
+            dict(NOISE[0], 헌재결정례일련번호="9004", 사건번호="2020헌라1", 사건명="국회의원과 국회의장 간의 권한쟁의")]
+    LISTS["민법 제997조"] = rows
+    try:
+        out = check(law_name="민법", article=997)
+    finally:
+        del LISTS["민법 제997조"]
+    sc = out["searched_scope"]
+    assert [x["case_number"] for x in sc["excluded_non_statute_cases"]] == ["2020헌사1", "2013헌다1", "2016헌나1", "2020헌라1"]
+    assert sc["candidates"] == 0 and out["decision_status"] == "no_adverse_decision_in_searched_set"
+    assert not [c for c in FakeClient.calls if c[0] == "/DRF/lawService.do"]
+
+
+@pytest.mark.parametrize("title,rank", [
+    ("공직선거및선거부정방지법 제93조 제1항 위헌소원", 0),       # old name, same article number
+    ("刑法 第93條의 違憲與否에 관한 憲法訴願", 0),
+    ("감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원", 1),
+    ("인터넷 실명제 위헌확인", 1),
+    ("특정범죄 가중처벌 등에 관한 법률 제5조의4 제6항 위헌소원", 2),   # "등에 관한" is not "등"
+    ("기소유예처분취소", 3),
+])
+def test_other_title_reading_order(title, rank):
+    assert cn._other_title_rank(title, 93, 0) == rank
+
+
+# ---- #115: synthetic attribution follow-ups (no live 주문 of these shapes in the 788-decision corpus) ----
+
+@pytest.mark.parametrize("order,article,law,outcome,state", [
+    # false adverse 1: an 을/를/이/가 description closes only at the subject's own "부분" + separator
+    ("갑법 제5조가 ‘제3조’, 제4조를 위반한 자에게 적용되는 부분은 헌법에 위반된다.", 4, "갑법", "위헌", "REV"),
+    ("갑법 제5조가 ‘제3조’, 제4조를 위반한 자에게 적용되는 부분은 헌법에 위반된다.", 5, "갑법", "위헌", "ADV"),
+    ("갑법 제5조 제1항이 제3조의 ‘영업’ 부분, 제4조의 ‘판매’ 부분에 적용되는 한 헌법에 위반된다.", 4, "갑법", "한정위헌", "REV"),
+    ("갑법 제5조를 제3조의 ‘영업’ 및 제4조의 ‘판매’에 적용하는 것은 헌법에 위반된다.", 4, "갑법", "한정위헌", "REV"),
+    ("갑법 제5조가 제3조 각 호의 ‘사업자’, 제4조 각 호의 ‘단체’에 적용되는 부분은 헌법에 위반된다.", 4, "갑법", "위헌", "REV"),
+    ("갑법 제5조가 제3조를 위반한 자에게 적용되는 부분, 제7조는 헌법에 위반된다.", 7, "갑법", "위헌", "ADV"),
+    ("갑법 제5조가 정하는 영업 부분 및 제7조는 헌법에 위반된다.", 7, "갑법", "위헌", "ADV"),
+    # false adverse 2: "같은 영" is the queried 시행령's own only when its name is in the 주문
+    ("을법 시행령 제2조는 헌법에 위반되지 아니한다. 같은 영 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "위헌", "REV"),
+    ("같은 영 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "위헌", "REV"),
+    ("갑법 시행령 제2조는 헌법에 위반되지 아니한다. 같은 영 제3조는 헌법에 위반된다.", 3, "갑법 시행령", "위헌", "ADV"),
+    # 부칙 inside quotes scopes only the quote
+    ("갑법 제7조 중 ‘부칙 제3조에 따른’ 부분, 제9조는 헌법에 위반된다.", 9, "갑법", "위헌", "ADV"),
+    ("갑법 제7조 중 ‘부칙 제3조에 따른’ 부분, 제9조는 헌법에 위반된다.", 3, "갑법", "위헌", "REV"),
+    ("갑법 제7조 중 ‘을법 제3조에 따른’ 부분, 제9조는 헌법에 위반된다.", 9, "을법", "위헌", "REV"),
+    ("갑법 부칙 제2조 및 제5조는 헌법에 위반된다.", 5, "갑법", "위헌", "REV"),
+    # "심판청구 중 … 에 관한 부분" splits the 청구, not a provision
+    ("헌법재판소법 제68조 제2항에 의한 심판청구 중 갑법 제5조에 관한 부분은 헌법에 위반된다.", 5, "갑법", "위헌", "ADV"),
+    ("갑법 제5조 중 제3조에 관한 부분은 헌법에 위반된다.", 3, "갑법", "위헌", "REV"),
+    # "위반된다고 할 것이다" is a holding
+    ("갑법 제5조는 헌법에 위반된다고 할 것이다.", 5, "갑법", "위헌", "ADV"),
+    ("갑법 제5조는 ‘A’로 해석하는 한 헌법에 위반된다고 할 것이다.", 5, "갑법", "한정위헌", "ADV"),
+    ("갑법 제5조는 헌법에 위반된다고 할 수 없다.", 5, "갑법", "합헌", "clean"),
+    # "부분ㆍ제7조" starts a new subject
+    ("갑법 제5조 각 호 중 제3조를 위반한 자에 관한 부분ㆍ제7조는 헌법에 위반된다.", 7, "갑법", "위헌", "ADV"),
+    ("갑법 제5조 각 호 중 제3조를 위반한 자에 관한 부분ㆍ제7조는 헌법에 위반된다.", 3, "갑법", "위헌", "REV"),
+    ("갑법 제5조 중 형법 제129조ㆍ제130조에 관한 부분은 헌법에 위반된다.", 130, "형법", "위헌", "REV"),
+    # a back-reference keeps the scope across sentences
+    ("1. 을법 제5조는 헌법에 위반되지 아니한다. 2. 같은 법 제6조는 헌법에 위반된다.", 6, "갑법", "위헌", "REV"),
+    ("1. 을법 제5조는 헌법에 위반되지 아니한다. 2. 같은 법 제6조는 헌법에 위반된다.", 6, "을법", "위헌", "ADV"),
+    ("1. 갑법 제1조는 헌법에 위반되지 아니한다. 2. 을법 제5조는 헌법에 위반되지 아니한다. 3. 같은 법 제6조는 헌법에 "
+     "위반된다.", 6, "갑법", "위헌", "REV"),
+    ("1. 갑법 시행령 제5조는 헌법에 위반되지 아니한다. 2. 같은 법 제6조는 헌법에 위반된다.", 6, "갑법", "위헌", "REV"),
+    ("1. 을법 제5조는 헌법에 위반되지 아니한다. 2. 갑법 제6조는 헌법에 위반된다.", 6, "갑법", "위헌", "ADV"),
+    # N1: the article described before a restated subject is not that subject
+    ("갑법 제3조의 ‘A’를 B로 해석하는 한도내에서, 갑법 제5조는 헌법에 위반된다.", 3, "갑법", "한정위헌", "REV"),
+    ("갑법 제3조의 ‘A’를 B로 해석하는 한도내에서, 갑법 제5조는 헌법에 위반된다.", 5, "갑법", "한정위헌", "ADV"),
+    ("갑법 제5조의 ‘A’를 B로 해석하는 한도내에서, 갑법 제5조는 헌법에 위반된다.", 5, "갑법", "한정위헌", "ADV"),
+])
+def test_issue_115_synthetic(order, article, law, outcome, state):
+    rec = _rec(order, article, law)
+    assert (rec["outcome"], _state(rec)) == (outcome, state)
+
+
+def test_back_reference_across_sentences_real():
+    """91헌가1 (live 주문, verbatim): "2. 위 법률 제31조 …" is 구 지방세법's, as before #115."""
+    order = ("1. 구 지방세법(1991.12.14. 법률 제4415호로 개정되기 전의 것) 제31조 제2항 제3호 본문 중 \"으로부터 1년\"이라는 "
+             "부분에 대한 위헌여부심판제청은 이를 각하한다.2. 위 법률 제31조 제2항 제3호 단서는, 당해 재산의 소유 그 자체를 "
+             "과세의 대상으로 하여 부과하는 지방세와 가산금에 한하여 적용되는 것으로 해석하는 한, 헌법에 위반되지 아니한다.")
+    rec = _rec(order, 31, "지방세법")
+    assert rec["outcome"] == "각하/한정합헌" and rec["article_specific"] is True and _state(rec) == "clean"
+    rec = _rec(order, 31, "을법")
+    assert rec["article_specific"] is False and rec["adverse"] is False
+
+
+def test_limited_restated_subject_real_still_adverse():
+    """96헌마172 (헌법재판소법 제68조 제1항 described and restated): still 한정위헌 after the N1 change."""
+    lab, got = _lab(by_case("96헌마172")[1]["order"], 68, "헌법재판소법")
+    assert "한정위헌" in lab and got["article_specific"] is True

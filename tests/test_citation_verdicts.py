@@ -117,7 +117,12 @@ def test_regression_set_verdicts(tool):
     r = _by_id(out)
 
     # 민법 제839조의2 제3항 quoted "3년": the paragraph says 2년
-    assert r["s1"]["verdict"] == "mismatch" and r["s1"]["reasons"] == ["number_mismatch"]
+    # #110: the 헌재 check now also reads phrase-search rows titled for another law. 2016헌마54 (공무원연금법
+    # 제46조의4 등; 심판대상조문 quotes 민법 제839조의2, 전문 not served) and 96헌바14 (상속세법 description quoting
+    # 민법 제839조의2, 위헌) are needs_review, never adverse for 민법 (recorded 2026-12-15, 주문 section only)
+    assert r["s1"]["verdict"] == "mismatch"
+    assert r["s1"]["reasons"] == ["number_mismatch", "constitutional_needs_review"]
+    assert r["s1"]["constitutional"]["decision_status"] == "needs_review"
     assert r["s1"]["checks"]["numbers"][0]["unit_numbers"] == ["2년"]
     assert "2년을 경과한 때에는 소멸한다" in r["s1"]["source_text"]
     assert r["s1"]["source_url"].startswith("https://www.law.go.kr/%EB%B2%95%EB%A0%B9/")
