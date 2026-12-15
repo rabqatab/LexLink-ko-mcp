@@ -1225,3 +1225,84 @@ def test_order_without_article_uses_side_fields_only_for_adverse(order, status, 
     out = _side_check("갑법", 7, 0, "2099헌바1", order, "갑법 제7조")
     assert out["decision_status"] == status
     assert [d["needs_review_code"] for d in out["decisions"]] == ([code] if code else [])
+
+
+# ---- c9b52c4 review: drop a 주문 without an article only when it is clearly harmless ----
+
+# reviewer's wordings.txt: a 주문 with no article whose outcome may be adverse, also in wordings _OUTCOME_RULES does not
+# read ("헌법에 위배된다", "위헌이다", "헌 법에 위반된다"): kept through 참조조문 as review, never dropped as clean
+ARTICLELESS_RISKY = [
+    '위 법률조항은 헌법에 합치되지 아니함을 확인한다.',
+    '이 사건 법률조항은 헌법에 위반됨을 확인한다.',
+    '위 법률조항은 …로 해석하는 한 헌법에 위반된다.',
+    '구 갑법(2000. 1. 1. 법률 제1호로 개정되고, 2005. 1. 1. 법률 제2호로 개정되기 전의 것) 은 헌법에 위반된다.',
+    '구 갑법(2000. 1. 1. 법률 제1호로 개정된 것) 은 헌법에 위반된다.',
+    '위\u3000법률조항은\u3000헌법에\u3000위반된다．',
+    '위 법률조항은 헌법에\n위반된다.',
+    '위 법률조항은 헌법에\\r\n합치되지\n아니한다.',
+    '이 사건 법률조항은 헌법에 합치하지 아니한다. 위 법률조항은 2025. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.',
+    '이 사건 법률조항은 헌법에 위배된다.',
+    '이 사건 법률조항은 위헌이다.',
+    '이 사건 법률조항은 위헌임을 선언한다.',
+    '이 사건 법률조항은 위헌으로 결정한다.',
+    '이 사건 법률조항은 헌법불합치 결정을 선고한다.',
+    '이 사건 법률조항은 한정위헌이다.',
+    '위 법률조항은 헌법에 위반되는 것으로 결정한다.',
+    '이 사건 법률조항 중 ‘…’ 부분은 헌법에 위반된다.',
+    '위 법률조항은 헌법에 위반된다고 할 것이나 이 사건 심판청구를 기각한다.',
+    '위 법률조항이 …에게 적용되는 것은 헌법에 위반된다.',
+    '이 사건 법률조항은 …에 적용하는 한 헌법에 위반된다.',
+    '피청구인이 2020. 1. 1. 청구인에 대하여 한 처분은 청구인의 기본권을 침해한 것이므로 위헌임을 확인한다.',
+    '피청구인의 행위는 청구인의 기본권을 침해한 것으로서 헌법에 위반된다.',
+    '위 법률조항은 헌법에 합치되지 아니하므로 그 적용을 중지한다.',
+    '위 법률조항은 헌법에 합치되지 아니한다고 선언한다.',
+    '위 법률조항은 헌법에 불합치한다.',
+    '위 법률조항은 헌법에 위반되므로 효력을 상실한다.',
+    '위 법률조항은 헌법에 위반하여 무효이다.',
+    '위 법률조항은 헌법에 위반 된다.',
+    '위 법률조항은 헌법에 위 반된다.',
+    '위 법률조항은 헌 법에 위반된다.',
+    '위 법률조항은 헌법에 위반한다.',
+    '위 법률조항은 헌법에 위반됨을 선언한다.',
+    '위 법률조항은 …라고 해석하는 한도 내에서 헌법에 위반된다.',
+    '위 법률조항은 헌법에 위반된다고 할 것인지 여부',
+]
+# clearly harmless: no 위헌·헌법·합치·효력 token outside a recognized non-adverse outcome
+ARTICLELESS_HARMLESS = [
+    '위 법률조항은 …부분 이외에는 헌법에 위반되지 아니한다.',
+    '위 법률조항은 헌법에 위반된다고 선언할 수 없다.',
+    '이 사건 법률조항은 헌법에 위반되지 아니한다.',
+    '이 사건 심판청구를 각하한다.',
+    '이 사건 심판청구를 기각한다.',
+    '청구인의 평등권을 침해한 것이므로 이를 취소한다.',
+    # procedural names are not outcome tokens (2022헌가21, live: "이 사건 위헌법률심판제청을 각하한다.")
+    '이 사건 위헌법률심판제청을 각하한다.',
+    '이 사건 헌법소원심판청구를 각하한다.',
+    '청구인의 위헌확인 청구를 기각한다.',
+]
+
+
+def test_title_tier_record_is_not_forced_to_review(check):
+    """2022헌가21 (live 주문 "이 사건 위헌법률심판제청을 각하한다.", 사건명 "국가배상법 제2조 제1항 본문 위헌제청"):
+    a tier-1 row stays a clean 각하; the outcome_unknown fallback is only for rows kept through 참조조문."""
+    rows = [{"헌재결정례일련번호": "1", "사건번호": "2022헌가21", "종국일자": "20230323", "사건명": "갑법 제7조 제1항 본문 위헌제청"}]
+    f = {"사건번호": "2022헌가21", "종국일자": "20230323", "사건명": "갑법 제7조 제1항 본문 위헌제청", "심판대상조문": "",
+         "판시사항": "", "참조조문": "갑법 제7조 제1항", "결정요지": "",
+         "전문": "【주　　문】이 사건 위헌법률심판제청을 각하한다.【이　　유】1. 사건개요"}
+    out = cn.check_article(law_name="갑법", article=7, branch=0, search=lambda q: {"rows": rows, "total": 1},
+                           service=lambda i: dict(f))
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set"
+    assert out["decisions"][0]["outcome"] == "각하" and out["decisions"][0]["needs_review"] is False
+
+
+@pytest.mark.parametrize("order", ARTICLELESS_RISKY)
+def test_articleless_order_that_may_be_adverse_is_review(order):
+    out = _side_check("갑법", 7, 0, "2099헌바1", order, "갑법(2000. 1. 1. 법률 제1호로 개정된 것) 제7조")
+    assert out["decision_status"] == "needs_review", order
+    assert out["decisions"][0]["needs_review_code"] in ("adverse_unattributed", "outcome_unknown")
+
+
+@pytest.mark.parametrize("order", ARTICLELESS_HARMLESS)
+def test_articleless_harmless_order_is_dropped(order):
+    out = _side_check("갑법", 7, 0, "2099헌바1", order, "갑법(2000. 1. 1. 법률 제1호로 개정된 것) 제7조")
+    assert out["decision_status"] == "no_adverse_decision_in_searched_set" and not out["decisions"]

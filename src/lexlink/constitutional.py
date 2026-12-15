@@ -417,6 +417,24 @@ def _scopes(sentence: str, law_name: Optional[str], law_in_order: bool,
     return scope, (resolved[-1][1] if resolved else carry)
 
 
+# 위헌·헌법 tokens that a 주문 outcome is made of ("헌 법", "위 헌" with broken spacing too); not the procedural names
+# "위헌법률심판제청", "위헌확인", "위헌소원", "헌법소원", "헌법재판소" ("이 사건 위헌법률심판제청을 각하한다", 2022헌가21)
+_OUTCOME_TOKEN_RE = re.compile(
+    r"헌\s*법(?!\s*(?:소\s*원|재\s*판\s*소|률))|위\s*헌(?!\s*(?:법\s*률\s*심\s*판|확\s*인|소\s*원|제\s*청|심\s*판|여\s*부))"
+    r"|합\s*치|효\s*력")
+
+
+def _order_unparsed_tokens(order: str) -> bool:
+    """Does a 주문 hold a 위헌·헌법·합치·효력 token outside every recognized outcome span? Then its outcome may be
+    adverse in a wording _OUTCOME_RULES does not read ("헌법에 위배된다", "위헌이다", "헌법불합치 결정을 선고한다",
+    "효력을 상실한다", "헌 법에 위반된다"). #110 review: only a 주문 that is clearly harmless may drop a row."""
+    covered = [(st, en) for st, en, _, _ in _outcome_matches(order)]
+    for m in _OUTCOME_TOKEN_RE.finditer(order):
+        if not any(st <= m.start() < en for st, en in covered):
+            return True
+    return False
+
+
 def _risky(o: dict) -> bool:
     """An outcome that must never read as clean for an article it touches: adverse, or a hedged "헌법에 위반된다고
     할 것이나/이고/…" (#115 final review; it is never adverse either)."""
@@ -733,11 +751,13 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
             continue
         order_text = extract_order(fields)
         # 참조조문 / 결정요지 are a signal only when the 주문 cannot place the article: no 주문 section at all
-        # (2014헌바148 lists 민법 제766조 there; outcome_unknown review), or a 주문 that names no article but holds an
-        # adverse or hedged outcome ("위 법률조항은 헌법에 위반된다"; adverse_unattributed review). A 주문 with no
-        # article and no such outcome ("…기소유예처분은 … 이를 취소한다", 2017헌마1033; "…각하한다") is dropped.
-        side_ok = not order_text or (not _ANY_ARTICLE_RE.search(order_text) and any(
-            label in ADVERSE or note == "hedged" for _, _, label, note in _outcome_matches(order_text)))
+        # (2014헌바148 lists 민법 제766조 there; outcome_unknown review), or a 주문 that names no article and is not
+        # clearly harmless (see _order_not_clearly_harmless). A 주문 with no article that is clearly harmless
+        # ("…기소유예처분은 … 이를 취소한다", 2017헌마1033; "…각하한다") is dropped.
+        no_article = bool(order_text) and not _ANY_ARTICLE_RE.search(order_text)
+        unparsed = no_article and _order_unparsed_tokens(order_text)
+        side_ok = not order_text or (no_article and (unparsed or any(
+            _risky({"outcome": label, "note": note}) for _, _, label, note in _outcome_matches(order_text))))
         side = (" ".join(str(fields.get(k) or "") for k in ("참조조문", "결정요지")) if side_ok else "")
         side_names = bool(side.strip()) and names_article(side, law_name, article, branch)
         if tier >= 2 and not order_text and not _clean(fields.get("심판대상조문")) and not side_names:
@@ -753,6 +773,14 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
             dropped.append({"case_number": r.get("사건번호", ""), "case_name": _clean(r.get("사건명"))})
             continue
         rec = decision_record(r, fields, article, branch, law_name)
+        kept_by_side = tier >= 2 and side_names and not (
+            names_article(order_text, law_name, article, branch)
+            or names_article(fields.get("심판대상조문") or "", law_name, article, branch))
+        if kept_by_side and unparsed and not rec["adverse"] and not rec["needs_review"]:
+            # kept for an unparsed 위헌·헌법 wording ("헌법에 위배된다", "위헌이다"): never a clean record
+            rec.update(needs_review=True, needs_review_code="outcome_unknown",
+                       needs_review_reason="주문의 결과 문구(헌법·위헌 등)를 분류하지 못했습니다(outcome 불명). 주문을 직접 "
+                                           "확인하세요.")
         rec["found_via"] = ("사건명" if tier == 1 else "본문 검색 + 주문/심판대상조문" if tier == 2
                             else "본문 검색(사건명에 다른 법령) + 주문/심판대상조문")
         records.append(rec)
