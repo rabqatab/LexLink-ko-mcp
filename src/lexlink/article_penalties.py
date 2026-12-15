@@ -689,25 +689,35 @@ _COND_KINDS = (
 _ATTEMPT_RE = re.compile(r"미수범은\s*처벌한다")
 # a 호 단서 that narrows or excepts: a subject before the condition, another law, 전호/전항, a second clause
 # (the text is masked by _prep, so another law 「…」 shows as § or ¶)
-_ITEM_SCOPE_RE = re.compile(r"자는|사람은|자에\s*대하여는|자에\s*대해서는|죄는|\S\s+중\s|§|¶|전호|전항|으나|경우에만(?!\s*공소)|"
+_ITEM_SCOPE_RE = re.compile(r"자는|사람은|자에\s*대하여는|자에\s*대해서는|죄는|\S\s+중\s|§|¶|전호|전항|으나|경우에만|"
                             r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
 # an exception the parser cannot tie to a reference, in the condition or its 단서 ("상습범은 제외한다", "그러하지 아니하다")
 _EXC_MARK_RE = re.compile(r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
+# "고소가 있는 경우에만 공소를 제기할 수 있다", "공정거래위원회가 고발하는 경우에만 …": the 경우에만 of the condition's
+# own trigger, not a narrowing (#122); any other 경우에만 stays a scope mark
+_OWN_ONLY_RE = re.compile(r"(?:고소|고발|고발을\s*요청|청구)[^.,]{0,20}(?:있는|하는|한)\s*(?P<only>경우에만)\s*"
+                          r"공소를\s*제기할\s*수\s*있다")
 # the clause an exception mark closes ("…, 상습범은 그러하지 아니하다", "(상습범은 제외한다)"): text since the last . ( , or 다만
 _EXC_CLAUSE_START_RE = re.compile(r"[.(,，]|다만")
-# an exception about who or what is covered: an offence or a group of offenders
-_EXC_SUBJECT_RE = re.compile(r"죄|범[은는이을에]|자[는가에의를]|사람|상습|미수")
+# the only exception taken as unrelated: one whose subject is another law's provision ("「형사소송법」 제230조제1항은
+# 적용하지 아니한다", masked "§은 …"; "§을 [이를] 적용하지 아니한다" only right before the mark, never "§를 위반한 경우")
+_EXC_OTHER_LAW_SUBJECT_RE = re.compile(r"\s*[§¶][\s제조항호의\d,및와과ㆍ]*(?:[은는]\s|[을를]\s*(?:이를\s*)?$)")
+
+
+def _item_scoped(masked: str) -> bool:
+    """Does an 호 단서 hold a narrowing or exception mark (_ITEM_SCOPE_RE), the trigger's own 경우에만 aside?"""
+    own = {m.start("only") for m in _OWN_ONLY_RE.finditer(masked)}
+    return any(m.start() not in own for m in _ITEM_SCOPE_RE.finditer(masked))
 
 
 def _scope_exception(masked: str) -> bool:
-    """Does an exception mark in the condition text narrow who or what it covers? "상습범은 그러하지 아니하다",
-    "(상습범은 제외한다)" do; "「형사소송법」 제230조제1항은 적용하지 아니한다" (another law, no offence or offender
-    named) does not (#122)."""
+    """Does an exception mark in the condition text possibly narrow who or what it covers? Yes, unless the clause
+    is about another law's provision ("「형사소송법」 제230조제1항은 적용하지 아니한다"); "…에 해당하는 경우에는
+    그러하지 아니하다", "(상습범은 제외한다)", "…에게는 적용하지 아니한다" all may (#122)."""
     for m in _EXC_MARK_RE.finditer(masked):
         before = masked[:m.start()]
         cuts = [c.end() for c in _EXC_CLAUSE_START_RE.finditer(before)]
-        clause = before[cuts[-1] if cuts else 0:]
-        if not re.search(r"[§¶]", clause) or _EXC_SUBJECT_RE.search(clause):
+        if not _EXC_OTHER_LAW_SUBJECT_RE.match(before[cuts[-1] if cuts else 0:] + " "):
             return True
     return False
 _REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
@@ -1256,7 +1266,7 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 tied = [h for h, _ in ckeys]
                 entry = {"matched_via": "penal_article", "names_article": any(h.get("own") for h in tied),
                          "reference": _hit_label(tied[0]), "reference_role": "direct"}
-                if kind == "other" or _ITEM_SCOPE_RE.search(m_c):
+                if kind == "other" or _item_scoped(m_c):
                     # "다만, 협박한 자는 …", "과실로 위반한 자에 대하여는 …", "이 호의 죄 중 …", "「형법」 …", "전호의 죄는 …",
                     # "…없으나, 상습적으로 범한 자는 그러하지 아니하다", "자수한 자 … 공소를 제기할 수 없다": only a part
                     # of the 호, or an exception: a candidate (#112 review)
