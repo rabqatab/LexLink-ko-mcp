@@ -8648,7 +8648,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> oldAndNew_search(ef_yd="20260101~20261231", rr_cls_cd="300203")
         """
         type = validate_list_type(type, tool="oldAndNew_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         filters = validate_law_list_filters(
             sort=sort, ef_yd=ef_yd, anc_yd=anc_yd, date=date, nb=nb, anc_no=anc_no,
             rr_cls_cd=rr_cls_cd, org=org, knd=knd, gana=gana,
@@ -8662,7 +8663,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if q:
             snake_params["query"] = q
         response = _run_list("oldAndNew", snake_params, type, display, query=q)
-        return normalize_ranked_rows(response, "oldAndNew")
+        return guards.add_warnings(normalize_ranked_rows(response, "oldAndNew"), capped)
 
     OLDNEW_CAUTION = ("신구법 대비표는 법제처가 편집한 자료로 실제 법령 조문과 다를 수 있습니다(예: 구조문의 오기, 구 개정본 시행일 차이). "
                       "인용 전에 eflaw_service / law_as_of로 조문을 확인하세요.")
@@ -8822,7 +8823,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> lsJoHstInf_search(reg_dt="20250401", org="1352000")
         """
         type = validate_list_type(type, ("JSON", "XML"), "lsJoHstInf_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         reg_dt = validate_yyyymmdd(reg_dt, "reg_dt") if reg_dt not in (None, "") else None
         from_reg_dt = validate_yyyymmdd(from_reg_dt, "from_reg_dt") if from_reg_dt not in (None, "") else None
         to_reg_dt = validate_yyyymmdd(to_reg_dt, "to_reg_dt") if to_reg_dt not in (None, "") else None
@@ -8856,7 +8858,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if jo and response.get("status") == "ok":
             response["note"] = ("jo는 조문정보만 걸러냅니다: 해당 조문이 바뀌지 않은 개정본도 조문정보.jo가 빈 채로 "
                                 "목록에 나옵니다. jo가 비어 있지 않은 행만 그 조문의 개정입니다.")
-        return response
+        return guards.add_warnings(response, capped)
 
     # ==================== TOOL 59: lsHstInf_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -8898,7 +8900,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> lsHstInf_search(reg_dt="20260317", display=50)
         """
         type = validate_list_type(type, tool="lsHstInf_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         reg_dt = validate_yyyymmdd(reg_dt, "reg_dt")
         org = validate_org(org)
         resolved_oc = resolve_oc(override_oc=oc)
@@ -8910,7 +8913,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         response = _run_list("lsHstInf", snake_params, type, display)
         response = _guard_past_last_page(
             response, page, lambda: _run_list("lsHstInf", {**snake_params, "page": 1}, type, display))
-        return normalize_ranked_rows(response, "law")
+        return guards.add_warnings(normalize_ranked_rows(response, "law"), capped)
 
     # ==================== TOOL 60: delHst_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -8953,7 +8956,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> delHst_search(knd=1, frm_dt="20250101", to_dt="20251231")
         """
         type = validate_list_type(type, ("JSON", "XML"), "delHst_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         knd = validate_choice(knd, "knd", DEL_HST_KINDS)
         del_dt = validate_yyyymmdd(del_dt, "del_dt") if del_dt not in (None, "") else None
         frm_dt = validate_yyyymmdd(frm_dt, "frm_dt") if frm_dt not in (None, "") else None
@@ -8976,7 +8980,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             response, page, lambda: _run_list("delHst", {**snake_params, "page": 1}, type, display))
         if isinstance(response.get("ranked_data"), dict):
             response["ranked_data"]["page"] = str(page)           # upstream says "0" for an empty page
-        return normalize_ranked_rows(response, "law")
+        return guards.add_warnings(normalize_ranked_rows(response, "law"), capped)
 
     # ==================== TOOL 61: lsAbrv_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -9021,7 +9025,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> lsAbrv_search(query="가족관계등록법")
             >>> lsAbrv_search(std_dt="20260101", end_dt="20261231", display=100)
         """
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         std_dt = validate_yyyymmdd(std_dt, "std_dt") if std_dt not in (None, "") else None
         end_dt = validate_yyyymmdd(end_dt, "end_dt") if end_dt not in (None, "") else None
         if std_dt and end_dt and std_dt > end_dt:
@@ -9084,7 +9089,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             f"but {len(rows)} rows returned; the list may be incomplete (not cached)")
         if warnings:
             response["warning"] = " / ".join(warnings)
-        return response
+        return guards.add_warnings(response, capped)
 
     # ==================== TOOL 62: licbyl_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -9137,7 +9142,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> licbyl_search(query="신청서", knd=2, org="1270000")
         """
         type = validate_list_type(type, tool="licbyl_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         search = validate_choice(search, "search", LICBYL_SEARCH)
         sort = validate_choice(sort, "sort", {"lasc", "ldes"})
         knd = validate_choice(knd, "knd", LICBYL_KINDS)
@@ -9162,7 +9168,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if response.get("status") == "ok":
             response["links_note"] = ("별표서식파일링크, 별표서식PDF파일링크, 별표법령상세링크는 https://www.law.go.kr 기준 "
                                       "상대 링크입니다. 파일 내용은 가져오지 않았습니다.")
-        return response
+        return guards.add_warnings(response, capped)
 
     # ==================== TOOL 63: thdCmp_search ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -9218,7 +9224,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> thdCmp_search(query="가사소송법")
         """
         type = validate_list_type(type, tool="thdCmp_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         filters = validate_law_list_filters(
             sort=sort, ef_yd=ef_yd, anc_yd=anc_yd, date=date, nb=nb, anc_no=anc_no,
             rr_cls_cd=rr_cls_cd, org=org, knd=knd, gana=gana,
@@ -9232,7 +9239,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if q:
             snake_params["query"] = q
         response = _run_list("thdCmp", snake_params, type, display, query=q)
-        return normalize_ranked_rows(response, "thdCmp")
+        return guards.add_warnings(normalize_ranked_rows(response, "thdCmp"), capped)
 
     # ==================== TOOL 64: thdCmp_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
@@ -9407,7 +9414,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> lstrm_search(gana="ga", dic_knd_cd="010101", display=50)
         """
         type = validate_list_type(type, tool="lstrm_search")
-        page, display = validate_display(page, display)
+        # display > 100 is served as 100 (upstream maximum): say so, like the other list tools (#106)
+        page, display, capped = guards.cap_display(page, display)
         sort = validate_choice(sort, "sort", LSTRM_SORTS)
         gana = validate_gana(gana)
         dic_knd_cd = validate_choice(dic_knd_cd, "dic_knd_cd", LSTRM_DIC_KINDS)
@@ -9421,7 +9429,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                            ("gana", gana), ("dic_knd_cd", dic_knd_cd)):
             if value: snake_params[key] = value
         response = _run_list("lstrm", snake_params, type, display)
-        return normalize_ranked_rows(response, "lstrm")
+        return guards.add_warnings(normalize_ranked_rows(response, "lstrm"), capped)
 
     # ==================== TOOL 66: lstrm_service ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)

@@ -206,10 +206,11 @@ SORT_DISABLES_RANKING = frozenset({"prec_search", "detc_search", "expc_search", 
 
 def served_display(result: dict, args: dict, page_rows: int, total: Optional[int] = None) -> int:
     """The display the tool actually served. Some tools (law_search, ordin_search, lnkLs_search) serve
-    more than 100; a ``display_capped`` warning means 100. Some upstream targets cap silently
-    (cgm_expc, oldAndNew, thdCmp, lstrm, licbyl, lsHstInf, delHst serve 100 for display=150, measured
-    2026-12-15): when a page that is not the last one holds fewer upstream rows than requested, the
-    served display is that row count."""
+    more than 100; a ``display_capped`` warning means 100 (cgm_expc, oldAndNew, thdCmp, lstrm, licbyl,
+    lsHstInf, lsJoHstInf, delHst and lsAbrv used to serve 100 for display=150 without it; they report it
+    now). Fallback for a cap nobody reports: when a page that is not the last one holds fewer upstream
+    rows than requested, the served display is that row count (this check cannot see a cap near the
+    last page, hence the warnings)."""
     page = max(1, _int(args.get("page"), 1))
     d = max(1, _int(args.get("display"), page_rows))
     warns = result.get("warnings") or []
@@ -328,15 +329,13 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     page = max(1, _int(args.get("page"), 1))
     display = served_display(result, args, len(rows), total)
     served_rows = _int(result.get("rows_before_grouping"), len(rows))
-    xml = str(args.get("type") or "").upper() == "XML"
+    # type=XML on these tools: the continuation is given for type=JSON instead (issue #111)
+    xml_broken = str(args.get("type") or "").upper() == "XML" and tool in XML_PAGING_BROKEN
     if tool in NO_PAGE_TOOLS:
         why = "이 도구는 page를 지원하지 않아 나머지 행은 이 도구로 받을 수 없습니다(검색어를 좁히세요)."
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
         why = ("case_type 필터 결과는 page/display로 나눌 수 없습니다(page는 업스트림 100행 단위). "
                "나머지는 curt/prnc_yd 등으로 범위를 좁혀 받으세요.")
-    elif xml and tool in XML_PAGING_BROKEN:
-        why = ("이 도구의 type=XML은 display 100 미만으로 2쪽 이후를 받으면 빈 결과가 옵니다(이슈 #111). "
-               "나머지는 type=JSON으로 쪽을 나누어 받으세요.")
     elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or display > OVER_FETCH_WINDOW
                                or (page >= 2 and display >= OVER_FETCH_WINDOW)):
         # ranked within this one upstream page; smaller pages rank another set (the first-100 window, or
@@ -366,10 +365,27 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
         out["total_count"] = total
-        out["next"] = nxt
+        if xml_broken and (nxt or rf):
+            # the same plan, for type=JSON: XML pages of display < 100 past page 1 come back empty (#111)
+            plan = dict(rf) if rf else {**nxt, "rows_from": (page - 1) * display + n + 1,
+                                        "rows_to": (page - 1) * display + served_rows}
+            out["next"] = None
+            out["json_plan"] = {"type": "JSON", **plan}
+            pages = (f"page={plan['page']}부터 {plan['page'] + plan['pages'] - 1}까지" if plan.get("pages")
+                     else f"page={plan['page']}부터")
+            tail = ("이 도구의 type=XML은 display 100 미만으로 2쪽 이후를 받으면 빈 결과가 옵니다(이슈 #111). "
+                    f"나머지(업스트림 {plan['rows_from']}~{plan['rows_to']}번째)는 type=JSON, {pages}, "
+                    f"display={plan['display']}로 받으세요" + (f"(앞 {plan['overlap_rows']}건은 이미 받은 행과 겹침)"
+                                                             if plan.get("overlap_rows") else "") + ".")
+            nxt = rf = None
+        else:
+            out["next"] = nxt
+            tail = None
         if rf:
             out["refetch"] = rf
-        if nxt:
+        if tail:
+            pass
+        elif nxt:
             tail = f"다음: page={nxt['page']}, display={nxt['display']}" + (
                 f"(앞 {nxt['overlap_rows']}건은 이미 받은 행과 겹침)" if nxt.get("overlap_rows") else "")
         elif rf:
@@ -458,10 +474,12 @@ def _chars_per_text_char(res: dict) -> float:
     return max(1.0, text_len(res) / max(text, 1))
 
 
-def full_text_note(limit: int, size: int, rec: int, tool: str = "") -> str:
+def full_text_note(limit: int, size: int, rec: int, tool: str = "", fallback: bool = False) -> str:
     jo = " 조문 하나만 필요하면 jo를 주세요." if tool in ("law_service", "eflaw_service") else ""
-    return (f"응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(본문 전체를 그대로 실음). 클라이언트가 자를 수 있으니 "
-            f"offset=0, max_chars={rec}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
+    head = ("판시사항·판결요지가 비어 있어 sections=\"summary\" 대신 본문 전체를 실었습니다(summary_fallback). " if fallback else "")
+    how = f'sections="full", offset=0, max_chars={rec}' if fallback else f"offset=0, max_chars={rec}"
+    return (f"{head}응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(본문 전체를 그대로 실음). 클라이언트가 자를 수 있으니 "
+            f"{how}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
 
 
 def full_text_sized(tool: str, fn):
@@ -476,7 +494,9 @@ def full_text_sized(tool: str, fn):
         args = _bound_args(sig, a, kw)
         if args.get("offset") is not None or args.get("max_chars") is not None:
             return res
-        if args.get("sections") not in (None, "full") or res.get("truncated"):
+        # sections="summary" whose 판시사항·판결요지 are empty falls back to the whole text (summary_fallback)
+        fallback = args.get("sections") == "summary" and res.get("sections") == "summary_fallback"
+        if (args.get("sections") not in (None, "full") and not fallback) or res.get("truncated"):
             return res  # summary/brief views are not the whole text
         if res.get("next_offset") is not None or "size_note" in res or "lexlink_toc" in res or args.get("jo"):
             return res  # a page, a table of contents or one article: offset paging does not apply
@@ -486,7 +506,7 @@ def full_text_sized(tool: str, fn):
             rec = recommend_max_chars(limit, _chars_per_text_char(res))
 
             def build(size):
-                note = full_text_note(limit, size, rec, tool)
+                note = full_text_note(limit, size, rec, tool, fallback)
                 if "statement" in res:
                     return {"statement": res["statement"], "size_note": note,
                             **{k: v for k, v in res.items() if k != "statement"}}

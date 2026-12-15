@@ -54,7 +54,9 @@ class Upstream:
             disp = min(disp, Upstream.cap)
         rows = Upstream.rows[(page - 1) * disp: page * disp]
         target = params.get("target")
-        root, key = ("LawSearch", "law") if target in ("law", "lnkLs") else ("PrecSearch", "prec")
+        root, key = (("LawSearch", "law") if target in ("law", "lnkLs", "lsHstInf", "lsJoHstInf", "delHst", "lsAbrv")
+                     else ("Search", target) if target in ("oldAndNew", "thdCmp", "lstrm", "licbyl")
+                     else ("PrecSearch", "prec"))
         raw = json.dumps({root: {"totalCnt": str(len(Upstream.rows)), "page": str(page), key: rows}}, ensure_ascii=False)
         return {"status": "ok", "request_id": "fake", "upstream_type": response_type, "raw_content": raw}
 
@@ -509,8 +511,72 @@ def test_xml_paging_tools_get_no_next(tool, broken):
     assert out["rows_omitted"] > 0
     if broken:
         assert out["next"] is None and "refetch" not in out and "type=JSON" in out["warnings"][-1]
+        plan = out["json_plan"]
+        n = out["rows_returned"]
+        assert plan["type"] == "JSON" and plan["rows_from"] == n + 1 and plan["rows_to"] == 100
+        assert (plan["page"] - 1) * plan["display"] + plan.get("overlap_rows", 0) == n
+        assert f"page={plan['page']}" in out["warnings"][-1] and f"{n + 1}~100번째" in out["warnings"][-1]
     else:
-        assert out["next"] is not None
+        assert out["next"] is not None and "json_plan" not in out
+
+
+def test_xml_reranked_page_gets_a_json_refetch_plan():
+    rows = [prec_row(i) for i in range(1, 101)]
+    for i, r in enumerate(rows):
+        r["rank"] = str(100 - i)
+    res = {"status": "ok", "ranked_data": {"law": rows}}
+    out = budget("law_search", res, {"display": 100, "page": 2, "type": "XML"})
+    plan = out["json_plan"]
+    assert out["next"] is None and "refetch" not in out
+    assert plan["type"] == "JSON" and plan["rows_from"] == 101 and plan["rows_to"] == 200 and plan["pages"] >= 1
+
+
+LIST_TOOLS = [("oldAndNew_search", {"query": "법"}), ("thdCmp_search", {"query": "법"}), ("lstrm_search", {"query": "계약"}),
+              ("licbyl_search", {"query": "신청서"}), ("lsHstInf_search", {"reg_dt": "20241231"}),
+              ("delHst_search", {}), ("lsJoHstInf_search", {"from_reg_dt": "20240101", "to_reg_dt": "20241231"}),
+              ("lsAbrv_search", {})]
+
+
+@pytest.mark.parametrize("tool,args", LIST_TOOLS)
+def test_list_tools_cap_display_and_say_so(server, tool, args):
+    """Third review: these tools always served 100 rows for display > 100 without saying so, and the
+    page-count inference fails near the last page (84 rows lost on lsJoHstInf page 30). They now
+    report display_capped, so the hints use 100 on every page."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    out = call(server, tool, {**args, "display": 150})
+    assert out["status"] == "ok", out
+    assert any(str(w).startswith("display_capped") for w in out.get("warnings") or [])
+    if tool != "lsAbrv_search":              # lsAbrv pages its one cached list locally
+        assert str(Upstream.calls[-1]["display"]) == "100"
+
+
+@pytest.mark.parametrize("page,rows_on_page", [(29, 100), (30, 50)])
+def test_capped_hints_hold_near_the_last_page(page, rows_on_page):
+    """display=150 served as 100, total 2,950: page 29 is full, page 30 the genuine short last page.
+    The totalCnt inference alone gets these wrong ((page-1)*150 is past the total)."""
+    rows = [prec_row(i) for i in range(1, rows_on_page + 1)]
+    res = {"status": "ok", "warnings": ["display_capped: 업스트림 최대값(100)을 넘는 display=150는 100으로 제한했습니다."],
+           "ranked_data": {"totalCnt": "2950", "prec": rows}}
+    assert sb.served_display(res, {"display": 150, "page": page}, rows_on_page, 2950) == 100
+    out = budget("lstrm_search", res, {"display": 150, "page": page}, hard=8_000, soft=4_000)
+    n = out["rows_returned"]
+    nxt = out["next"]
+    assert (nxt["page"] - 1) * nxt["display"] + nxt.get("overlap_rows", 0) == (page - 1) * 100 + n
+
+
+def test_summary_fallback_full_text_gets_the_note():
+    """prec_service sections="summary" with empty 판시사항·판결요지 returns the whole text (summary_fallback)."""
+    res = {"status": "ok", "sections": "summary_fallback", "upstream_type": "JSON",
+           "raw_content": json.dumps({"PrecService": {"판시사항": "", "판례내용": "가" * 60_000}}, ensure_ascii=False)}
+
+    def prec_service(id=None, sections=None, offset=None, max_chars=None):
+        return res
+    out = sb.full_text_sized("prec_service", prec_service)(id="1", sections="summary")
+    assert out["raw_content"] == res["raw_content"]
+    assert "summary_fallback" in out["size_note"] and 'sections="full", offset=0' in out["size_note"]
+    plain = {**res, "sections": None}
+    assert sb.full_text_sized("prec_service", lambda id=None, sections=None, offset=None, max_chars=None: plain)(
+        id="1", sections="summary") is plain
 
 
 def test_sort_advice_only_where_sort_stops_ranking():
