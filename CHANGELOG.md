@@ -8,6 +8,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `article_penalties`: narrower demotion of prosecution conditions (issue #122)
+- A 호 단서 worded "…경우에만 공소를 제기할 수 있다" is the condition itself, not a narrowing: "다만, 고소가 있는 경우에만 공소를 제기할 수 있다" and "다만, 공정거래위원회가 고발하는 경우에만 공소를 제기할 수 있다" are `asserted` again (`경우에만` demotes only when no "공소" follows it; "폭행의 경우에만 피해자의 명시한 의사에 반하여 …" stays a candidate).
+- An exception mark in the condition text itself (그러하지 아니하다, 예외로 한다, 제외한다, 적용하지 아니한다) demotes only when its clause names an offence or offender (죄, 범, 자, 사람, 상습, 미수) or quotes no other law. "「형사소송법」 제230조제1항은 적용하지 아니한다" after the condition no longer makes it a candidate; "(상습범은 제외한다)", "…없으나, 상습범은 그러하지 아니하다" and "(「형법」 제260조제1항의 죄에 해당하는 경우는 제외한다)" still do. Marks in a 단서 are unchanged.
+- When that mark is in the condition text and not in a 단서, the candidate reason is "대상 한정·예외 문구" (before: "단서에 대상 한정·예외 문구").
+- Checked offline: every synthetic case demoted by #112 is still a candidate; the 204-law sweep of saved bodies (21,569 articles, 350 conditions) has 0 changes in `prosecution_conditions` or `penalties`.
+
 #### `law_constitutional_check`: candidates titled for another law (issue #110) and attribution follow-ups (issue #115)
 - #110, false clean: only phrase-search rows whose 사건명 names the queried law were read. 2024헌바22 (2026-03-26) is titled "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원" but its 주문 1항 is 헌법불합치 for 집회 및 시위에 관한 법률 제22조 제2항, so `law_constitutional_check(집회 및 시위에 관한 법률, 22)` was `no_adverse_decision_in_searched_set`. The other rows of the quoted-phrase list (사건명 with no law or another law) are now a third candidate tier, read after the two existing tiers within `max_scan` and kept only when their 주문 or 심판대상조문 names the article. Any unread candidate of any tier makes the result `incomplete_search`; the statement gives "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건".
 - The list rows carry no 주문, snippet or 심판대상조문 (keys: id, 사건명, 사건번호, 종국일자, 링크, 일련번호), so the only free signals are used: 사건번호 types 헌사 (가처분 등 신청), 헌나 (탄핵), 헌다 (정당해산), 헌라 (권한쟁의) never hold a statute 위헌 and are left out (`searched_scope.excluded_non_statute_cases`); inside the new tier the 사건명 sets the order (same article number, e.g. an old law name "공직선거및선거부정방지법 제93조" → statute-review titles with "등" or no provision → one provision of another law → anything else such as 기소유예처분취소).
@@ -972,6 +978,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `article_penalties`: 처벌 조건 강등 규칙 축소(이슈 #122)
+- "…경우에만 공소를 제기할 수 있다"로 쓰인 호 단서는 조건 문구 자체이지 대상 한정이 아닙니다. "다만, 고소가 있는 경우에만 공소를 제기할 수 있다", "다만, 공정거래위원회가 고발하는 경우에만 공소를 제기할 수 있다"는 다시 `asserted`입니다(`경우에만` 뒤에 "공소"가 오지 않을 때만 강등. "폭행의 경우에만 피해자의 명시한 의사에 반하여 …"는 그대로 후보).
+- 조건 본문 안의 예외 표지(그러하지 아니하다, 예외로 한다, 제외한다, 적용하지 아니한다)는 그 구절이 죄나 범죄자(죄, 범, 자, 사람, 상습, 미수)를 가리키거나 다른 법 인용이 없을 때만 강등합니다. 조건 뒤의 "「형사소송법」 제230조제1항은 적용하지 아니한다"는 더 이상 후보로 낮추지 않습니다. "(상습범은 제외한다)", "…없으나, 상습범은 그러하지 아니하다", "(「형법」 제260조제1항의 죄에 해당하는 경우는 제외한다)"는 그대로 후보입니다. 단서 안의 표지는 바뀌지 않았습니다.
+- 그 표지가 단서가 아니라 조건 본문에 있으면 후보 사유는 "대상 한정·예외 문구"입니다(이전: "단서에 대상 한정·예외 문구").
+- 오프라인 확인: #112에서 강등한 합성 사례는 모두 여전히 후보입니다. 저장 본문 204개 법률 sweep(21,569개 조문, 조건 350건)에서 `prosecution_conditions`·`penalties` 변화 0건.
 
 #### `law_constitutional_check`: 다른 법령 사건명의 후보(이슈 #110), 귀속 규칙 후속(이슈 #115)
 - #110, false clean: 구문 검색 행 중 사건명에 질의 법령이 있는 행만 읽었음. 2024헌바22(2026-03-26)는 사건명이 "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원"이지만 주문 1항이 집회 및 시위에 관한 법률 제22조 제2항 헌법불합치여서 `law_constitutional_check(집회 및 시위에 관한 법률, 22)`가 `no_adverse_decision_in_searched_set`이었음. 이제 따옴표 구문 목록의 나머지 행(사건명에 법령명이 없거나 다른 법령만 있는 행)을 세 번째 후보 단계로 두고, 기존 두 단계 다음에 `max_scan` 안에서 읽으며, 주문이나 심판대상조문에 조문이 있을 때만 남김. 어느 단계든 읽지 못한 후보가 있으면 `incomplete_search`이고, statement에 "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건"을 씀.

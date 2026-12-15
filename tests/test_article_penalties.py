@@ -2002,12 +2002,41 @@ def test_unreferenced_exception_in_a_condition_makes_a_candidate(para):
         {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
         {"항번호": "②", "항내용": para}])])
     (c,) = _conds(body, 39)
-    assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
+    assert c["assertion"] == "candidate"
+    # #122: a mark in the condition text itself is not called a 단서
+    reason = "단서에 대상 한정·예외 문구" if "다만" in para else "대상 한정·예외 문구"
+    assert reason in c["candidate_reasons"]
+
+
+@pytest.mark.parametrize("para", [
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 적용하지 아니한다.",
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 「형사소송법」 제232조는 적용하지 아니한다.",
+])
+def test_unrelated_exception_in_the_condition_text_stays_asserted(para):
+    # #122: an exception about another law's procedure, naming no offence or offender, does not narrow the condition
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": para}])])
+    (c,) = _conds(body, 39)
+    assert c["assertion"] == "asserted", c.get("candidate_reasons")
+
+
+def test_scoped_exception_with_another_law_in_the_condition_text_is_a_candidate():
+    # #122: an exception that names an offence stays a candidate even when it quotes another law
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 제1항의 죄(「형법」 제260조제1항의 죄에 해당하는 경우는 제외한다)는 "
+                               "피해자의 명시한 의사에 반하여 공소를 제기할 수 없다."}])])
+    (c,) = _conds(body, 39)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
 
 
 def test_bare_conditions_stay_asserted():
     for item in ("1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
-                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있어야 공소를 제기할 수 있다."):
+                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있어야 공소를 제기할 수 있다.",
+                 # #122: "경우에만 공소를" is the condition's own wording, not a narrowing
+                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있는 경우에만 공소를 제기할 수 있다.",
+                 "1. 제39조제2항을 위반한 자. 다만, 공정거래위원회가 고발하는 경우에만 공소를 제기할 수 있다."):
         body = law_body(extra_articles=[_art(97, "벌칙", paras=[
             {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
              "호": [{"호번호": "1.", "호내용": item}]}])])
