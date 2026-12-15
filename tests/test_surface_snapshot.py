@@ -36,6 +36,9 @@ for _t in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
     ALLOWED_DIFFS |= {("tools/list", "tools", _t, "inputSchema", "properties", "include_raw"),
                       ("tools/list", "tools", _t, "description")}
 
+# #109: article_penalties describes the new prosecution_conditions field (description only; schema, meta unchanged).
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "description")}
+
 
 def _diff(a, b, path=()):
     if path in ALLOWED_DIFFS:
