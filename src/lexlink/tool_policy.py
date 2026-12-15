@@ -138,7 +138,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "lstrm_service": _p("knowledge", "primary", "normal", 1),
     "law_as_of": _p("law_history", "primary", "normal", 8, "조문 지정 3~4회(검색·이력·본문 전체, 현재본 비교 +1). 단계 시행 MST면 이후 시행일마다 전문 +1회, 예산 안에서(#91, 나머지는 not_compared). 본문 전체에 조문 없으면 JO 확인 +1, 공포일 역전 +1~2, 조문 없음 이웃 확인 +최대 3, 이름 재검색·약칭 +1, 긴 이력 페이지 추가. 기간 모드: 개정본 20개(약 20~26회, period_after). include_transitional +1"),
     "law_amendment_summary": _p("law_history", "primary", "normal", 2, "통상 2회, 대형 법령은 이력 페이지 추가로 2~4회. 법령명이 첫 쪽에 정확히 없으면 현행 재검색 +1회"),
-    "article_amendment_diff": _p("law_history", "primary", "normal", 4, "조문은 원문, diff는 계산 필드. MST 모드 2회, 날짜 모드(#108) 통상 4회(법령명 1·이력 1쪽·조문 2). 조문 재조회 +1, 긴 이력·약칭·폐지 법령은 추가"),
+    "article_amendment_diff": _p("law_history", "primary", "normal", 5, "조문은 원문, diff는 계산 필드. MST 모드 2회, 날짜 모드(#108) 통상 4회(법령명 1·이력 1쪽·조문 2), 상한 5회(넘으면 CALL_BUDGET 오류)"),
     "law_info": _p("law", "primary", "normal", 3, "제개정이유·소관부처·연락부서만 반환(조문 제외). 업스트림은 법령 전체 조회로만 제개정이유를 주므로 민법 약 1.2MB를 읽음. 이유는 reason_max_chars(기본 3000)로 쪽 단위. law_name은 법령명 검색 1~2(재검색 포함) + 본문 1 = 최대 3회, id는 mst 확인 1 + 본문 1, mst는 1회"),
     "upcoming_changes": _p("law_history", "primary", "normal", 11, "법령명 검색 1~2(정확한 이름이 첫 검색에 없으면 현행 한정 재검색 1회 추가) + 이력 최대 3쪽(300행, 최신순; 넘으면 warnings) + article 지정 시 시행예정 버전당 2회, 최대 3버전(+6). 최대 11회. 응답: 버전당 본문 2500자·변경 20줄, 전체 본문 12000자로 제한"),
     "article_penalties": _p("law", "derived", "normal", 5, "법령명 검색 1~3 + 본문 1 + 과태료 조항이 걸릴 때만 시행령 검색 1(약칭·후보 검색 없음) + 본문 1. 앞 단계가 3회를 넘으면 시행령은 조회하지 않고 확인 필요로 알림(최대 5회). 형종·상한·별표 행은 LexLink가 해석한 값이고 원문 clause_text가 1차 근거"),

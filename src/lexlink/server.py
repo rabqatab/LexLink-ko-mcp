@@ -5038,6 +5038,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             info["history_cut_below"] = efs[-1]
                             break
                 if page == max_pages:
+                    info["history_page_cap_hit"] = True
                     info["warnings"] = [
                         f"연혁 조회가 {max_pages}페이지({raw_count}행)에서 중단되었습니다 "
                         f"(upstream 총 {total}행): 오래된 개정 이력이 누락되었을 수 있습니다"
@@ -5883,8 +5884,35 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         return out
 
     # ==================== TOOL 49: article_amendment_diff ====================
+    # #108 review: a hard cap on the logical upstream requests of one call (cache hits included, so the cold
+    # HTTP count can never be higher). Equal to the declared policy, which the app requires to be <= 5.
+    ARTICLE_DIFF_CALL_BUDGET = _TOOL_POLICIES["article_amendment_diff"]["upstream_calls"]
+
+    def _article_diff_budget_error(detail: str = "") -> dict:
+        return create_error_response(
+            error_code=ErrorCode.VALIDATION_ERROR,
+            message=(f"호출 상한({ARTICLE_DIFF_CALL_BUDGET}회) 안에서 두 쪽의 조문을 확정하지 못했습니다{detail}. "
+                     "No comparison is given rather than an unverified one."),
+            hints=["법령명 대신 6자리 법령ID(law_name='001809' 형식)를 주면 이름 검색을 건너뜁니다.",
+                   "기준일 하나씩 law_as_of(law_name, as_of, article)로 조회해 비교할 수 있습니다."],
+            reason="CALL_BUDGET")
+
+    def _article_diff_call_guard(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except CallCapExceeded:
+                return _article_diff_budget_error()
+        return wrapper
+
+    def _nows(text: Optional[str]) -> str:
+        return re.sub(r"\s+", "", text or "")
+
     @server.tool(annotations=TOOL_ANNOTATIONS)
     @handle_tool_error
+    @with_logical_counter
+    @_article_diff_call_guard
     def article_amendment_diff(
         mst_old: Optional[Union[str, int]] = None,
         mst_new: Optional[Union[str, int]] = None,
@@ -5921,6 +5949,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Examples:
             >>> article_amendment_diff(law_name="주택법", as_of_old="20240101", as_of_new="20261215", article=2)
         """
+        set_call_cap(ARTICLE_DIFF_CALL_BUDGET)
         resolved_oc = resolve_oc(override_oc=oc)
         fmt = _internal_format(type)
         if article in (None, ""):
@@ -5943,25 +5972,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         today = _today()
         warnings: list = []
         mode = "as_of" if (date_old and date_new) else ("mst" if not (date_old or date_new) else "mixed")
+        if mode == "mst" and (law_name or "").strip():
+            warnings.append("law_name은 as_of_old/as_of_new와 함께일 때만 씁니다. MST 두 개로 비교했고 law_name은 무시했습니다.")
 
-        # ---- date sides: one law history (law_as_of's resolver), the (MST, 시행일) in force on each date
+        def _left() -> int:
+            return ARTICLE_DIFF_CALL_BUDGET - (logical_calls() or 0)
+
+        # ---- date sides: one law history (law_as_of's version rules), the (MST, 시행일) in force on each date
         law_head: dict = {}
         cands: list = []
         cut_below = None
+        history_short = False   # the history stopped at the page cap before reaching the earliest date
         if date_old or date_new:
             name = law_name.strip()
-            by_id = re.fullmatch(r"\d{1,6}", name) is not None
             floor = min(d for d in (date_old, date_new) if d)   # versions older than the one in force here are not needed
-            if by_id:
-                info = _resolve_law_versions("", resolved_oc, fmt, need_history=True, law_id=name.zfill(6),
-                                             history_floor=floor)
+            fetch_need = 2   # one article request per side (a date side or an MST side)
+            if re.fullmatch(r"\d{1,6}", name):
+                law_id, name_warnings = name.zfill(6), []
             else:
-                try:   # one name search over the current laws first (upstream budget); full resolver on a miss
-                    info = _resolve_law_versions(name, resolved_oc, fmt, need_history=True, lean=True,
-                                                 history_floor=floor)
-                except ToolValidationError:
-                    info = _resolve_law_versions(name, resolved_oc, fmt, need_history=True,
-                                                 include_repealed=True, history_floor=floor)
+                found = _law_id_by_name(name, resolved_oc)
+                if found.get("status") == "error":
+                    return found
+                law_id, name_warnings = found["law_id"], found["warnings"]
+            pages = _left() - fetch_need
+            if pages < 1:
+                return _article_diff_budget_error(" (법령명 확인에 호출을 써서 연혁을 읽을 수 없음)")
+            info = _resolve_law_versions("", resolved_oc, fmt, need_history=True, law_id=law_id,
+                                         history_floor=floor, max_pages=pages)
             if info.get("status") == "error":
                 return info
             cands = build_candidates(info["rows"])
@@ -5970,7 +6007,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                           hints=["정식 법령명 또는 6자리 법령ID로 다시 시도하세요."])
             law_head = {"law_id": info["law_id"], "law_name": info["law_name"]}
             cut_below = info.get("history_cut_below")
-            warnings += [str(w) for w in (info.get("name_warnings") or []) + (info.get("warnings") or [])]
+            history_short = bool(info.get("history_page_cap_hit"))
+            if history_short and not cut_below:
+                cut_below = cands[0]["effective_date"]   # rows older than this were not read
+            warnings += [str(w) for w in name_warnings]
 
         fetched: dict = {}   # (mst, 시행일) -> (info, source); a pair is fetched once per call
 
@@ -5991,11 +6031,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         def _in_force_text(c: dict, d: str):
             """(article info, text_source) of the article in force on ``d`` in (MST, 시행일) ``c``.
 
-            JO answers the unit of the MST's first 시행일 (#91), so it is used only for that date and only when
-            the unit's 조문시행일자 <= d; otherwise the whole body of that 시행일 (MST + efYd, no JO)."""
+            JO answers the unit of the MST's first 시행일 (#91), so it is used only for that date: its answer
+            (also "no such article") is that date's text, unless the unit's 조문시행일자 is after ``d``. Otherwise
+            the whole body of that 시행일 (MST + efYd, no JO), which is what law_as_of reads too."""
             key = (c["mst"], c["effective_date"])
-            if key in fetched:
-                return fetched[key]
+            hit = fetched.get(key)
+            if isinstance(hit, ArticleNotFoundError):
+                raise hit
+            if hit:
+                return hit
             if _jo_safe(c):
                 res = _eflaw(c, format_article_number(*wanted))
                 if res.get("error_code") == ErrorCode.API_NOT_SUBSCRIBED:
@@ -6004,15 +6048,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                     "단계 시행 MST면 다른 시행일의 문구일 수 있습니다.")
                     fetched[key] = (got, "law_mst")
                     return fetched[key]
-                if res.get("status") == "ok":
+                if res.get("status") == "ok" or res.get("error_code") == ErrorCode.NOT_FOUND:
                     try:
+                        if res.get("status") != "ok":
+                            raise ArticleNotFoundError("JO: 일치하는 조문 없음")
                         got = extract_article(res.get("raw_content", ""), fmt, *wanted)
                     except ArticleNotFoundError:
-                        got = None   # confirmed (or refuted) by the whole body below
-                    if got is not None and (got.get("effective") or "") <= d:
+                        fetched[key] = ArticleNotFoundError(f"MST {c['mst']}(시행일 {c['effective_date']})에 {article_display}이(가) 없습니다.")
+                        raise fetched[key]
+                    if (got.get("effective") or "") <= d:
                         fetched[key] = (got, "eflaw_jo")
                         return fetched[key]
-                elif res.get("error_code") != ErrorCode.NOT_FOUND:
+                    # the unit is dated after d: the whole body below (the call cap aborts if it does not fit)
+                else:
                     raise ValueError(f"MST {c['mst']}(시행 {c['effective_date']}) {article_display} 조회 실패: "
                                      f"{res.get('message', res.get('error_code', 'upstream error'))}")
             whole = _eflaw(c, None)
@@ -6030,13 +6078,20 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             sel = select_as_of(cands, d)
             c = sel["selected"]
             if sel["outcome"] == "before_first_version":
-                return None, f"기준일 {d}에는 이 법령(법령ID {law_head['law_id']})의 첫 버전이 시행되기 전입니다.", {"mst": "", "as_of": d}
-            extra = {"mst": c["mst"], "as_of": d, "selected_effective_date": c["effective_date"]}
+                if history_short:   # older versions were not read (page cap): never call it "before the law"
+                    raise CallCapExceeded(ARTICLE_DIFF_CALL_BUDGET)
+                return None, f"기준일 {d}에는 이 법령(법령ID {law_head['law_id']})의 첫 버전이 시행되기 전입니다.", \
+                    {"mst": "", "as_of": d, "side_status": "before_first_version"}
             if sel["outcome"] == "repealed":
-                return None, f"기준일 {d}에는 법령이 폐지된 뒤입니다(MST {c['mst']}, 시행 {c['effective_date']}).", extra
+                return None, f"기준일 {d}에는 법령이 폐지된 뒤입니다(폐지 MST {c['mst']}, 시행 {c['effective_date']}).", \
+                    {"mst": "", "as_of": d, "side_status": "repealed"}
+            if history_short and c["effective_date"] == cands[0]["effective_date"]:
+                raise CallCapExceeded(ARTICLE_DIFF_CALL_BUDGET)   # same-day rows may sit on the unread page
+            extra = {"mst": c["mst"], "as_of": d, "selected_effective_date": c["effective_date"]}
             try:
                 got, source = _in_force_text(c, d)
             except ArticleNotFoundError:
+                extra["side_status"] = "article_absent"
                 return None, f"기준일 {d}에 시행 중인 버전(MST {c['mst']}, 시행 {c['effective_date']})에 {article_display}이(가) 없습니다.", extra
             got = dict(got, mst=c["mst"])
             extra["text_source"] = source
@@ -6112,13 +6167,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         old_meta = _meta(old_info, mst_old, old_err, old_extra)
         new_meta = _meta(new_info, mst_new, new_err, new_extra)
-        # an MST side may carry wording whose 조문시행일자 is still ahead (단계 시행 or a 시행예정 MST)
+        # an MST side's text follows the MST's last 시행일; when that 조문시행일자 is still ahead the wording may
+        # (or may not) differ from the text in force today
         for side_label, meta_, is_date in (("구", old_meta, bool(date_old)), ("신", new_meta, bool(date_new))):
             ae = re.sub(r"\D", "", str(meta_.get("article_effective") or ""))
             if not is_date and meta_.get("text") and len(ae) == 8 and ae > today:
                 meta_["not_yet_effective"] = True
-                warnings.append(f"{side_label} 쪽(MST {meta_.get('mst')})은 {ae[:4]}-{ae[4:6]}-{ae[6:]} 시행예정 문구입니다"
-                                f"(오늘 {today} 기준 아직 시행 전). 날짜 기준 비교는 law_name과 as_of_old/as_of_new를 쓰세요.")
+                warnings.append(f"{side_label} 쪽(MST {meta_.get('mst')})은 {ae[:4]}-{ae[4:6]}-{ae[6:]} 시행 기준 본문입니다"
+                                f"(오늘 {today} 기준 시행 전, 현재 시행 문구와 다를 수 있음). "
+                                "날짜 기준 비교는 law_name과 as_of_old/as_of_new를 쓰세요.")
+        if mode == "mixed":
+            eo, en = str(old_meta.get("effective_date") or ""), str(new_meta.get("effective_date") or "")
+            if eo and en and eo > en:
+                warnings.append(f"구 쪽 시행일({eo})이 신 쪽 시행일({en})보다 늦습니다. 구/신이 뒤바뀌었는지 확인하세요.")
         old_text = old_meta.get("text", "")
         new_text = new_meta.get("text", "")
 
@@ -6160,16 +6221,26 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             }
         else:
             changes, unified, summary = compute_text_diff(old_text, new_text)
+            # #108 review: the verdict ignores whitespace (as law_as_of does); such lines stay, marked
+            ws_all = same_text(old_text, new_text)
+            for ch in changes:
+                if ws_all or (ch.get("type") == "modified" and _nows(ch.get("old_line")) == _nows(ch.get("new_line"))) \
+                        or (ch.get("type") in ("added", "deleted") and not _nows(ch.get("old_line") or ch.get("new_line"))):
+                    ch["whitespace_only"] = True
+            real = [ch for ch in changes if not ch.get("whitespace_only")]
             result = {
                 "status": "ok",
                 "article": article_display,
                 "old_version": old_meta,
                 "new_version": new_meta,
-                "has_changes": len(changes) > 0,
+                "has_changes": bool(real),
                 "changes": changes,
                 "unified_diff": unified,
-                "summary": summary if changes else "No textual changes between the two versions",
+                "summary": (summary if real else "No textual changes between the two versions"
+                            + (" (whitespace only)" if changes else "")),
             }
+            if len(real) != len(changes):
+                result["whitespace_only_changes"] = len(changes) - len(real)
         result["mode"] = mode
         if law_head:
             result["law"] = law_head
@@ -6179,6 +6250,48 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if warnings:
             result["warnings"] = list(dict.fromkeys(warnings))
         return result
+
+    def _law_id_by_name(name: str, resolved_oc: str) -> dict:
+        """{"law_id", "warnings"} for a law name in at most two searches (article_amendment_diff's call budget),
+        or an error response / LAW_NOT_FOUND.
+
+        1. lawSearch target=law (current laws; matches 법령명한글 and 법령약칭명, so a 약칭 missing from the local
+           alias table costs nothing extra). A registered alias (자통법) is searched under its official name.
+        2. Only on a miss: target=eflaw nw=1,2,3 (repealed laws and laws without a current row).
+        Exact name, then exact 법령약칭명; 법률 preferred unless a 시행령/시행규칙 is named (select_law_rows)."""
+        query = _clean_law_name(name) or name
+        official = get_resolver().resolve(query)
+        alias = bool(official) and normalize_law_name(official) != normalize_law_name(query)
+        search_name = official if alias else query
+        seen: list = []
+        for target, extra in (("law", {}), ("eflaw", {"nw": "1,2,3"})):
+            params = {"oc": resolved_oc, "target": target, "type": "JSON", "query": search_name,
+                      "display": 100, "page": 1, **extra}
+            res = run_search(get_client=_get_client, target=target, query=search_name, snake_params=params,
+                             response_type="JSON", display=100)
+            err = _result_error(res, f"{target} 법령명 검색")
+            if err:
+                return _upstream_failure_response(name, err)
+            rows = law_rows(res)
+            if not rows and not _search_body_valid(res, "JSON"):
+                return _upstream_failure_response(name, {"source": f"{target} 법령명 검색 (응답 해석 불가)",
+                                                         "error_code": ErrorCode.UPSTREAM_ERROR})
+            seen += rows
+            if law_name_match_kind(rows, search_name):
+                hit = select_law_rows(rows, search_name, strict=True)[0]
+                warns = []
+                if alias or normalize_law_name(hit.get("법령명한글")) != normalize_law_name(search_name):
+                    warns.append(f"입력값 '{name}'은(는) 약칭입니다. 정식 법령명 '{hit.get('법령명한글', '')}'"
+                                 f"(법령ID {hit.get('법령ID', '')})로 해석했습니다.")
+                return {"law_id": hit.get("법령ID", ""), "warnings": warns}
+        cands = closest_law_candidates(seen, name)
+        hints = ["정식 법령명(예: '주택법') 또는 6자리 법령ID로 다시 시도하세요. 비슷한 이름의 다른 법령으로 대신 조회하지 않습니다."]
+        if cands:
+            hints.insert(0, "가장 가까운 후보: " + ", ".join(
+                f"{c['law_name']}(법령ID {c['law_id']})" if c["law_id"] else c["law_name"] for c in cands))
+        raise ToolValidationError(
+            f"법령 '{name}'을(를) 찾을 수 없습니다: 법령명 또는 법령약칭명이 정확히 일치하는 법령이 없습니다.",
+            hints=hints, extra={"reason": "LAW_NOT_FOUND", "candidates": cands})
 
     def _clean_law_name(name: str) -> str:
         """Query form: no quotes/brackets around the name, ·→ㆍ (law names use ㆍ)."""

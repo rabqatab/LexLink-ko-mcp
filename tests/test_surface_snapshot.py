@@ -37,7 +37,7 @@ for _t in ("law_josub", "eflaw_josub", "law_service", "eflaw_service"):
                       ("tools/list", "tools", _t, "description")}
 
 # #108: article_amendment_diff gained law_name/as_of_old/as_of_new (mst_old/mst_new/article now optional in the
-# schema, checked at call time), a new description and upstream_calls 4; law_amendment_summary's description
+# schema, checked at call time), a new description and upstream_calls 5 (hard cap); law_amendment_summary's description
 # names mst_later_effective_dates and its date_basis text is shorter (tools/list size ceiling).
 ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema"),
                   ("tools/list", "tools", "article_amendment_diff", "description"),

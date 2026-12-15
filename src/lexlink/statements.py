@@ -472,34 +472,42 @@ def _composite_statement(tool: str, result: dict, args: dict) -> Optional[str]:
         if result.get("status") != "ok" or "has_changes" not in result:
             return None
         o, n = result.get("old_version") or {}, result.get("new_version") or {}
-        name = _s(n.get("law_name")) or _s(o.get("law_name"))
+        name = _s(n.get("law_name")) or _s(o.get("law_name")) or _s((result.get("law") or {}).get("law_name"))
+        edge = {"before_first_version": "법령 시행 전", "repealed": "법령 폐지 후"}
 
         def side(v):
             eff = _date(v.get("effective_date"))
             if _s(v.get("as_of")):   # a date side: the text in force that day
+                if v.get("side_status") in edge:
+                    return f"{_date(v.get('as_of'))}({edge[v['side_status']]})"
                 mst = f"MST {_s(v.get('mst'))}" if _s(v.get("mst")) else "해당 버전 없음"
                 return f"{_date(v.get('as_of'))} 시행 문구({mst}" + (f", 시행 {eff})" if eff and _s(v.get("mst")) else ")")
             return f"MST {_s(v.get('mst'))}" + (f"(시행 {eff})" if eff else "")
         changes = [c for c in (result.get("changes") or []) if isinstance(c, dict)]
+        real = [c for c in changes if not c.get("whitespace_only")]
         old_has, new_has = bool(_s(o.get("text"))), bool(_s(n.get("text")))
         if not old_has and not new_has:
             verdict = "두 판 모두에서 이 조문 본문을 찾지 못함"
+        elif not old_has and o.get("side_status") in edge:
+            verdict = f"이전 기준일에는 {edge[o['side_status']]}이라 비교할 조문이 없음(새 판 {len(changes)}줄)"
         elif not old_has:
             verdict = f"이전 판에는 없고 새 판에 있음(신설로 보임, {len(changes)}줄)"
+        elif not new_has and n.get("side_status") in edge:
+            verdict = f"새 기준일에는 {edge[n['side_status']]}이라 비교할 조문이 없음(이전 판 {len(changes)}줄)"
         elif not new_has:
             verdict = f"새 판에는 없음(삭제로 보임, 이전 판 {len(changes)}줄)"
         elif result["has_changes"]:
-            kinds = {k: sum(1 for c in changes if c.get("type") == k) for k in ("modified", "added", "deleted")}
-            verdict = (f"문구 변경 있음(변경된 줄 {len(changes)}개: 수정 {kinds['modified']}, "
+            kinds = {k: sum(1 for c in real if c.get("type") == k) for k in ("modified", "added", "deleted")}
+            verdict = (f"문구 변경 있음(변경된 줄 {len(real)}개: 수정 {kinds['modified']}, "
                        f"추가 {kinds['added']}, 삭제 {kinds['deleted']})")
         else:
-            verdict = "문구 변경 없음"
+            verdict = "문구 변경 없음" + (f"(공백만 다른 줄 {len(changes)}개)" if changes else "")
         warn = _s(result.get("warning"))
         tail = f" 주의: {warn[:160]}" if warn else ""
-        future = [f"{lbl} 쪽은 {_date(v.get('article_effective'))} 시행예정 문구"
+        future = [f"{lbl} 쪽은 {_date(v.get('article_effective'))} 시행 기준 본문"
                   for lbl, v in (("구", o), ("신", n)) if v.get("not_yet_effective")]
         if future:
-            tail += f" 주의: {', '.join(future)}(오늘 기준 시행 전)."
+            tail += f" 주의: {', '.join(future)}(오늘 기준 시행 전, 현재 시행 문구와 다를 수 있음)."
         return f"{_join(name, _s(result.get('article')))}: {side(o)} → {side(n)}, {verdict}.{tail}"
     return None
 

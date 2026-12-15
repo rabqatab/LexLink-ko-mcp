@@ -20,10 +20,10 @@ LID = "009001"
 NAME = "합성주택법"
 
 
-def _row(mst, ef, status="연혁", pub=None, pubno="100", lid=LID, name=NAME):
+def _row(mst, ef, status="연혁", pub=None, pubno="100", lid=LID, name=NAME, kind="일부개정", abbr=None):
     return {"현행연혁코드": status, "법령일련번호": mst, "법령명한글": name, "법령구분명": "법률",
-            "소관부처명": "테스트부", "공포번호": pubno, "제개정구분명": "일부개정", "법령ID": lid,
-            "시행일자": ef, "공포일자": pub or ef, "법령약칭명": ""}
+            "소관부처명": "테스트부", "공포번호": pubno, "제개정구분명": kind, "법령ID": lid,
+            "시행일자": ef, "공포일자": pub or ef, "법령약칭명": "합주법" if abbr is None and lid == LID else (abbr or "")}
 
 
 # MST 790 (2025), MST 800 (현행 from 2026-01-01, its 제2조 changes again on 2027-01-01: 단계 시행)
@@ -39,8 +39,9 @@ ART2_2026 = "제2조(정의) 주택이란 집을 말한다. 지역: 나도 <개�
 ART2_2027 = "제2조(정의) 주택이란 집을 말한다. 지역: 다도(시행예정) <개정 2025.12.1>"
 BODIES = {
     ("780", "20200101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025},
-    ("790", "20250101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025},
-    ("800", "20260101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2026, 3: "제3조(신설) 새 의무. <신설 2025.12.1>"},
+    ("790", "20250101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2025, 4: "제4조 (보호) 보호한다."},
+    ("800", "20260101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2026, 3: "제3조(신설) 새 의무. <신설 2025.12.1>",
+                          4: "제4조(보호) 보호한다."},
     ("800", "20270101"): {1: "제1조(목적) 같은 목적.", 2: ART2_2027, 3: "제3조(신설) 새 의무. <신설 2025.12.1>"},
 }
 
@@ -69,6 +70,7 @@ class FakeClient:
     calls: list = []
     rows: list = ROWS
     jo_override: dict = {}     # (mst, num) -> (text, 조문시행일자) for the eflaw JO answer
+    lid_order = None           # callable(rows) -> rows: an upstream that ignores sort=efdes
 
     def __init__(self, *a, **k):
         pass
@@ -80,9 +82,14 @@ class FakeClient:
             if params.get("LID"):
                 rows = sorted((r for r in rows if r["법령ID"] == params["LID"]),
                               key=lambda r: r["시행일자"], reverse=True)
+                if FakeClient.lid_order:
+                    rows = FakeClient.lid_order(rows)
+            elif params.get("target") == "law":   # current laws; matches 법령명한글 and 법령약칭명
+                q = params["query"].replace(" ", "")
+                rows = [r for r in rows if q in (r["법령명한글"], r["법령약칭명"])]
             else:
                 rows = [r for r in rows if r["법령명한글"] == params["query"].replace(" ", "")]
-            if not params.get("nw") or params.get("nw") == "3":
+            if params.get("target") == "law" or not params.get("nw") or params.get("nw") == "3":
                 rows = [r for r in rows if r["현행연혁코드"] == "현행"]
             page, display = int(params.get("page", 1)), int(params.get("display", 100))
             chunk = rows[(page - 1) * display: page * display]
@@ -126,6 +133,7 @@ def tool(monkeypatch):
     monkeypatch.delenv("SLIM_RESPONSE", raising=False)
     FakeClient.rows = ROWS
     FakeClient.jo_override = {}
+    FakeClient.lid_order = None
     from lexlink.cache import get_cache
     server = server_mod.create_server()
 
@@ -195,8 +203,9 @@ def test_mst_mode_warns_about_future_wording(tool):
     n = out["new_version"]
     assert n["text"] == ART2_2027 and n["article_effective"] == "20270101"
     assert n["not_yet_effective"] is True and not out["old_version"].get("not_yet_effective")
-    assert any(w.startswith("신 쪽(MST 800)은 2027-01-01 시행예정 문구") for w in out["warnings"])
-    assert "신 쪽은 2027-01-01 시행예정 문구" in out["statement"]
+    assert any(w.startswith("신 쪽(MST 800)은 2027-01-01 시행 기준 본문") and "다를 수 있음" in w
+               for w in out["warnings"])
+    assert "신 쪽은 2027-01-01 시행 기준 본문(오늘 기준 시행 전, 현재 시행 문구와 다를 수 있음)" in out["statement"]
     assert len(FakeClient.calls) == 2 <= TOOL_POLICIES["article_amendment_diff"]["upstream_calls"]
 
 
@@ -243,6 +252,16 @@ def test_mixed_mode_mst_and_date(tool):
     assert out["old_version"]["text"] == ART2_2025 and out["new_version"]["text"] == ART2_2026
 
 
+def test_mst_mode_ignores_law_name_with_a_warning(tool):
+    out = tool(mst_old="780", mst_new="790", article=2, law_name=NAME)
+    assert out["mode"] == "mst" and any("law_name" in w and "무시" in w for w in out["warnings"])
+
+
+def test_mixed_mode_warns_when_old_side_is_later(tool):
+    out = tool(mst_old="800", law_name=NAME, as_of_new="20250601", article=1)
+    assert out["mode"] == "mixed" and any("뒤바뀌었는지" in w for w in out["warnings"])
+
+
 def test_law_id_input(tool):
     out = tool(law_name=LID, as_of_old="20250601", as_of_new="20261215", article=2)
     assert out["new_version"]["text"] == ART2_2026
@@ -278,7 +297,7 @@ def test_history_pages_on_when_the_older_date_is_beyond_page_one(tool):
     ({"as_of_old": "20250101", "as_of_new": "20260101"}, "law_name"),
     ({"law_name": NAME, "as_of_old": "20270101", "as_of_new": "20260101"}, "must not be later"),
     ({"mst_new": "800"}, "mst_old 또는 as_of_old"),
-    ({"law_name": NAME, "as_of_old": "20250231", "as_of_new": "20260101"}, ""),
+    ({"law_name": NAME, "as_of_old": "20250231", "as_of_new": "20260101"}, "no such calendar date"),
 ])
 def test_validation(tool, kw, msg):
     out = tool(article=2, **kw)
@@ -297,3 +316,100 @@ def test_summary_flags_mst_with_later_effective_dates(tool):
     by_mst = {r["mst"]: r for r in out["revisions"]}
     assert by_mst["800"]["mst_later_effective_dates"] == ["20270101"]
     assert "mst_later_effective_dates" not in by_mst["790"]
+
+
+# ---- #108 review: whitespace never makes a change
+def test_whitespace_only_difference_is_no_change(tool):
+    out = tool(law_name=NAME, as_of_old="20250601", as_of_new="20261215", article=4)
+    assert out["old_version"]["text"] != out["new_version"]["text"]
+    assert out["has_changes"] is False and out["whitespace_only_changes"] == 1
+    assert all(c["whitespace_only"] for c in out["changes"])
+    assert "문구 변경 없음(공백만 다른 줄 1개)" in out["statement"]
+
+
+# ---- #108 review: JO is never trusted for a staged MST whose first stage lies below the history cut
+def test_staged_mst_with_first_stage_below_the_cut_reads_the_whole_body(tool):
+    fill = [_row(str(2000 + i), f"{2011 + i // 12:04d}{i % 12 + 1:02d}01", pubno=str(200 + i)) for i in range(110)]
+    staged = [_row("850", "20100101", pub="20091201", pubno="99"), _row("850", "20250301", pub="20091201", pubno="99")]
+    FakeClient.rows = ROWS + fill + staged
+    BODIES[("850", "20100101")] = {2: "제2조(정의) 2010년 단계 문구"}
+    BODIES[("850", "20250301")] = {2: "제2조(정의) 2025년 단계 문구"}
+    try:
+        out = tool(law_name=NAME, as_of_old="20250601", as_of_new="20261215", article=2)
+    finally:
+        del BODIES[("850", "20100101")], BODIES[("850", "20250301")]
+    o = out["old_version"]
+    lid = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+    assert len(lid) == 1                       # the cut left (850, 20100101) unread
+    assert (o["mst"], o["effective_date"]) == ("850", "20250301")
+    assert o["text"] == "제2조(정의) 2025년 단계 문구" and o["text_source"] == "eflaw_whole_body"
+
+
+# ---- #108 review: an upstream that ignores sort=efdes is read to the end
+def test_history_ignoring_sort_is_read_in_full(tool):
+    old = [_row(str(1000 + i), f"{1990 + i // 12:04d}{i % 12 + 1:02d}01", pubno=str(i)) for i in range(150)]
+    FakeClient.rows = ROWS + old
+
+    def unsorted(rows):   # page 1: the newest old row first, then the rest ascending (not descending)
+        olds = sorted((r for r in rows if int(r["법령일련번호"]) >= 1000), key=lambda r: r["시행일자"])
+        page1 = [olds[-1]] + olds[:99]
+        return page1 + [r for r in rows if r not in page1]
+    FakeClient.lid_order = unsorted
+    out = tool(law_name=NAME, as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["old_version"]["mst"] == "790" and out["old_version"]["text"] == ART2_2025
+    lid = [p for e, p in FakeClient.calls if e == "/DRF/lawSearch.do" and p.get("LID")]
+    assert len(lid) == 2
+
+
+# ---- #108 review: name resolution and the hard call budget
+BUDGET = TOOL_POLICIES["article_amendment_diff"]["upstream_calls"]
+
+
+def test_policy_budget_is_at_most_five():
+    assert BUDGET <= 5
+
+
+def test_abbreviation_resolves_in_one_search(tool):
+    out = tool(law_name="합주법", as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["new_version"]["text"] == ART2_2026 and any("약칭" in w for w in out["warnings"])
+    assert len(FakeClient.calls) == 4 <= BUDGET
+
+
+REPEALED = [_row("900", "20100101", lid="009002", name="폐지합성법", abbr=""),
+            _row("901", "20150101", lid="009002", name="폐지합성법", kind="폐지", abbr="")]
+
+
+def test_repealed_law_by_name_and_repealed_side_statement(tool):
+    FakeClient.rows = ROWS + REPEALED
+    BODIES[("900", "20100101")] = {1: "제1조(목적) 옛 목적."}
+    try:
+        out = tool(law_name="폐지합성법", as_of_old="20120101", as_of_new="20160101", article=1)
+    finally:
+        del BODIES[("900", "20100101")]
+    n = out["new_version"]
+    assert n["text"] == "" and n["mst"] == "" and n["side_status"] == "repealed"
+    assert "2016-01-01(법령 폐지 후)" in out["statement"] and "삭제" not in out["statement"]
+    assert len(FakeClient.calls) <= BUDGET
+
+
+def test_before_first_version_statement(tool):
+    out = tool(law_name=NAME, as_of_old="20100101", as_of_new="20261215", article=1)
+    assert "2010-01-01(법령 시행 전)" in out["statement"] and "신설" not in out["statement"]
+
+
+def test_long_history_beyond_the_budget_is_a_call_budget_error(tool):
+    old = [_row(str(1000 + i), f"{1990 + i // 12:04d}{i % 12 + 1:02d}01", pubno=str(i)) for i in range(250)]
+    FakeClient.rows = ROWS + old
+    out = tool(law_name=NAME, as_of_old="19900115", as_of_new="20261215", article=1)
+    assert out["status"] == "error" and out.get("reason") == "CALL_BUDGET"
+    assert len(FakeClient.calls) <= BUDGET
+
+
+def test_hard_cap_never_exceeded(tool):
+    # repealed-style name (2 searches) + history + JO dated after the date (+ whole body) + the other side = 6
+    rows = [dict(r, 현행연혁코드="연혁") for r in ROWS]
+    FakeClient.rows = rows
+    FakeClient.jo_override = {("790", 2): (ART2_2026, "20260101")}
+    out = tool(law_name=NAME + " ", as_of_old="20250601", as_of_new="20261215", article=2)
+    assert out["status"] == "error" and out.get("reason") == "CALL_BUDGET"
+    assert len(FakeClient.calls) == BUDGET
