@@ -1525,10 +1525,10 @@ def test_tool_lists_conditions_apart_and_mentions_them_in_the_statement(tool):
     assert any(w.startswith("prosecution_conditions 없음이") for w in out["warnings"])
     FakeClient.bodies["5001"] = law_body(extra_articles=[LABOR_LIKE])
     out = tool(law_name="시험법", article=60)
-    assert "제70조제2항(반의사불벌; 단서·괄호에 따라 일정한 경우 적용 제외)" in out["statement"]
+    assert "제70조제2항(반의사불벌; 단서·괄호에 따라 일정한 경우 반의사불벌 아님)" in out["statement"]
     FakeClient.bodies["5001"] = law_body(extra_articles=COPYRIGHT_LIKE)
     out = tool(law_name="시험법", article=50)
-    assert "제86조(친고(고소 필요); 적용되지 않음: 단서가 제84조제1항제1호부터 제3호까지를 제외)" in out["statement"]
+    assert "제86조(친고 아님(단서로 제외: 제84조제1항제1호부터 제3호까지) — 고소 없이 공소 가능)" in out["statement"]
     # a condition that names the article is reported even when no penalty clause does
     FakeClient.bodies["5001"] = law_body(extra_articles=[_art(80, "고소", text="제80조(고소) 제1조를 위반한 자에 대하여는 고소가 있어야 공소를 제기할 수 있다.")])
     out = tool(law_name="시험법", article=1)
@@ -1560,3 +1560,85 @@ def test_tool_size_budget_holds_with_conditions(tool):
     keys = list(out)
     assert keys[-1] == "fine_schedule" and (not shown or keys.index("prosecution_conditions") < keys.index("fine_schedule"))
     assert any("prosecution_conditions" in w for w in out["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# #109 second review: a penal article queried itself, qualifier references, 전속고발 by 준용, wording, parser nits
+# ---------------------------------------------------------------------------
+
+def test_penal_article_queried_itself_keeps_its_chapter_condition_with_excepted_parts():
+    # 저작권법 제136조 queried: "이 장의 죄 … 고소가 있어야" applies to it, only the 호 listed in the 단서 are excepted
+    body = law_body(extra_articles=COPYRIGHT_LIKE)
+    (c,) = [x for x in _conds(body, 84) if x["article"] == "제86조" and not x.get("nested_in_proviso")]
+    assert c["applies"] is True and c["matched_via"] == "chapter_wording" and c["applies_to"] == ["제84조제1항"]
+    assert c["excepted_parts"] == ["제84조제1항제1호부터 제3호까지", "제84조제1항제3호의2"]
+    assert {x["type"] for x in c["exceptions"]} == {"full", "conditional"} and all(x.get("partial") for x in c["exceptions"])
+
+
+def test_penal_article_queried_itself_reads_its_own_condition_paragraph(tool):
+    # 특허법 제225조, 정보통신망법 제70조③ ("제1항과 제2항의 죄는 …"), with a hanja gloss "공소(公訴)"
+    art = _art(87, "침해죄", paras=[
+        {"항번호": "①", "항내용": "① 권리를 침해한 자는 7년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 거짓으로 침해한 자는 3년 이하의 징역에 처한다."},
+        {"항번호": "③", "항내용": "③ 제1항과 제2항의 죄는 피해자의 명시적인 의사에 반하여 공소(公訴)를 제기할 수 없다."}])
+    (c,) = _conds(law_body(extra_articles=[art]), 87)
+    assert (c["paragraph"], c["kind"], c["applies_to"], c["names_article"]) == ("제3항", "반의사불벌", ["제87조제1항", "제87조제2항"], True)
+    FakeClient.bodies["5001"] = law_body(extra_articles=[art])
+    out = tool(law_name="시험법", article=87)
+    assert out["penalties"] == [] and "그 자체가 벌칙 조항입니다(제87조제1항, 제87조제2항)" in out["statement"]
+    assert "제87조제3항(반의사불벌; 제87조제1항·제87조제2항에 대해)" in out["statement"]
+    FakeClient.bodies["5001"] = law_body(extra_articles=[art | {"항": art["항"][:2]}])
+    out = tool(law_name="시험법", article=87)
+    assert any(w.startswith("prosecution_conditions 없음이") for w in out["warnings"])
+
+
+def test_penal_article_outside_the_chapter_and_a_subset_of_its_offences():
+    # 교통사고처리 특례법 제3조 (title "처벌의 특례"): "제1항의 죄 중 업무상과실치상죄 …" covers only some offences
+    body = law_body(extra_articles=[_heading("제3장 특례"), _art(88, "처벌의 특례", paras=[
+        {"항번호": "①", "항내용": "① 업무상과실 또는 중대한 과실로 사람을 사상한 자는 5년 이하의 금고에 처한다."},
+        {"항번호": "②", "항내용": "② 제1항의 죄 중 업무상과실치상죄는 피해자의 명시적인 의사에 반하여 공소를 제기할 수 없다."}])])
+    (c,) = _conds(body, 88)
+    assert c["applies_to"] == ["제88조제1항"] and c["offence_subset"] is True and c["role_confidence"] == "low"
+
+
+def test_a_qualifier_in_the_proviso_is_not_an_exception():
+    # 근로기준법 제43조의2: "다만, 제43조의2에 따라 명단 공개된 체불사업주가 …" only qualifies the exception
+    assert [x for x in _conds(law_body(extra_articles=[LABOR_LIKE]), 39, 2) if x["article"] == "제70조"] == []
+
+
+def test_exception_naming_only_part_of_the_article_keeps_the_condition_for_the_rest():
+    body = law_body(extra_articles=[_art(89, "고소", text=(
+        "제89조(고소) 제10조의 죄는 고소가 있어야 한다. 다만, 제45조제2항을 위반한 경우에는 그러하지 아니하다."))])
+    (c,) = [x for x in _conds(body, 45) if x["article"] == "제89조"]
+    assert c["applies"] is True and c["excepted_parts"] == ["제45조제2항"] and c["role_confidence"] == "low"
+
+
+def test_exclusive_accusation_by_mutatis_mutandis(tool):
+    # 표시광고법 제16조③ (title "…의 준용", found by its wording)
+    art = _art(92, "「다른 법」의 준용", paras=[{"항번호": "③", "항내용": (
+        "③ 이 법에 따른 과징금의 징수에 관하여는 「다른 법」 제103조를 준용하며, 이 법 제30조에 따른 죄의 고발에 관하여는 "
+        "「독점규제 및 공정거래에 관한 법률」 제129조를 준용한다.")}])
+    body = law_body(extra_articles=[_heading("제1장의2 보칙"), art])
+    (c,) = [x for x in _conds(body, 45) if x["article"] == "제92조"]
+    assert c["kind"] == "고발필요" and c["applies_to"] == ["제30조제1항"] and c["role_confidence"] == "low"
+    assert c["via_mutatis_mutandis"] == {"law": "「독점규제 및 공정거래에 관한 법률」", "article": "제129조"}
+    FakeClient.bodies["5001"] = body
+    out = tool(law_name="시험법", article=45)
+    assert "「독점규제 및 공정거래에 관한 법률」 제129조 준용" in out["statement"]
+
+
+def test_parser_nits_same_article_cross_ranges_paren_exclusion_and_narrowing():
+    def labels(t):
+        return [ap._ref_label(r, "본조") for r in ap.parse_ref_list(ap._prep(t))]
+    assert labels("제10조를 위반하거나 같은 조 제2항의 죄") == ["제10조", "제10조제2항"]
+    assert labels("제3조제1항제1호부터 제4조제2항까지의 죄") == ["제3조부터 제4조까지"]
+    assert labels("제2항(제1호는 제외한다)의 죄") == ["본조제2항", "본조제2항제1호"]
+    assert labels("제1항의 죄 중 제3호에 해당하는 죄") == ["본조제1항제3호"]
+    assert bool(ap._WIDE_RE.search("이 절에 따른 범칙행위"))
+    body = law_body(extra_articles=[_art(93, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제60조를 위반한 자는 1년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 다음 각 호의 어느 하나에 해당하는 자는 6월 이하의 징역에 처한다.",
+         "호": [{"호번호": "1.", "호내용": "1. 제39조를 위반한 자"}, {"호번호": "2.", "호내용": "2. 제52조를 위반한 자"}]},
+        {"항번호": "③", "항내용": "③ 제2항(제1호는 제외한다)의 죄는 고소가 있어야 공소를 제기할 수 있다."}])])
+    assert [x["applies"] for x in _conds(body, 52) if x["article"] == "제93조"] == [True]
+    assert [x["applies"] for x in _conds(body, 39) if x["article"] == "제93조"] == [False]

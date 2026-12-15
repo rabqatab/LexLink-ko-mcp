@@ -6742,39 +6742,50 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                          " 시행령에서 과태료 별표를 찾지 못했습니다.")
         tail_ind = (f" 그 밖에 괄호 안(준용·설명·제외)에서만 언급한 조항 {len(indirect)}건은 indirect_penalties에 따로 있습니다." if indirect else "")
         _COND_LABEL = {"반의사불벌": "반의사불벌", "친고": "친고(고소 필요)", "고발필요": "고발 필요", "other": "기타 소추 조건"}
+        # what an exception means, said so that it cannot read as "no penalty": (not-this-condition, consequence)
+        _COND_NOT = {"반의사불벌": ("반의사불벌 아님", "피해자 의사와 관계없이 공소 가능"),
+                     "친고": ("친고 아님", "고소 없이 공소 가능"),
+                     "고발필요": ("고발 필요 조건 아님", "고발 없이 공소 가능"),
+                     "other": ("이 소추 조건 해당 없음", "")}
 
-        def _obj(t: str) -> str:      # 을/를 after a label
+        def _topic(t: str) -> str:      # 은/는 after a label
             ch = t[-1] if t else "다"
-            return t + ("을" if "가" <= ch <= "힣" and (ord(ch) - 0xAC00) % 28 else "를")
+            return t + ("은" if "가" <= ch <= "힣" and (ord(ch) - 0xAC00) % 28 else "는")
 
         def _cond_brief(c: dict) -> str:
             xs = c.get("exceptions") or []
-            full = list(dict.fromkeys(x["reference"] for x in xs if x["type"] == "full"))
-            notes = []
+            not_, free = _COND_NOT.get(c["kind"], _COND_NOT["other"])
+            where = c["article"] + (c["paragraph"] or "") + (c["item"] or "")
             if not c["applies"]:
-                notes.append("적용되지 않음: " + (f"단서가 {_obj('·'.join(full))} 제외" if full
-                                                  else "조건 본문이 아니라 예외(단서·제외 괄호)에서만 언급"))
-            else:
-                if c.get("article_scope"):
-                    notes.append("·".join(c["article_scope"]) + " 위반에 한함")
-                if c["matched_via"] != "article" and c.get("applies_to"):
-                    at = c["applies_to"]
-                    notes.append("·".join(at[:3]) + (f" 외 {len(at) - 3}건" if len(at) > 3 else "") + "에 대해")
-                if c.get("excepted"):
-                    ex = "·".join(c["excepted"])
-                    notes.append(ex + ("은" if "가" <= ex[-1] <= "힣" and (ord(ex[-1]) - 0xAC00) % 28 else "는") + " 단서로 제외")
-                if any(x["type"] == "conditional" for x in xs):
-                    notes.append("단서·괄호에 따라 일정한 경우 적용 제외")
-                if c.get("nested_in_proviso"):
-                    notes.append("단서 안의 조건")
-                if c["matched_via"] == "law_wide":
-                    notes.append("법 전체에 대한 조건으로 보임")
-                if c.get("role_confidence") or c["reference_role"] != "direct":
-                    notes.append("확인 필요")
-            return (c["article"] + (c["paragraph"] or "") + (c["item"] or "") + "(" + _COND_LABEL.get(c["kind"], c["kind"])
-                    + ("; " + ", ".join(notes) if notes else "") + ")")
+                full = list(dict.fromkeys(x["reference"] for x in xs if x["type"] == "full"))
+                return (f"{where}({not_}(단서로 제외" + (f": {'·'.join(full)}" if full else "") + ")"
+                        + (f" — {free}" if free else "") + ")")
+            notes = []
+            if c.get("article_scope"):
+                notes.append("·".join(c["article_scope"]) + " 위반에 한함")
+            if c["matched_via"] != "article" and c.get("applies_to"):
+                at = c["applies_to"]
+                notes.append("·".join(at[:3]) + (f" 외 {len(at) - 3}건" if len(at) > 3 else "") + "에 대해")
+            ex = list(c.get("excepted") or []) + list(c.get("excepted_parts") or [])
+            if ex:
+                notes.append(_topic("·".join(ex)) + f" 단서로 제외되어 {not_}")
+            if any(x["type"] == "conditional" for x in xs):
+                notes.append(f"단서·괄호에 따라 일정한 경우 {not_}")
+            if c.get("nested_in_proviso"):
+                notes.append("단서 안의 조건")
+            if c.get("offence_subset"):
+                notes.append("그 항의 죄 중 일부만")
+            if c.get("via_mutatis_mutandis") is not None:
+                vm = c["via_mutatis_mutandis"]
+                notes.append(f"{vm.get('law', '다른 법')} {vm.get('article', '')} 준용".replace("  ", " "))
+            if c["matched_via"] == "law_wide":
+                notes.append("법 전체에 대한 조건으로 보임")
+            if c.get("role_confidence") or c["reference_role"] != "direct":
+                notes.append("확인 필요")
+            return where + "(" + _COND_LABEL.get(c["kind"], c["kind"]) + ("; " + ", ".join(notes) if notes else "") + ")"
 
-        if not conditions and any(not p["is_fine"] for p in penalties):
+        own_penal = found.get("own_penal") or []
+        if not conditions and (own_penal or any(not p["is_fine"] for p in penalties)):
             warnings.append("prosecution_conditions 없음이 처벌 조건(반의사불벌·친고·고발) 없음은 아닙니다(같은 법 벌칙·고발·고소 조문만 봄).")
         tail_cond = (f" 처벌 조건 조항 {len(conditions)}건(prosecution_conditions): " + ", ".join(_cond_brief(c) for c in conditions[:3])
                      + (f" 외 {len(conditions) - 3}건" if len(conditions) > 3 else "") + "." if conditions else "")
@@ -6800,8 +6811,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                          + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 봅니다.")
         else:
             josa = "을" if branch and str(branch)[-1] in "013678" else "를"
+            own_note = (f" {art_label}은(는) 그 자체가 벌칙 조항입니다({', '.join(own_penal[:3])}): 형량은 이 조문 본문을 보세요."
+                        if own_penal else "")
             statement = (f"{law_label}의 벌칙·과태료 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
-                         "(\"벌칙 없음\"이 아닙니다)." + schedule_note + tail_ind + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
+                         "(\"벌칙 없음\"이 아닙니다)." + own_note + schedule_note + tail_ind + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
                          "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
         out["scanned_articles"] = found["scanned"]
