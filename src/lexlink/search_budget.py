@@ -85,7 +85,7 @@ COMPACT_ROW_TOOLS = frozenset({"aiSearch"})
 COMPACT_DROP_FIELDS = frozenset({"법령편장절관코드", "소관부처코드", "조문일련번호", "공포번호", "공포일자",
                                  "제개정구분명", "소관부처명"})
 COMPACT_EXCERPT_CHARS = 60
-COMPACT_FIELD_MAX = 40   # longer text fields become ``<field>_발췌``
+COMPACT_EXCERPT_FIELDS = ("조문내용",)   # only these become ``<field>_발췌``; names, titles and ids stay whole
 # #118: tools whose rows are nested under each term (no display/page upstream): (outer key, row list key).
 # The tool pages the nested list with offset/limit; the hard-limit cut keeps the first rows and sets next.
 NESTED_ROW_TOOLS = {"lstrm_rlt_jo_search": ("법령용어", "연계법령")}
@@ -279,16 +279,17 @@ def _adjust_after_cut(tool: str, out: dict, container: Optional[dict], kept: lis
 
 
 def compact_row(row: Any) -> Any:
-    """A row cut down to its identifiers: verbose metadata fields are left out and a long text field
-    (조문내용, ...) is replaced by ``<field>_발췌`` (its first COMPACT_EXCERPT_CHARS characters,
-    whitespace joined, ``…`` when cut). ``compact: true`` marks the row."""
+    """A row cut down to its identifiers: verbose metadata fields are left out and the article text
+    (조문내용) is replaced by ``조문내용_발췌`` (its first COMPACT_EXCERPT_CHARS characters, whitespace
+    joined, ``…`` when cut). Every other field (법령명, 조문제목, ids) keeps its name and value.
+    ``compact: true`` marks the row."""
     if not isinstance(row, dict):
         return row
     out = {}
     for k, v in row.items():
         if k in COMPACT_DROP_FIELDS:
             continue
-        if isinstance(v, str) and len(v) > COMPACT_FIELD_MAX:
+        if k in COMPACT_EXCERPT_FIELDS and isinstance(v, str):
             s = " ".join(v.split())
             out[f"{k}_발췌"] = s[:COMPACT_EXCERPT_CHARS] + ("…" if len(s) > COMPACT_EXCERPT_CHARS else "")
         elif isinstance(v, (dict, list)):
@@ -297,6 +298,18 @@ def compact_row(row: Any) -> Any:
             out[k] = v
     out["compact"] = True
     return out
+
+
+def normalize_nested(container: Any, outer: str, inner: str) -> Any:
+    """Copy of ``container`` where a holder's single row given as a dict (XML parses one row so; a
+    JSON term with one linked row has it too) becomes a one-row list. Other values are unchanged."""
+    if not isinstance(container, dict) or outer not in container:
+        return container
+
+    def one(h):
+        return {**h, inner: [h[inner]]} if isinstance(h, dict) and isinstance(h.get(inner), dict) else h
+    o = container.get(outer)
+    return {**container, outer: [one(h) for h in o] if isinstance(o, list) else one(o)}
 
 
 def nested_holders(container: Any, outer: str, inner: str) -> list:
@@ -381,6 +394,7 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         return cand
     nest = NESTED_ROW_TOOLS.get(tool)
     if nest and isinstance(body.get("parsed_data"), dict):
+        body["parsed_data"] = normalize_nested(body["parsed_data"], *nest)   # count and cut the same rows
         n_rows = sum(len(h[nest[1]]) for h in nested_holders(body["parsed_data"], *nest))
         if n_rows > 1:
             return _shrink_nested(tool, body, orig_statement, note, args, nest, n_rows, hard)
@@ -433,6 +447,8 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
             rf = refetch_hint(page, display, n, served_rows)
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
+        if "rows_compacted" in out:
+            out["rows_compacted"] = n   # every row was compact before this cut
         out["total_count"] = total
         out["next"] = nxt
         if rf:
@@ -486,8 +502,8 @@ def _compact_rows(tool: str, body: dict, statement: Optional[str], note: Optiona
         out = dict(body)
         out[ck] = {**body[ck], lk: rows[:k] + small[k:]}
         m = n - k
-        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 중 {k + 1}~{n}번째 {m}건은 조문내용 등 긴 필드를 앞 "
-                f"{COMPACT_EXCERPT_CHARS}자 발췌(<필드>_발췌)로 줄이고 일부 메타데이터를 뺐습니다(compact: true). "
+        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 중 {k + 1}~{n}번째 {m}건은 조문내용을 앞 "
+                f"{COMPACT_EXCERPT_CHARS}자 발췌(조문내용_발췌)로 줄이고 일부 메타데이터를 뺐습니다(compact: true). "
                 "이 도구는 쪽 나누기가 없어 행을 빼지 않고 줄였습니다. " + COMPACT_HOW)
         out["rows_returned"] = n
         out["rows_omitted"] = 0
@@ -499,7 +515,7 @@ def _compact_rows(tool: str, body: dict, statement: Optional[str], note: Optiona
         return _front(out, st, (note + " " if note else "") + warn)
 
     if text_len(compose(0)) > hard:
-        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 모두 긴 필드를 앞 {COMPACT_EXCERPT_CHARS}자 발췌로 줄였는데도 "
+        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 모두 조문내용을 앞 {COMPACT_EXCERPT_CHARS}자 발췌로 줄였는데도 "
                 "넘어 아래와 같이 뒤쪽 행을 뺐습니다(compact: true). " + COMPACT_HOW)
         out = dict(body)
         out[ck] = {**body[ck], lk: small}

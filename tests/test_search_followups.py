@@ -218,6 +218,7 @@ def test_ai_search_too_many_even_compact_is_cut_with_warnings(server):
     rows = ai_rows(out)
     assert len(t) <= HARD and 0 < len(rows) < 200 and all(r.get("compact") for r in rows)
     assert out["rows_omitted"] == 200 - len(rows) and out["next"] is None
+    assert out["rows_compacted"] == len(rows)            # the compact rows actually returned
     assert len(out["warnings"]) == 2 and "받을 수 없습니다" in out["warnings"][-1]
 
 
@@ -247,3 +248,39 @@ def test_xml_single_row_is_paged_too(server):
     out = call(server, "lstrm_rlt_jo_search", {"query": "합성", "type": "XML", "limit": 5})
     assert out["rows_total"] == 1 and out["rows_returned"] == 1 and out["next"] is None
     assert out["parsed_data"]["법령용어"]["연계법령"][0]["법령명"] == "합성법"
+
+
+def all_linked(out):
+    t = out["parsed_data"]["법령용어"]
+    rows = []
+    for h in (t if isinstance(t, list) else [t]):
+        r = h["연계법령"]
+        rows += [r] if isinstance(r, dict) else r
+    return rows
+
+
+def test_one_row_term_next_to_a_big_term_is_neither_repeated_nor_skipped(server):
+    """A term with one linked row (a dict, not a list) beside a large term: the cut counts it, and
+    following next returns every row once, in order."""
+    single = linked_row(9999)
+    big = [linked_row(i) for i in range(1, 200)]
+    Fake.body = json.dumps({"lstrmRltJoService": {"검색결과개수": "2", "법령용어": [
+        {"법령용어명": "A", "id": "1", "연계법령": single},
+        {"법령용어명": "B", "id": "2", "연계법령": big}]}}, ensure_ascii=False)
+    out = call(server, "lstrm_rlt_jo_search", {"query": "합성"})
+    assert out["rows_total"] == 200 and out["rows_returned"] + out["rows_omitted"] == 200
+    got, nxt, pages = all_linked(out), out["next"], 1
+    while nxt:
+        o = call(server, "lstrm_rlt_jo_search", {"query": "합성", **nxt})
+        assert o["rows_total"] == 200
+        got += all_linked(o)
+        nxt, pages = o["next"], pages + 1
+        assert pages < 50
+    assert got == [single] + big
+
+
+def test_compact_row_keeps_long_names_and_titles_whole():
+    row = {**ai_row(3), "법령명": "가" * 42, "조문제목": "나" * 45}
+    r = sb.compact_row(row)
+    assert r["법령명"] == "가" * 42 and r["조문제목"] == "나" * 45
+    assert [k for k in r if k.endswith("_발췌")] == ["조문내용_발췌"]

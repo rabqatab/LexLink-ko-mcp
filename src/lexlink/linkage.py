@@ -222,17 +222,12 @@ def page_linked_rows(response: dict, offset: int, limit: Optional[int]) -> dict:
     """#118: rows ``offset .. offset+limit`` of the 연계법령 lists (concatenated over the terms, upstream
     order). Without offset/limit the response is unchanged. A paged answer has no raw_content (it holds
     every row) and says ``offset``, ``rows_returned``, ``rows_total`` and ``next`` ({offset, limit} or null)."""
-    from .search_budget import nested_holders, slice_nested
+    from .search_budget import nested_holders, normalize_nested, slice_nested
     if (offset == 0 and limit is None) or not isinstance(response, dict) or response.get("status") != "ok":
         return response
     parsed = response.get("parsed_data")
     outer, inner = LINKED_ROWS
-    if isinstance(parsed, dict):
-        # XML parses a single row as a dict, not a one-row list
-        def one(h):
-            return {**h, inner: [h[inner]]} if isinstance(h, dict) and isinstance(h.get(inner), dict) else h
-        o = parsed.get(outer)
-        parsed = {**parsed, outer: [one(h) for h in o] if isinstance(o, list) else one(o)}
+    parsed = normalize_nested(parsed, outer, inner)   # a single row given as a dict becomes a one-row list
     holders = nested_holders(parsed, *LINKED_ROWS)
     if not holders:
         return response
