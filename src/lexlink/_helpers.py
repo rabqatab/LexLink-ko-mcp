@@ -725,9 +725,9 @@ def run_ranked_paging(
         q = dict(upstream_params)
         q["page"] = str(upstream_page)
         q[over_fetch_key] = str(W)
-        # JSON format ignores numOfRows - must also set display
-        if response_type == "JSON":
-            q["display"] = str(W)
+        # The upstream sizes pages by display (numOfRows is ignored), for XML as well as JSON: without this
+        # an XML window page kept the caller's display and was sliced as if it held W rows (#111)
+        q["display"] = str(W)
         return fetch(q)
 
     if offset + display <= W:

@@ -503,32 +503,59 @@ def test_cgm_expc_caps_display_like_the_other_case_tools(server):
     assert str(Upstream.calls[-1]["display"]) == "100"
 
 
-@pytest.mark.parametrize("tool,broken", [("law_search", True), ("admrul_search", True), ("ordin_search", True),
-                                         ("prec_search", False), ("trty_search", False)])
-def test_xml_paging_tools_get_no_next(tool, broken):
-    """MF-B (#111): type=XML pages of display < 100 past page 1 are empty on law/eflaw/elaw/admrul/ordin."""
-    out = budget(tool, big(), {"display": 100, "page": 1, "type": "XML"})
-    assert out["rows_omitted"] > 0
-    if broken:
-        assert out["next"] is None and "refetch" not in out and "type=JSON" in out["warnings"][-1]
-        plan = out["json_plan"]
-        n = out["rows_returned"]
-        assert plan["type"] == "JSON" and plan["rows_from"] == n + 1 and plan["rows_to"] == 100
-        assert (plan["page"] - 1) * plan["display"] + plan.get("overlap_rows", 0) == n
-        assert f"page={plan['page']}" in out["warnings"][-1] and f"{n + 1}~100번째" in out["warnings"][-1]
-    else:
-        assert out["next"] is not None and "json_plan" not in out
+def _xml_rows(rows):
+    from xml.sax.saxutils import escape
+    out = []
+    for r in rows:
+        inner = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in r.items() if k != "id")
+        out.append(f'<law id="{r["id"]}">{inner}</law>')
+    return "".join(out)
 
 
-def test_xml_reranked_page_gets_a_json_refetch_plan():
-    rows = [prec_row(i) for i in range(1, 101)]
-    for i, r in enumerate(rows):
-        r["rank"] = str(100 - i)
-    res = {"status": "ok", "ranked_data": {"law": rows}}
-    out = budget("law_search", res, {"display": 100, "page": 2, "type": "XML"})
-    plan = out["json_plan"]
-    assert out["next"] is None and "refetch" not in out
-    assert plan["type"] == "JSON" and plan["rows_from"] == 101 and plan["rows_to"] == 200 and plan["pages"] >= 1
+@pytest.mark.parametrize("display,page", [(33, 1), (33, 2), (50, 3), (60, 3), (10, 11), (97, 3), (7, 40), (99, 2)])
+def test_xml_window_pages_match_json(display, page):
+    """#111: run_ranked_paging asked the upstream for display=100 only for JSON; an XML window page kept the
+    caller's display and was sliced as if it held 100 rows (display=33 page 2 came back empty). The upstream
+    sizes pages by display (numOfRows is ignored), as this fake does."""
+    from lexlink._helpers import run_ranked_paging
+    from lexlink.ranking import rank_search_results
+    rows = [law_row(i) for i in range(1, 451)]
+
+    def run(rtype):
+        def fetch(q):
+            size = int(q.get("display") or 20)
+            up = int(q.get("page") or 1)
+            return {"status": "ok", "rows": rows[(up - 1) * size: up * size]}
+        _, _, got, _ = run_ranked_paging(
+            fetch=fetch, upstream_params={"display": str(display), "page": str(page)}, page=page, display=display,
+            over_fetch_key="numOfRows", response_type=rtype, load=lambda r: ({}, list(r["rows"])),
+            rank=lambda items: rank_search_results(items, "시행령", "법령명한글"))
+        return [r["법령일련번호"] for r in got or []]
+    assert run("XML") == run("JSON")
+    assert len(run("XML")) == min(display, max(0, 450 - (page - 1) * display))
+
+
+def test_xml_follows_next_without_losing_rows(server, monkeypatch):
+    """#111 end to end: law_search type=XML display=60 page 2, cut by the hard limit; following `next` in XML
+    returns the same rows, in order, as the uncut page."""
+    Upstream.rows = [law_row(i) for i in range(1, 301)]
+    orig = Upstream.get
+
+    def get(self, endpoint, params, response_type="JSON"):
+        out = orig(self, endpoint, params, response_type)
+        if response_type == "XML":
+            data = json.loads(out["raw_content"])["LawSearch"]
+            out = {**out, "raw_content": f"<LawSearch><totalCnt>{data['totalCnt']}</totalCnt><page>{data['page']}</page>"
+                                         f"{_xml_rows(data['law'])}</LawSearch>"}
+        return out
+    monkeypatch.setattr(Upstream, "get", get)
+    args = {"query": "시행령", "type": "XML", "display": 60, "page": 2}
+    full = _unlimited(server, monkeypatch, "law_search", args)
+    assert full == _unlimited(server, monkeypatch, "law_search", {**args, "type": "JSON"})
+    _limits(monkeypatch, hard="12000")
+    out = call(server, "law_search", args)
+    assert out["rows_omitted"] > 0 and out["next"] is not None and "json_plan" not in out
+    assert _follow(server, "law_search", {"query": "시행령", "type": "XML"}, out, limit=60)[:60] == full
 
 
 LIST_TOOLS = [("oldAndNew_search", {"query": "법"}), ("thdCmp_search", {"query": "법"}), ("lstrm_search", {"query": "계약"}),

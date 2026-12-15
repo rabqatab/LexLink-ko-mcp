@@ -33,8 +33,8 @@ when the rows were re-ranked within the one upstream page (keyword search with d
 2+, display > 100, or ``lnkLs_search``, which ranks without the over-fetch window), for ``aiSearch``
 (``page`` is ignored) and for ``prec_search`` with ``case_type``. For a re-ranked page ``refetch``
 names consecutive pages of a smaller display (100/50/25/...) that hold the same upstream rows again,
-with the exact page numbers. type=XML on law/eflaw/elaw/admrul/ordin gets ``next: null`` and a
-warning to page with type=JSON (smaller XML pages past page 1 come back empty, issue #111).
+with the exact page numbers. type=XML pages the same way as JSON (the over-fetch window asks the
+upstream for display=100 in both formats since #111).
 ``sort`` is suggested only where it turns the re-ranking off (prec, detc, expc, decc, special_decc).
 ``ranked_data``'s ``display``/``numOfRows`` keep the requested values.
 
@@ -195,11 +195,6 @@ def refetch_hint(page: int, display: int, n: int, served_rows: Optional[int] = N
             "rows_from": first0 + 1, "rows_to": last0 + 1}
 
 
-# type=XML pages of display < 100 past page 1 come back empty on these (issue #111, measured 2026-12-15:
-# law/eflaw/elaw/admrul/ordin; prec, trty, committee, cgm_expc and the others page fine)
-XML_PAGING_BROKEN = frozenset({"law_search", "eflaw_search", "elaw_search", "admrul_search", "ordin_search"})
-
-
 # tools whose explicit ``sort`` turns the relevance re-ranking off (ranking_field is None when sort is set)
 SORT_DISABLES_RANKING = frozenset({"prec_search", "detc_search", "expc_search", "decc_search", "special_decc_search"})
 
@@ -329,8 +324,6 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     page = max(1, _int(args.get("page"), 1))
     display = served_display(result, args, len(rows), total)
     served_rows = _int(result.get("rows_before_grouping"), len(rows))
-    # type=XML on these tools: the continuation is given for type=JSON instead (issue #111)
-    xml_broken = str(args.get("type") or "").upper() == "XML" and tool in XML_PAGING_BROKEN
     if tool in NO_PAGE_TOOLS:
         why = "이 도구는 page를 지원하지 않아 나머지 행은 이 도구로 받을 수 없습니다(검색어를 좁히세요)."
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
@@ -365,27 +358,10 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
         out["total_count"] = total
-        if xml_broken and (nxt or rf):
-            # the same plan, for type=JSON: XML pages of display < 100 past page 1 come back empty (#111)
-            plan = dict(rf) if rf else {**nxt, "rows_from": (page - 1) * display + n + 1,
-                                        "rows_to": (page - 1) * display + served_rows}
-            out["next"] = None
-            out["json_plan"] = {"type": "JSON", **plan}
-            pages = (f"page={plan['page']}부터 {plan['page'] + plan['pages'] - 1}까지" if plan.get("pages")
-                     else f"page={plan['page']}부터")
-            tail = ("이 도구의 type=XML은 display 100 미만으로 2쪽 이후를 받으면 빈 결과가 옵니다(이슈 #111). "
-                    f"나머지(업스트림 {plan['rows_from']}~{plan['rows_to']}번째)는 type=JSON, {pages}, "
-                    f"display={plan['display']}로 받으세요" + (f"(앞 {plan['overlap_rows']}건은 이미 받은 행과 겹침)"
-                                                             if plan.get("overlap_rows") else "") + ".")
-            nxt = rf = None
-        else:
-            out["next"] = nxt
-            tail = None
+        out["next"] = nxt
         if rf:
             out["refetch"] = rf
-        if tail:
-            pass
-        elif nxt:
+        if nxt:
             tail = f"다음: page={nxt['page']}, display={nxt['display']}" + (
                 f"(앞 {nxt['overlap_rows']}건은 이미 받은 행과 겹침)" if nxt.get("overlap_rows") else "")
         elif rf:
