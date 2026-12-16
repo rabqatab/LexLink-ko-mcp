@@ -21,6 +21,10 @@ from lexlink.statements import ARTICLE_CUT_NOTE, NEXT_OFFSET_WARNING, ONE_UNIT_W
 
 pytestmark = pytest.mark.unit
 
+# #127 tests need the size limit on (skipped when the run sets LEXLINK_SEARCH_MAX_CHARS=off)
+needs_limit = pytest.mark.skipif(os.environ.get("LEXLINK_SEARCH_MAX_CHARS", "").strip().lower() in ("off", "0", "none"),
+                                 reason="LEXLINK_SEARCH_MAX_CHARS is off")
+
 GOLDEN = Path(__file__).parent / "fixtures" / "law_paging_nonslim_main.json"
 
 
@@ -227,10 +231,10 @@ def golden_outputs(call) -> dict:
         # `law` is the additive #93 object of article responses; it is not part of main's bytes.
         # `size_note` is additive only on an answer over 22K without it (#127) and with the limit on;
         # anywhere else there is none (the #119 TOC pages toc/None/* are re-paged and compared apart).
-        from lexlink.search_budget import text_len
+        from lexlink.search_budget import search_max_chars, text_len
         bare = {k: v for k, v in res.items() if k != "size_note"}
-        limit_on = os.environ.get("LEXLINK_SEARCH_MAX_CHARS") != "off"
-        if not (limit_on and (text_len(bare) > 22_000 or name.startswith("toc/None/"))):
+        limit = search_max_chars()
+        if not (limit is not None and (text_len(bare) > limit or name.startswith("toc/None/"))):
             assert "size_note" not in res, name
         rest = {k: v for k, v in bare.items() if k not in ("statement", "law")}
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
@@ -327,6 +331,7 @@ def test_toc_answers_within_the_limit_are_unchanged(call, monkeypatch, n):
     assert on == off and "size_note" not in json.loads(on)
 
 
+@needs_limit
 @pytest.mark.parametrize("max_chars", [5000, 20000, 24000])
 def test_explicit_max_chars_is_not_refitted(call, monkeypatch, max_chars):
     """An explicit max_chars page is never cut; #127: over 22K it only gains a leading size_note."""
@@ -347,6 +352,7 @@ def test_explicit_max_chars_is_not_refitted(call, monkeypatch, max_chars):
 
 # ---------------------------------------------------------------- #127: explicit pages and jo over 22K
 
+@needs_limit
 @pytest.mark.parametrize("tool", ["law_service", "eflaw_service"])
 def test_explicit_page_over_the_limit_names_a_smaller_max_chars(call, tool):
     """sections="full" + offset/max_chars: content as asked, a size_note naming a smaller max_chars that fits."""
@@ -371,6 +377,7 @@ def test_explicit_page_over_the_limit_names_a_smaller_max_chars(call, tool):
     assert any("size_note" in p for p in pages.values())
 
 
+@needs_limit
 def test_jo_with_brief_over_the_limit_points_at_jo_alone(call):
     from lexlink.search_budget import text_len
     StubClient.payload["law"] = toc_law(1300)
@@ -393,6 +400,7 @@ def law_with_extras(n_extra=10) -> str:
     return json.dumps(d, ensure_ascii=False)
 
 
+@needs_limit
 @pytest.mark.parametrize("n_extra", [8, 10, 12])
 def test_first_page_with_extras_suggestion_is_measured(call, n_extra):
     """M1 (#127 review): on offset=0 the 부칙/별표 are in or out by budget, so a proportional max_chars
@@ -413,6 +421,53 @@ def test_first_page_with_extras_suggestion_is_measured(call, n_extra):
         assert rec < mc and text_len(follow) <= 21_000 and "size_note" not in follow
     if n_extra == 10:
         assert proportional_over   # the fixture reproduces the review's overshoot
+
+
+@needs_limit
+@pytest.mark.parametrize("tool", ["law_service", "eflaw_service"])
+@pytest.mark.parametrize("cache_on", [True, False])
+def test_suggestion_costs_no_upstream_call_or_cache_lookup(call, monkeypatch, tool, cache_on):
+    """M1 (#127 re-review): the suggested max_chars is measured on the body already fetched; the tool is
+    not run again. With the cache off (body never stored: OC in the body, over max_bytes, evicted),
+    upstream calls, HTTP requests and cache hits/misses equal the plain call with the limit off."""
+    from lexlink import upstream_count
+    from lexlink.search_budget import text_len
+    gets = []
+    real_get = StubClient.get
+
+    def counting_get(self, endpoint, params, response_type="JSON"):
+        gets.append(1)
+        upstream_count.count_upstream_call()
+        return real_get(self, endpoint, params, response_type)
+    monkeypatch.setattr(StubClient, "get", counting_get)
+    cache = get_cache()
+    if not cache_on:
+        monkeypatch.setattr(cache, "put", lambda *a, **k: None)
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = law_with_extras(10)
+    extra = {"ef_yd": "20200101"} if tool == "eflaw_service" else {}
+
+    def measured(**kw):
+        cache.invalidate()
+        before, n = dict(cache.stats()), len(gets)
+        token = upstream_count.start_counter()
+        out = call(tool, mst="1", sections="full", **extra, **kw)
+        counted = upstream_count.end_counter(token)
+        after = dict(cache.stats())
+        return out, (counted, len(gets) - n, after["hits"] - before["hits"], after["misses"] - before["misses"])
+    noted = 0
+    for off, mc in ((0, 24000), (0, 12000), (2, 24000), (2, 20000)):
+        out, cost = measured(offset=off, max_chars=mc)
+        monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+        plain, plain_cost = measured(offset=off, max_chars=mc)
+        monkeypatch.delenv("LEXLINK_SEARCH_MAX_CHARS")
+        assert cost == plain_cost and cost[1] == 1
+        assert {k: v for k, v in out.items() if k != "size_note"} == plain
+        if "size_note" in out:
+            noted += 1
+            rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
+            follow, _ = measured(offset=off, max_chars=rec)
+            assert text_len(follow) <= 21_000 and "size_note" not in follow
+    assert noted >= 3
 
 
 def test_fitting_max_chars_lowers_until_it_fits_or_gives_up():

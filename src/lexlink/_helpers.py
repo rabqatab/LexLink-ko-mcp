@@ -1239,9 +1239,14 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
                 return response
             return sizing.brief_law(response, offset, max_chars, with_article=True,
                                     toc_source_raw=whole.get("raw_content"), finish=slim_finish)
+        if max_chars is not None:
+            _leave_page_rebuild(lambda mc: _toc_final(target, slim_finish, sections, offset, mc)(
+                sizing.brief_law(response, offset, mc, finish=slim_finish)))
         return sizing.brief_law(response, offset, max_chars, finish=slim_finish, fit_chars=search_max_chars(),
                                 final=_toc_final(target, slim_finish, sections, offset, max_chars))
     if paging:
+        _leave_page_rebuild(lambda mc: _toc_final(target, slim_finish, sections, offset, mc)(
+            sizing.page_law(response, offset, mc, finish=slim_finish)))
         return sizing.page_law(response, offset, max_chars, finish=slim_finish)
     if sections is None and not has_jo:
         chars = sizing.law_article_chars(raw)
@@ -1251,6 +1256,16 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
                                     fit_chars=search_max_chars(), auto=True,
                                     final=_toc_final(target, slim_finish, sections, offset, max_chars))
     return response
+
+
+def _leave_page_rebuild(rebuild) -> None:
+    """#127: hand the size wrapper (search_budget.full_text_sized) a pure rebuild of this law page for
+    another max_chars, from the body already fetched: it measures a suggested max_chars without running
+    the tool again (no upstream call, no cache lookup)."""
+    from .search_budget import PAGE_REBUILD
+    slot = PAGE_REBUILD.get()
+    if slot is not None:
+        slot["rebuild"] = rebuild
 
 
 def _toc_final(target: str, slim_finish, sections, offset, max_chars):

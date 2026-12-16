@@ -52,11 +52,16 @@ import logging
 import os
 from typing import Any, Optional
 
+import contextvars
+
 import pydantic_core
 
 from ._helpers import slim_enabled
 
 logger = logging.getLogger(__name__)
+
+# #127: a law_service/eflaw_service paging call leaves {"rebuild": max_chars -> final answer} here
+PAGE_REBUILD: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("lexlink_page_rebuild", default=None)
 
 SEARCH_MAX_CHARS_DEFAULT = 22_000        # soft: raw_content is dropped above this
 SEARCH_HARD_MAX_CHARS_DEFAULT = 45_000   # hard: rows are dropped above this (Claude Code spills ~50K)
@@ -463,7 +468,7 @@ EXPLICIT_FIT_MARGIN = 1_000   # a suggested max_chars is checked to give at most
 
 def fitting_max_chars(limit: int, size: int, cur: int, measure) -> Optional[int]:
     """#127: the largest tried ``max_chars`` below ``cur`` whose page, rebuilt by ``measure(max_chars)``
-    (final text length; the upstream body is cached), is within ``limit - EXPLICIT_FIT_MARGIN``.
+    (final text length, from the body already fetched for the answer), is within ``limit - EXPLICIT_FIT_MARGIN``.
     A proportional guess first, then lower guesses down to MIN_PAGE_CHARS; None when even that does
     not fit. Page size is not proportional to max_chars (the first page takes 부칙/별표 only when they
     fit), so every suggested value is measured, never only estimated."""
@@ -524,21 +529,13 @@ def full_text_sized(tool: str, fn):
     law_service/eflaw_service calls that name jo or offset/max_chars (#127) keep their content too and
     gain a ``size_note`` when over the limit (explicit_law_note)."""
     sig = inspect.signature(fn)
-    sync = not inspect.iscoroutinefunction(fn)
 
-    def _measure(args: dict, mc: int) -> float:
-        """Final length of the same call with max_chars=mc (law tools are sync; the upstream body is cached)."""
-        if not sync:
-            return float("inf")
-        got = fn(**{**args, "max_chars": mc})
-        return text_len(got) if isinstance(got, dict) and got.get("status") == "ok" else float("inf")
-
-    def finish(res, a, kw):
+    def finish(res, a, kw, slot):
         limit = search_max_chars()
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        explicit =args.get("offset") is not None or args.get("max_chars") is not None
+        explicit = args.get("offset") is not None or args.get("max_chars") is not None
         if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
             if "size_note" in res:
                 return res
@@ -547,10 +544,13 @@ def full_text_sized(tool: str, fn):
                 if size <= limit:
                     return res
                 rec = None
-                if not args.get("jo"):
+                rebuild = slot.get("rebuild")
+                if not args.get("jo") and rebuild is not None:
                     from .sizing import DEFAULT_PAGE_CHARS
                     cur = int(args.get("max_chars") or DEFAULT_PAGE_CHARS)
-                    rec = fitting_max_chars(limit, size, cur, lambda mc: _measure(args, mc))
+                    # the rebuild mirrors the answer; any small difference is carried over as an offset
+                    delta = size - text_len(rebuild(cur))
+                    rec = fitting_max_chars(limit, size, cur, lambda mc: text_len(rebuild(mc)) + delta)
                 return _noted(res, lambda size: explicit_law_note(limit, size, args, rec))
             except Exception:
                 logger.warning("size note skipped for %s", tool, exc_info=True)
@@ -571,4 +571,30 @@ def full_text_sized(tool: str, fn):
         except Exception:
             logger.warning("size note skipped for %s", tool, exc_info=True)
             return res
-    return _wrap(fn, finish, "full_text")
+
+    # PAGE_REBUILD: the law paging view leaves a pure rebuild of its page (same fetched body, other
+    # max_chars) for this call only; the tool is never run again, so no upstream call or cache lookup.
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def awrapper(*a, **kw):
+            slot: dict = {}
+            token = PAGE_REBUILD.set(slot)
+            try:
+                res = await fn(*a, **kw)
+            finally:
+                PAGE_REBUILD.reset(token)
+            return finish(res, a, kw, slot)
+        awrapper.lexlink_size_guard = "full_text"
+        return awrapper
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        slot: dict = {}
+        token = PAGE_REBUILD.set(slot)
+        try:
+            res = fn(*a, **kw)
+        finally:
+            PAGE_REBUILD.reset(token)
+        return finish(res, a, kw, slot)
+    wrapper.lexlink_size_guard = "full_text"
+    return wrapper
