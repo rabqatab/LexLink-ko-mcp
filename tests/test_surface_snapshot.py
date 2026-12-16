@@ -28,7 +28,7 @@ ALLOWED_DIFFS = {("initialize", "capabilities", "experimental")}
 # Tools added after the reference ref (append the new names here, e.g. #65's citation_verdicts).
 # They must be exactly the tools the working tree has beyond the reference; everything else
 # is compared in full. initialize.instructions lists them, so that one text may differ.
-EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties"]
+EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties", "annex_as_of"]
 ALLOWED_DIFFS = ALLOWED_DIFFS | {("initialize", "instructions")}
 
 # #102: the four article tools gained the optional `include_raw` parameter (and its description line).
@@ -61,6 +61,9 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", 
 # `ctx`, which is injected by the server and is not in their input schema (description only).
 ALLOWED_DIFFS |= {("tools/list", "tools", t, "description")
                   for t in ("lstrm_rlt_search", "dlytrm_rlt_search", "jo_rlt_lstrm_search")}
+# #124: article_penalties gained the optional `as_of` parameter (and its description line); annex_as_of is new.
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "inputSchema", "properties", "as_of"),
+                  ("tools/list", "tools", "article_penalties", "_meta", "lexlink/policy", "notes")}
 
 
 def _diff(a, b, path=()):

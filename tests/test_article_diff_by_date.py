@@ -74,6 +74,7 @@ class FakeClient:
     lid_order = None           # callable(rows) -> rows: an upstream that ignores sort=efdes
     eflaw_fault = None         # error code answered by every eflaw lawService request (미신청, TIMEOUT ...)
     law_fault = None           # the same for target=law lawService (MST-level text)
+    fault_extra: dict = {}     # fields the client adds to that error (hints, oc_source, may_be_not_subscribed)
 
     def __init__(self, *a, **k):
         pass
@@ -100,7 +101,7 @@ class FakeClient:
         mst, jo = params.get("MST"), params.get("JO")
         if params.get("target") == "law" and FakeClient.law_fault:
             return {"status": "error", "error_code": FakeClient.law_fault, "message": f"fake {FakeClient.law_fault}.",
-                    "request_id": "f"}
+                    "request_id": "f", **FakeClient.fault_extra}
         if params.get("target") == "law":   # MST-level text: the latest stage's wording
             last = _last_date(mst) if any(r["법령일련번호"] == mst for r in FakeClient.rows) else None
             if last is None:
@@ -115,7 +116,7 @@ class FakeClient:
             return _ok(body)
         if FakeClient.eflaw_fault:
             return {"status": "error", "error_code": FakeClient.eflaw_fault, "message": f"fake {FakeClient.eflaw_fault}",
-                    "request_id": "f"}
+                    "request_id": "f", **FakeClient.fault_extra}
         ef = params.get("efYd")
         row = next((r for r in FakeClient.rows if r["법령일련번호"] == mst and r["시행일자"] == ef), None)
         if row is None:
@@ -145,6 +146,7 @@ def tool(monkeypatch):
     FakeClient.lid_order = None
     FakeClient.eflaw_fault = None
     FakeClient.law_fault = None
+    FakeClient.fault_extra = {}
     from lexlink.cache import get_cache
     server = server_mod.create_server()
 
@@ -550,3 +552,53 @@ def test_particle_after_a_branch_number(tool):
     FakeClient.law_fault = "TIMEOUT"
     out = tool(mst_old="790", mst_new="800", article=3, article_branch=3)
     assert "제3조의3을 읽지 못해" in out["message"]
+
+
+# ---- #120: the side failure's hints follow the error code (fault injection on the fake upstream)
+AUTH_HINTS = ["서버 IP가 open.law.go.kr에 등록되어 있는지 확인하세요", "OC 값이 올바른지 확인하세요 (이메일 ID 부분만 사용)"]
+RETRY = "잠시 후 다시 시도하세요."
+SUBSCRIBE = "open.law.go.kr에서 해당 법령 본문 API(eflaw/law)를 신청하세요."
+DATE_KW = {"law_name": LID, "as_of_old": "20250601", "as_of_new": "20261215"}
+
+
+@pytest.mark.parametrize("source", ["server", "header"])
+@pytest.mark.parametrize("kw", [{"mst_old": "790", "mst_new": "800"}, DATE_KW])
+def test_oc_auth_failure_keeps_the_client_hints_and_oc_source(tool, source, kw):
+    FakeClient.law_fault = FakeClient.eflaw_fault = "OC_AUTH_FAILED"
+    FakeClient.fault_extra = {"hints": AUTH_HINTS, "oc_source": source}
+    out = tool(article=2, **kw)
+    assert out["status"] == "error" and out["error_code"] == "OC_AUTH_FAILED"
+    assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", *AUTH_HINTS]
+    assert RETRY not in out["hints"] and SUBSCRIBE not in out["hints"]
+    assert out["oc_source"] == source and "may_be_not_subscribed" not in out
+
+
+def test_may_be_not_subscribed_html_error_gives_the_subscription_hint(tool):
+    upstream = ["먼저 id/mst/ef_yd 값을 검색 도구 결과에서 다시 확인하세요 (ef_yd는 그 MST 자신의 시행일자여야 함)"]
+    FakeClient.eflaw_fault = "UPSTREAM_HTML_ERROR"
+    FakeClient.fault_extra = {"hints": upstream, "may_be_not_subscribed": True}
+    out = tool(article=2, **DATE_KW)
+    assert out["status"] == "error" and out["error_code"] == "UPSTREAM_HTML_ERROR"
+    assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", SUBSCRIBE, *upstream]
+    assert RETRY not in out["hints"] and out["may_be_not_subscribed"] is True
+    assert out["failed_side"]["mst"] == "790"
+
+
+def test_html_error_without_the_flag_keeps_upstream_hints_not_retry(tool):
+    upstream = ["HTML 오류 페이지: 요청 인자를 확인하세요"]
+    FakeClient.law_fault = "UPSTREAM_HTML_ERROR"
+    FakeClient.fault_extra = {"hints": upstream}
+    out = tool(mst_old="790", mst_new="800", article=2)
+    assert out["error_code"] == "UPSTREAM_HTML_ERROR"
+    assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", *upstream]
+    assert RETRY not in out["hints"] and SUBSCRIBE not in out["hints"]
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "UPSTREAM_ERROR"])
+@pytest.mark.parametrize("kw", [{"mst_old": "790", "mst_new": "800"}, DATE_KW])
+def test_retry_hint_only_for_timeout_and_upstream_error(tool, code, kw):
+    FakeClient.law_fault = FakeClient.eflaw_fault = code
+    FakeClient.fault_extra = {"hints": ["업스트림 자체 안내"]}
+    out = tool(article=2, **kw)
+    assert out["error_code"] == code
+    assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", RETRY]
