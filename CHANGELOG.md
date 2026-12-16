@@ -51,12 +51,17 @@ All notable changes to LexLink are documented here in both English and Korean.
     - 형법 제307조, 제250조 and 제347조 stay incomplete at 8, with 7, 2 and 4 low-weight rows.
     - With every candidate read, 군형법 제92조의6 and 형법 제307·250·347조 are no_adverse.
   - The corpus check is unchanged: 151 changes, all to other_provision, none from adverse.
+- Second review (73bf200):
+  - A claim or a citation in 결정요지 is not a holding: "침해한다고 / 침해한다는 / 침해한다거나" (2003헌마601), "침해하여 위헌이라고 볼 수 없다" and a cited earlier "위헌결정" no longer count as adverse wording.
+  - The majority part of 결정요지 ends only at a 반대·별개·보충·소수 opinion heading, or at "재판관 …의 위헌의견" (2016헌바361). It does not end at "재판관 N인의 합헌의견", "법정의견" (2021헌바329) or a mention such as "반대의견이 지적하는".
+  - The comparison rule applies only when another article is the question's subject. "형법 제311조가 갑법 제5조와 비교하여 …" is still about 제311조.
+  - `not_scanned_by_title.no_review_title_etc` (additive) counts rank-3 rows with no statute-review mark whose 사건명 ends in "등". These are counted, not low weight.
+  - "(그중 다른 조항 위헌·헌법불합치·한정위헌 M건)" is written only when M ≥ 1.
 - `citation_verdicts` (live, 18 articles: the 11 public articles, 민법 제839조의2 and the adverse controls): 2 change.
   - 형법 제311조 goes from `constitutional_needs_review` to `constitutional_incomplete`; the verdict stays `ambiguous`.
   - 민법 제839조의2 goes from `ambiguous` (`constitutional_needs_review`) to `verified`.
   - Every adverse verdict and reason is the same.
   - In the replay fixture, 민법 제839조의2 제3항 "3년" keeps the verdict `mismatch` but loses `constitutional_needs_review`.
-
 
 #### Overruling dataset v0.2: `manual` status, 확인 필요 grade, evidence fields, block list (issue #132)
 - `LEXLINK_OVERRULE_GRAPH` (#98) now loads graph v0.2 (legal-db ae7a799, edges.jsonl sha256 e3888690…, 1,088 lines): 1,088 loaded, 0 skipped (v0.1 code: 1,085, the 3 `manual` lines skipped silently). Status `manual` (paths `["manual"]`, method `manual:user_decision`, a `manual` rationale object) is read. Any other unknown status is still skipped, but now counted per value and logged once per load (a later dataset version cannot vanish silently).
@@ -112,6 +117,7 @@ All notable changes to LexLink are documented here in both English and Korean.
 - Review of 2a39f84 and eb0f695: the name rows never pick a version (a renamed law has gaps, and a name used for two stretches hides the gap between them: 시설물의 안전 및 유지관리에 관한 특별법 시행령 on 2018-06-01 got the table from before its 전부개정). Statements name the law under its name on D ("수질 및 수생태계 보전에 관한 법률(현재 물환경보전법)") and say when the version is a staged MST ("단계 시행 MST(시행일 20180118·20190314)의 20180118 본문": law_as_of's rule picks the listed (MST, 시행일), also when a later date of that MST changes the text; when the chosen one is a later date of a staged MST and a version announced after it was already in force, `announced_later_in_force` names it and a warning says the chosen text may be a stale staged one). When a name's 법령ID starts after D, an older 법령ID of the same name is followed as law_as_of does (`same_name_predecessor`; its rows are taken from the name search page when they are there, else one search). `article_penalties(as_of)` runs under a hard logical-request cap of 5 (`CALL_BUDGET`); its `upstream_calls` then counts logical requests. A deleted 별표 (title "삭제 <date>") is `annex.deleted: true`, not "no text"; titles have HTML entities resolved; a 별표 without a number is "별표"; tables of one 별표 with other columns or units give a warning (`table.columns` is the first table's).
 - Table reading for as_of reads only (annex_as_of, article_penalties with as_of): heavy/mixed box lines are mapped one-for-one to light ones (`normalize_box`; `source_lines`/`header_lines` stay the published lines), a column titled "해당 법조문" counts as the 근거 column, and a table continued from the previous page that starts with a 하위 행 ("1)") reads the next "2)" as its sibling. The current-text path (no `as_of`) does not use them, so its answers stay as they were.
 - Review M1/M1b (table reading, every path): a table whose amounts cannot be placed with certainty is not read (link + "확인 필요"): a row and one of its 하위 행 both carry amounts, only some 하위 행 do (a deleted 하위 행, or one under a 하위 행 that has the amount, is fine), or an amount cell holds an "N)" list that does not run from 1) (도로교통법 시행령 별표 6: the "1) 승합 2) 승용 3) 이륜" list shared by every 목 sits on the lines of the first 목s, so 4의2 나. gave only "3) 이륜자동차등: 5만원"). A line that adds a number to a whole amount ("100", "1,000", "200만원") or another "법 제…" to a whole citation is not read either ("100150"; a wrapped "1,0" + "00" is still joined). Labels such as "1의2." are row labels. Nesting is judged by label style ("가." under a numbered row is above "1)", then "가)", "(1)": 식품위생법 시행령 별표 2 of 2015 reads, "2." › "가." with an amount › "1)" with amounts does not); an unspaced "1)승합" list counts as a list; only "삭제" alone or "삭제 <date>" is a deleted 하위 행. Over 50 swept 과태료 별표, no current-path reading changes.
+
 #### `law_constitutional_check`: candidates titled for another law (issue #110) and attribution follow-ups (issue #115)
 - #110, false clean: only phrase-search rows whose 사건명 names the queried law were read. 2024헌바22 (2026-03-26) is titled "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원" but its 주문 1항 is 헌법불합치 for 집회 및 시위에 관한 법률 제22조 제2항, so `law_constitutional_check(집회 및 시위에 관한 법률, 22)` was `no_adverse_decision_in_searched_set`. The other rows of the quoted-phrase list (사건명 with no law or another law) are now a third candidate tier, read after the two existing tiers within `max_scan` and kept only when their 주문 or 심판대상조문 names the article. Any unread candidate of any tier makes the result `incomplete_search`; the statement gives "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건".
 - The list rows carry no 주문, snippet or 심판대상조문 (keys: id, 사건명, 사건번호, 종국일자, 링크, 일련번호), so the only free signals are used: 사건번호 types 헌사 (가처분 등 신청), 헌나 (탄핵), 헌다 (정당해산), 헌라 (권한쟁의) never hold a statute 위헌 and are left out (`searched_scope.excluded_non_statute_cases`); inside the new tier the 사건명 sets the order (same article number, e.g. an old law name "공직선거및선거부정방지법 제93조" → statute-review titles with "등" or no provision → one provision of another law → anything else such as 기소유예처분취소).
@@ -1169,12 +1175,17 @@ All notable changes to LexLink are documented here in both English and Korean.
     - 형법 제307조·제250조·제347조는 8에서 incomplete 그대로이고, 비중 낮은 행은 각각 7건·2건·4건이다.
     - 후보를 모두 읽으면 군형법 제92조의6과 형법 제307·250·347조 모두 no_adverse다.
   - 코퍼스 결과는 그대로다: 151건이 바뀌었고 모두 other_provision으로 바뀌었으며, adverse에서 바뀐 것은 0건이다.
+- 2차 리뷰 후속(73bf200):
+  - 결정요지의 주장·인용은 판단이 아니다. "침해한다고 / 침해한다는 / 침해한다거나"(2003헌마601), "침해하여 위헌이라고 볼 수 없다", 인용된 이전 "위헌결정"은 adverse 문구로 보지 않는다.
+  - 결정요지의 다수의견 부분은 반대·별개·보충·소수 의견 표제나 "재판관 …의 위헌의견"(2016헌바361)에서만 끝난다. "재판관 N인의 합헌의견", "법정의견"(2021헌바329), "반대의견이 지적하는" 같은 언급에서는 끝나지 않는다.
+  - 비교 규칙은 다른 조문이 질문의 주어일 때만 쓴다. "형법 제311조가 갑법 제5조와 비교하여 …"는 그대로 제311조에 대한 질문이다.
+  - `not_scanned_by_title.no_review_title_etc`(추가)는 위헌심사 표시 없이 "등"으로 끝나는 3순위 행의 수다. 이 행은 비중 낮음이 아니고 결과 판정에 넣는다.
+  - "(그중 다른 조항 위헌·헌법불합치·한정위헌 M건)"은 M이 1 이상일 때만 쓴다.
 - `citation_verdicts`(실호출 18개: 공개 조문 11개, 민법 제839조의2, adverse 대조): 바뀐 것은 2건이다.
   - 형법 제311조는 `constitutional_needs_review`에서 `constitutional_incomplete`로 바뀌었고, 판정은 `ambiguous` 그대로다.
   - 민법 제839조의2는 `ambiguous`(`constitutional_needs_review`)에서 `verified`가 됐다.
   - adverse 판정과 사유는 모두 같다.
   - 재생 픽스처에서 민법 제839조의2 제3항 "3년"은 판정 `mismatch` 그대로이고 `constitutional_needs_review`만 빠졌다.
-
 
 #### 판례 변경 데이터셋 v0.2: `manual` 상태, 확인 필요 등급, 근거 필드, 차단 목록(이슈 #132)
 - `LEXLINK_OVERRULE_GRAPH`(#98)가 그래프 v0.2(legal-db ae7a799, edges.jsonl sha256 e3888690…, 1,088줄)를 읽음: 1,088줄 로드, 건너뜀 0(v0.1 코드는 1,085줄, `manual` 3줄을 조용히 건너뜀). `manual` 상태(paths `["manual"]`, method `manual:user_decision`, 근거 객체 `manual`)를 읽음. 그 밖의 모르는 상태는 여전히 건너뛰지만 값별로 세고 로드마다 한 번 경고함(이후 버전의 새 상태가 조용히 사라지지 않음).
@@ -1230,6 +1241,7 @@ All notable changes to LexLink are documented here in both English and Korean.
 - 2a39f84·eb0f695 검증: 법령명 검색 행으로는 판을 고르지 않는다(이름이 바뀐 법령은 중간이 비고, 한 이름이 두 구간에 쓰이면 그 사이를 볼 수 없음: 시설물의 안전 및 유지관리에 관한 특별법 시행령 2018-06-01이 전부개정 전 별표를 냈음). statement는 기준일의 법령명으로 쓰고("수질 및 수생태계 보전에 관한 법률(현재 물환경보전법)"), 단계 시행 MST면 밝힌다("단계 시행 MST(시행일 20180118·20190314)의 20180118 본문": law_as_of 규칙은 나열된 (MST, 시행일)을 고르며 그 MST의 뒤 시행일에 문구가 바뀌어도 같다. 고른 판이 단계 시행 MST의 뒤 시행일이고 그보다 나중에 공포된 판이 이미 시행 중이었으면 `announced_later_in_force`와 경고로 낡은 단계 시행본일 수 있다고 알린다). 그 법령ID의 첫 판이 기준일 뒤면 law_as_of처럼 같은 이름의 이전 법령ID를 따라간다(`same_name_predecessor`, 법령명 검색 쪽에 그 행이 있으면 추가 호출 없음, 없으면 검색 1회). `article_penalties(as_of)`는 논리 요청 상한 5(`CALL_BUDGET`) 안에서 돌며 이때 `upstream_calls`는 논리 요청 수다. 삭제된 별표(제목 "삭제 <날짜>")는 텍스트 없음이 아니라 `annex.deleted: true`, 제목의 HTML 엔티티는 풀고, 번호 없는 별표는 "별표"로 쓰며, 한 별표의 표마다 열·단위가 다르면 경고한다(`table.columns`는 첫 표 값).
 - 기준일 조회(annex_as_of, as_of를 준 article_penalties)에서만: 굵은 선·섞인 선을 가는 선으로 한 글자씩 바꿔 읽고(`normalize_box`; `source_lines`·`header_lines`는 원문 줄 그대로), "해당 법조문" 열도 근거 열로 보며, 앞 쪽에서 이어진 표가 하위 행("1)")으로 시작하면 다음 "2)"를 그 하위 행이 아닌 같은 단계 행으로 읽는다. 현행 경로(`as_of` 없음)는 이를 쓰지 않아 응답이 바뀌지 않는다.
 - 리뷰 M1/M1b(모든 경로의 표 읽기): 금액을 확실하게 놓을 수 없는 표는 읽지 않는다(링크와 "확인 필요"). 행과 그 하위 행이 둘 다 금액을 가지거나, 하위 행 일부만 금액을 가지거나(삭제된 하위 행, 금액이 있는 하위 행 아래의 하위 행은 예외), 한 금액 칸의 "N)" 목록이 1)부터 이어지지 않을 때다(도로교통법 시행령 별표 6: 목 전체에 공통인 "1) 승합 2) 승용 3) 이륜" 목록이 앞 목들의 줄에 걸쳐 있어 4의2의 나.가 "3) 이륜자동차등: 5만원"만 냈음). 이미 완결된 금액("100", "1,000", "200만원")에 숫자로 시작하는 줄이 붙거나 완결된 근거("법 제90조")에 다른 "법 제…"가 붙어도 읽지 않는다("100150"; 줄바꿈된 "1,0"+"00"은 그대로 잇는다). "1의2." 같은 번호도 행 번호로 읽는다. 단계는 번호 모양으로 정한다(번호 행 아래 "가."가 "1)"보다 위, 그다음 "가)", "(1)": 식품위생법 시행령 별표 2(2015)는 읽고, "2." › 금액 있는 "가." › 금액 있는 "1)"은 읽지 않음). 띄어 쓰지 않은 "1)승합" 목록도 목록으로 보고, "삭제"만 있거나 "삭제 <날짜>"인 하위 행만 삭제된 행으로 본다. 과태료 별표 50개 sweep에서 기준일 없는 경로의 읽기는 하나도 바뀌지 않았다.
+
 #### `law_constitutional_check`: 다른 법령 사건명의 후보(이슈 #110), 귀속 규칙 후속(이슈 #115)
 - #110, false clean: 구문 검색 행 중 사건명에 질의 법령이 있는 행만 읽었음. 2024헌바22(2026-03-26)는 사건명이 "감염병의 예방 및 관리에 관한 법률 제49조 제1항 제2호 등 위헌소원"이지만 주문 1항이 집회 및 시위에 관한 법률 제22조 제2항 헌법불합치여서 `law_constitutional_check(집회 및 시위에 관한 법률, 22)`가 `no_adverse_decision_in_searched_set`이었음. 이제 따옴표 구문 목록의 나머지 행(사건명에 법령명이 없거나 다른 법령만 있는 행)을 세 번째 후보 단계로 두고, 기존 두 단계 다음에 `max_scan` 안에서 읽으며, 주문이나 심판대상조문에 조문이 있을 때만 남김. 어느 단계든 읽지 못한 후보가 있으면 `incomplete_search`이고, statement에 "후보 N건 중 읽은 결정 M건, 읽지 못한 후보 K건"을 씀.
 - 목록 행에는 주문·요약·심판대상조문이 없음(키: id, 사건명, 사건번호, 종국일자, 링크, 일련번호). 호출 없이 쓸 수 있는 신호만 씀: 사건번호가 헌사(가처분 등 신청)·헌나(탄핵)·헌다(정당해산)·헌라(권한쟁의)인 행은 법률 위헌 판단이 없으므로 빼고(`searched_scope.excluded_non_statute_cases`), 새 단계 안에서는 사건명으로 순서를 정함(같은 조문 번호, 예: 옛 법령명 "공직선거및선거부정방지법 제93조" → "등"이 있거나 조문이 없는 위헌소원·위헌확인 → 다른 법령 조문 하나 → 기소유예처분취소 같은 그 밖의 사건).
