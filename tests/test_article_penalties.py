@@ -759,14 +759,15 @@ BARE_LAW_BASIS = """┌─────────────────┬─
 
 
 def test_n1_sub_row_basis_written_as_a_bare_law_word_then_the_citation():
-    res = ap.fine_rows_for(unit(BARE_LAW_BASIS), 20, 0)
+    one = BARE_LAW_BASIS.replace("│                                  │법 제40조제3항│    │    │              │\n", "")
+    res = ap.fine_rows_for(unit(one), 20, 0)
     (row,) = res["rows"]
     assert row["basis"] == "법 제40조제1항"                                 # not glued with the sub-rows' pieces
     assert [s.get("basis", "").replace(" ", "") for s in row["sub_rows"]] == ["법제40조제3항", "법제40조제4항"]
     assert not res["warnings"]
-    # the same citation twice in one basis means pieces were glued twice: flagged, never trusted
-    (row,) = ap.fine_rows_for(unit(BARE_LAW_BASIS), 21, 0)["rows"]
-    assert row.get("basis_check") is True
+    # a whole citation followed by another "법 제…" line in the same cell: two cells set one under the other, not one
+    # wrapped citation (#130 review M1b): the table is not read
+    assert ap.fine_rows_for(unit(BARE_LAW_BASIS), 21, 0)["parsed"] is False
 
 
 TIER_TEXT = ("제12조를 위반하여 상해를 입힌 경우에는 7년 이하의 징역에 처하고, 중상해를 입힌 경우에는 3년 이상 10년 이하의 징역에 처하며, "
