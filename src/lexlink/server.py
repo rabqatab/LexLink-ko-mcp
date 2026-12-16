@@ -7061,7 +7061,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Examples:
             >>> article_penalties(law_name="근로기준법", article=14)
-            >>> article_penalties(law_name="근로기준법", article="76의3")
+            >>> article_penalties(law_name="근로기준법", article="23조1항")
         """
         has_name = bool(law_name and str(law_name).strip())
         (law_id, _, _) = stringify_id(law_id, None, None)
@@ -7069,6 +7069,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             raise ValueError("One of 'law_name' or 'law_id' is required")
         if article is None or str(article).strip() == "":
             raise ValueError("'article' is required (e.g. 14 or '76의3')")
+        # #139: "제23조제1항" asks about one 항 (a `paragraph` parameter does not fit the tools/list size ceiling)
+        para_no = None
+        pm_ = re.fullmatch(r"(.*?\d+\s*조(?:\s*의\s*\d+)?)\s*제?\s*(\d+)\s*항", str(article).strip())
+        if pm_:
+            article, para_no = pm_.group(1), int(pm_.group(2))
+            if para_no < 1:
+                raise ValueError(f"Invalid paragraph number in {article!r}")
         num, branch = normalize_article(article, article_branch)
         sl_mode = str(source_lines or "direct").strip().lower()
         if sl_mode not in ("direct", "all", "none"):
@@ -7184,6 +7191,19 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # the clauses that punish/impose for the article itself first; parenthetical mentions (준용, 설명, 제외) apart
         penalties = [h for h in all_hits if h["reference_role"] == "direct"]
         indirect = [h for h in all_hits if h["reference_role"] != "direct"]
+        # #139: "제23조제1항": the direct clauses that name that 항 (or the whole article); the others apart
+        para_label = f"제{para_no}항" if para_no else ""
+        if not found.get("article_found", True):
+            warnings.append(f"article_not_found: 본문에서 {art_label}을(를) 찾지 못했습니다(없거나 번호가 다른 조문).")
+        if para_no and para_label not in found["paragraphs"]:
+            warnings.append(f"paragraph_not_found: 본문의 {art_label}에서 {para_label}을 찾지 못했습니다"
+                            + ("(조문이 본문에 없음)." if not found.get("article_found", True) else
+                               "(삭제됐거나 없는 항)." if found["paragraphs"] else "(번호 붙은 항이 없는 조문).")
+                            + " 조문 전체를 기준으로 답했습니다.")
+            para_no, para_label = None, ""
+        tgt = art_label + para_label
+        other_para = [h for h in penalties if para_no and not ap.covers_paragraph(h, (para_no, 0))]
+        penalties = [h for h in penalties if not any(h is o for o in other_para)]
         out: dict = {
             "status": "ok",
             "law": {"law_name": law_label, "law_id": info["law_id"], "mst": mst,
@@ -7214,6 +7234,12 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             out["indirect_penalties_total"] = len(indirect)
             if len(indirect) > INDIRECT_LIST_MAX:
                 warnings.append(f"indirect_penalties는 {INDIRECT_LIST_MAX}/{len(indirect)}건만 싣습니다.")
+        if para_no:
+            out["paragraph"] = para_label
+            if other_para:      # direct clauses for other 항 of the article (penalties holds the ones for this 항)
+                out["other_paragraph_penalties"] = other_para[:PENALTIES_LIST_MAX]
+        if found.get("uncovered_paragraphs"):
+            out["uncovered_paragraphs"] = found["uncovered_paragraphs"]
         conditions = found.get("prosecution_conditions") or []
         if conditions:      # 반의사불벌·친고·고발 필요 (#109): never mixed into the penalties
             out["prosecution_conditions"] = conditions[:CONDITIONS_MAX]
@@ -7346,7 +7372,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         split = f"직접 {_n('direct')}행, 준용 {_n('applied_mutatis_mutandis')}행" + (
                             f", 설명·제외 {_n('descriptor') + _n('exception')}행" if _n("descriptor") + _n("exception") else "")
                         schedule_note = (f" 시행령 {sources[0]['byeolpyo']} 과태료 부과기준에서 {len(rows)}개 행({split})을 찾았습니다."
-                                         + ("" if any(p["is_fine"] for p in penalties) or not rows else
+                                         + ("" if any(p["is_fine"] for p in penalties + other_para) or not rows else
                                             " 직접 가리키는 과태료 조항이 없어 괄호 안 언급(준용 등) 때문에 읽은 표입니다.")
                                          if sources and all(s["parsed"] for s in sources) else
                                          " 시행령 별표 표는 확실하게 읽지 못해 링크만 제공합니다(확인 필요)." if sources else
@@ -7437,27 +7463,77 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 kinds = ap.tier_summary(p["tiers"]) if p.get("tiered") else "·".join(
                     k["kind"] + (f" {k['max_text']}" if k["max_text"] else "") + (f" {k['min_text']}" if k.get("min_text") and not k["max_text"] else "")
                     for k in p["penalty_kinds"])
-                out_.append(f"{where}({kinds})")
+                scope = ap.scope_text(p["article_scope"]) + " 위반; " if p.get("article_scope") else ""   # #139
+                out_.append(f"{where}({scope}{kinds})")
             return ", ".join(out_) + (f" 외 {len(ps) - 4}건" if len(ps) > 4 else "")
 
         sure = [p for p in penalties if not p.get("role_confidence")]
         unsure = [p for p in penalties if p.get("role_confidence")]
         unsure_note = (f" (대상자·물건을 가리키는 언급일 수 있는 조항 {len(unsure)}건: {_brief(unsure)}.)" if unsure and sure else "")
+        # #139: the 항 no direct clause names, and the scope of the search in a neutral sentence of its own
+        if para_no and n_found_rows:
+            schedule_note += " 별표 행은 항으로 거르지 않았습니다(조문 전체 기준)."
+        unc = found.get("uncovered_paragraphs") or []
+        unc_note = f" 직접 가리키는 벌칙·과태료 조항이 없는 항: {'·'.join(unc)}(uncovered_paragraphs)." if unc else ""
+        # clauses of the 벌칙 provisions naming the article (that 항) whose sanction was not read (#139): only said when
+        # nothing direct was found
+        mentions = [] if penalties else [m for m in found.get("mentions") or []
+                                         if ap.mention_covers(m, (para_no, 0) if para_no else None)]
+        mention_note = ""
+        if mentions:
+            out["other_mentions"] = [{k: v for k, v in m.items() if k != "labels"} for m in mentions[:10]]
+            mention_note = (f" 형벌·과태료로 읽지 않은 언급 {len(mentions)}건(other_mentions): "
+                            + ", ".join(f"{m['clause']}({m['article_title']}" + ("; 조문 번호 표기만 확인" if m.get("text_match") else "")
+                                        + ")" for m in mentions[:3])
+                            + (f" 외 {len(mentions) - 3}건" if len(mentions) > 3 else "")
+                            + ". 가중·공무원 의제·부과 절차, 다른 법 조문의 같은 번호이거나 이 도구가 읽지 못한 제재일 수 있으니 원문을 확인하세요.")
+        # #139 review M4: the article queried is itself one of the 벌칙 provisions (관세법 제277조, 철도안전법 제79조)
+        self_note = (f" {_topic(art_label)} 그 자체가 벌칙·과태료 조항입니다(형량·금액은 이 조문 본문을 보세요)."
+                     if found.get("self_penal") or own_penal else "")
+        if other_para and penalties:
+            unc_note = f" 이 조문의 다른 항만 가리키는 조항 {len(other_para)}건은 other_paragraph_penalties에 있습니다." + unc_note
+        scope_note = (" 확인 범위는 이 법의 벌칙·과태료 조항입니다. 다른 법률의 벌칙, 다른 조문의 준용, "
+                      "별표(과태료 조항이 걸릴 때 읽는 시행령 과태료 별표 외), 형법 총칙·일반 규정은 따로 확인해야 합니다.")
+        josa = ("을" if (ord(tgt[-1]) - 0xAC00) % 28 else "를") if "가" <= tgt[-1] <= "힣" else (
+            "을" if tgt[-1] in "013678" else "를")
         if sure:
-            statement = (f"{law_label} {art_label} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(sure)}건이 이 조문을 직접 가리킵니다: "
-                         + _brief(sure) + "." + unsure_note + schedule_note + tail_ind + tail_cond)
+            statement = (f"{law_label} {tgt} 위반과 관련해 같은 법 벌칙·과태료 조항 {len(sure)}건이 이 조문을 직접 가리킵니다: "
+                         + _brief(sure) + "." + unsure_note + self_note + unc_note + schedule_note + tail_ind + tail_cond)
         elif unsure:
-            statement = (f"{law_label}의 벌칙·과태료 조항 중 {art_label}{'을' if branch and str(branch)[-1] in '013678' else '를'} 가리키는 언급이 {len(unsure)}건 있으나 "
-                         f"모두 대상자·물건을 가리키는 언급일 수 있어 직접 위반 조항인지 확인이 필요합니다: {_brief(unsure)}." + schedule_note + tail_ind
-                         + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 봅니다.")
+            statement = (f"{law_label}의 벌칙·과태료 조항 중 {tgt}{josa} 가리키는 언급이 {len(unsure)}건 있으나 "
+                         f"모두 대상자·물건을 가리키는 언급일 수 있어 직접 위반 조항인지 확인이 필요합니다: {_brief(unsure)}." + self_note + unc_note
+                         + schedule_note + tail_ind + tail_cond + scope_note)
+        elif other_para:
+            # "제23조제1항을 직접 가리키는 벌칙·과태료 조항은 없습니다(제107조제1항은 제23조제2항만 가리킵니다)."
+            only = "만, ".join(_topic(h["article"] + (h["paragraph"] or "") + (h["item"] or "")) + " "
+                               + ap.scope_text(h["article_scope"]) for h in other_para[:4])
+            statement = (f"{law_label} {tgt}{josa} 직접 가리키는 벌칙·과태료 조항"
+                         + ("을 찾지 못했습니다(" if mentions else "은 없습니다(") + f"{only}만 가리킵니다"
+                         + (f"; 외 {len(other_para) - 4}건" if len(other_para) > 4 else "") + "; other_paragraph_penalties)."
+                         + "".join(f" {_topic(h['article'] + (h['paragraph'] or '') + (h['item'] or ''))} 괄호 안(준용 등)에서 {tgt}{josa} 언급합니다."
+                                   for h in other_para[:4] if ap.mentions_paragraph(h, (para_no, 0)))
+                         + self_note + mention_note + unc_note + schedule_note + tail_ind + tail_cond + scope_note)
+            warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
         else:
-            josa = "을" if branch and str(branch)[-1] in "013678" else "를"
             own_note = (f" {_topic(art_label)} 그 자체가 벌칙 조항입니다({', '.join(own_penal[:3])}"
                         + (f" 외 {len(own_penal) - 3}건" if len(own_penal) > 3 else "") + "): 형량은 이 조문 본문을 보세요."
                         if own_penal else "")
-            statement = (f"{law_label}의 벌칙·과태료 조항에서 {art_label}{josa} 직접 가리키는 조항을 찾지 못했습니다"
-                         "(\"벌칙 없음\"이 아닙니다)." + own_note + schedule_note + tail_ind + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
-                         "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
+            span = found.get("scanned_span") or ""
+            subj = f"이 법{'의 다른' if own_penal or found.get('self_penal') else ''} 벌칙·과태료 조항" + (f"({span})" if span else "")
+            if not span:
+                lead = f"이 법에서 벌칙·과태료 조항을 찾지 못해 {tgt}{josa} 가리키는 조항이 없습니다."
+            elif mentions:      # named by a clause whose sanction was not read: never "가리키지 않습니다" nor "없습니다"
+                lead = f"직접 0건: {subj}에서 {tgt}{josa} 직접 가리키는 형벌·과태료 조항을 찾지 못했습니다."
+            elif indirect or any(c.get("names_article") and c["article"] != art_label for c in conditions):
+                # mentioned only inside parentheses (준용·설명·제외) or by a 처벌 조건 clause: never "가리키지 않습니다"
+                lead = f"직접 0건: {subj} 중 {tgt}{josa} 직접 가리키며 형벌·과태료를 정한 조항은 없습니다."
+            else:
+                lead = f"{subj}은 {tgt}{josa} 가리키지 않습니다."
+            statement = lead + (own_note or self_note) + mention_note + schedule_note + tail_ind + tail_cond + scope_note
+            if not found.get("article_found", True) and not all_hits:
+                # #139 review S4: no such article in the body (999, 23의1): never a confident "가리키지 않습니다"
+                statement = (f"{law_label}에서 {art_label}{josa} 찾지 못했습니다(이 본문에 없는 조문 번호). 조문 번호를 확인하세요."
+                             + mention_note + scope_note)
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
         if d:      # #124: the date and the versions read come first
             def _vtxt(label: str, f: dict) -> str:
