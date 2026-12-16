@@ -697,17 +697,6 @@ _EXC_MARK_RE = re.compile(r"그러하지\s*아니하다|예외로\s*한다|제�
 # own trigger, not a narrowing (#122); any other 경우에만 stays a scope mark
 _OWN_ONLY_RE = re.compile(r"(?:고소|고발|고발을\s*요청|청구)[^.,]{0,20}(?:있는|하는|한)\s*(?P<only>경우에만)\s*"
                           r"공소를\s*제기할\s*수\s*있다")
-# the clause an exception mark closes ("…, 상습범은 그러하지 아니하다", "(상습범은 제외한다)"): text since the last . ( , or 다만
-_EXC_CLAUSE_START_RE = re.compile(r"[.(,，]|다만")
-# the only exception taken as unrelated, read on the unmasked text: 「형사소송법」 provisions + 은/는 (with no other mark or
-# connective before the end) or + 을/를 [이를], closed by "적용하지 아니한다" ("「형사소송법」 제230조제1항은 적용하지
-# 아니한다", "… 제230조제1항은 「아동복지법」 제3조의 아동인 경우에는 적용하지 아니한다"). 그러하지 아니하다, 제외한다,
-# 예외로 한다 always narrow, and so does any other law ("「형법」 제260조제3항은 적용하지 아니한다") (#122 review)
-_CPA_PROV = r"제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호)?"
-_EXC_UNRELATED_RE = re.compile(
-    r"\s*「형사소송법」\s*" + _CPA_PROV + r"(?:\s*(?:,|및|ㆍ|와|과)\s*(?:" + _CPA_PROV + r"|제\d+항))*\s*"
-    r"(?:[은는]\s(?:(?!그러하지|예외로|제외|적용하지|하며|하고|하나|하되|이고|이며)[^.,])*|[을를]\s*(?:이를\s*)?)"
-    r"적용하지\s*아니한다$")
 
 
 def _item_scoped(masked: str) -> bool:
@@ -716,17 +705,6 @@ def _item_scoped(masked: str) -> bool:
     return any(m.start() not in own for m in _ITEM_SCOPE_RE.finditer(masked))
 
 
-def _scope_exception(text: str) -> bool:
-    """Does an exception mark in the (unmasked) condition text possibly narrow who or what it covers? Yes, unless
-    the clause only switches off a 형사소송법 provision (_EXC_UNRELATED_RE); "…에 해당하는 경우에는 그러하지 아니하다",
-    "(상습범은 제외한다)", "「형법」 제260조제1항은 예외로 한다" all may (#122)."""
-    text = _AMEND_TAG_RE.sub(" ", text)
-    for m in _EXC_MARK_RE.finditer(text):
-        before = text[:m.start()]
-        cuts = [c.end() for c in _EXC_CLAUSE_START_RE.finditer(before)]
-        if not _EXC_UNRELATED_RE.match(before[cuts[-1] if cuts else 0:] + m.group(0)):
-            return True
-    return False
 _REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
 _ANY_RE = re.compile(r"")
@@ -1385,7 +1363,7 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 # (가정폭력처벌법 제16조 for 제40조) (#112 review)
                 entry = None
             if (entry is not None and not exc_refs and entry.get("applies") is not False
-                    and (_EXC_MARK_RE.search(m_e) or _scope_exception(cond))):
+                    and (_EXC_MARK_RE.search(m_e) or _EXC_MARK_RE.search(m_c))):
                 # "…공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다": an exception the parser cannot tie
                 # to a reference, so the condition may not hold for every offender (#112 review). A mark in the
                 # condition text itself is not in a 단서: the reason says so (#122)

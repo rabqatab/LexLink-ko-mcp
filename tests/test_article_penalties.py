@@ -2016,14 +2016,17 @@ def test_unreferenced_exception_in_a_condition_makes_a_candidate(para):
     "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항을 적용하지 아니한다.",
     "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제232조제1항 및 제3항은 적용하지 아니한다.",
     "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 상습범에 대하여는 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제327조는 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 상습범인 경우 이 항과 함께 적용하지 아니한다.",
 ])
-def test_unrelated_exception_in_the_condition_text_stays_asserted(para):
-    # #122: an exception about another law's procedure, naming no offence or offender, does not narrow the condition
+def test_criminal_procedure_exception_in_the_condition_text_is_a_candidate(para):
+    # #122 review: no exemption for 「형사소송법」 provisions either ("제327조는 적용하지 아니한다" would undo the
+    # condition); every exception mark in the condition text demotes, as on main
     body = law_body(extra_articles=[_art(97, "벌칙", paras=[
         {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
         {"항번호": "②", "항내용": para}])])
     (c,) = _conds(body, 39)
-    assert c["assertion"] == "asserted", c.get("candidate_reasons")
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
 
 
 @pytest.mark.parametrize("para", [
