@@ -248,13 +248,90 @@ def golden_outputs(call) -> dict:
     return out
 
 
-def test_non_slim_paging_is_byte_identical_to_main(call):
+@pytest.mark.parametrize("limit", ["off", None])
+def test_non_slim_paging_is_byte_identical_to_main(call, monkeypatch, limit):
     """Every key but `statement` is byte-identical to main. The statement changes only on TOC
     pages that have a next page: "목차만(조문 N개 중 a~b번째, 다음 offset=…)" instead of
-    "조문 본문 … 중 일부 쪽" (#84 review)."""
+    "조문 본문 … 중 일부 쪽" (#84 review). #119: with the size limit on (default 22K), the TOC pages
+    of sections="brief" without max_chars (toc/None/*) are over it on main and are re-paged; with
+    the limit off they are identical too."""
+    if limit:
+        monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", limit)
     expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
     got = golden_outputs(call)
+    if limit is None:
+        refit = [k for k in got if k.startswith("toc/None/")]
+        assert refit and all(got[k] != expected.get(k) for k in refit if not k.endswith("#statement"))
+        got = {k: v for k, v in got.items() if not k.startswith("toc/None/")}
+        expected = {k: v for k, v in expected.items() if not k.startswith("toc/None/")}
     assert list(got) == list(expected)
     changed = [k for k in got if got[k] != expected[k]]
     assert [k for k in changed if not k.endswith("#statement")] == []
     assert all(k.startswith(("toc/", "law_service/brief", "eflaw_service/brief")) for k in changed)
+
+
+# ---------------------------------------------------------------- #119: the TOC view within 22K
+
+def _toc_walk(call, tool, **kw) -> list:
+    """The default call, then sections="brief" with each next_offset (what size_note names)."""
+    pages = [call(tool, mst="1", **kw)]
+    while pages[-1].get("next_offset") is not None:
+        assert len(pages) < 50
+        pages.append(call(tool, mst="1", sections="brief", offset=pages[-1]["next_offset"], **kw))
+    return pages
+
+
+@pytest.mark.parametrize("tool", ["law_service", "eflaw_service"])
+@pytest.mark.parametrize("n", [650, 1300, 3000])
+def test_default_toc_view_stays_within_the_limit_and_announces_the_cut(call, tool, n):
+    from lexlink.search_budget import text_len
+    raw = toc_law(n)
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = raw
+    kw = {"ef_yd": "20200101"} if tool == "eflaw_service" else {}
+    pages = _toc_walk(call, tool, **kw)
+    expected = [sizing.toc_entry(u) for u in json.loads(raw)["법령"]["조문"]["조문단위"]]
+    assert [e for p in pages for e in p["lexlink_toc"]] == expected       # every entry exactly once
+    assert all(text_len(p) <= 22_000 for p in pages)
+    first = pages[0]
+    assert len(pages) > 1 and list(first)[:2] == ["statement", "size_note"]
+    nxt = first["next_offset"]
+    assert f'다음 쪽: sections="brief", offset={nxt}.' in first["size_note"]
+    assert "jo" in first["size_note"] and 'sections="full"과 offset/max_chars' in first["size_note"]
+    assert f'이어 받기 sections="brief", offset={nxt}.' in first["notice"]
+    assert f'다음 sections="brief", offset={nxt};' in first["statement"]
+    assert any(d["field"] == "lexlink_toc" for d in first["truncated_detail"])
+
+
+def test_fitted_toc_page_is_the_largest_that_fits(call):
+    from lexlink.search_budget import text_len
+    StubClient.payload["law"] = toc_law(1300)
+    first = call("law_service", mst="1")
+    assert 21_000 < text_len(first) <= 22_000
+
+
+@pytest.mark.parametrize("n", [450, 600])   # TOC view (body over 20K), answer under 22K
+def test_toc_answers_within_the_limit_are_unchanged(call, monkeypatch, n):
+    StubClient.payload["law"] = toc_law(n)
+    on = json.dumps(call("law_service", mst="1"), ensure_ascii=False)
+    get_cache().invalidate()
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+    off = json.dumps(call("law_service", mst="1"), ensure_ascii=False)
+    assert on == off and "size_note" not in json.loads(on)
+
+
+@pytest.mark.parametrize("max_chars", [5000, 20000, 24000])
+def test_explicit_max_chars_is_not_refitted(call, monkeypatch, max_chars):
+    StubClient.payload["law"] = toc_law(1300)
+    on = call("law_service", mst="1", sections="brief", max_chars=max_chars)
+    get_cache().invalidate()
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+    off = call("law_service", mst="1", sections="brief", max_chars=max_chars)
+    assert on == off and "size_note" not in on
+
+
+def test_limit_off_keeps_the_old_toc_page(call, monkeypatch):
+    from lexlink.search_budget import text_len
+    StubClient.payload["law"] = toc_law(1300)
+    monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
+    first = call("law_service", mst="1")
+    assert "size_note" not in first and text_len(first) > 22_000
