@@ -502,6 +502,10 @@ def _part_description(text: str, start: int, end: int, me: tuple[int, int],
     item = 0
     for b in _ITEM_START_RE.finditer(masked, 0, head.start()):
         item = b.end()
+    # "청구인 갑의 …법 제48조 중 …": the provision starts after the 청구인 / 심판청구 lead (2021헌마1192)
+    leads = list(re.finditer(r"(?:청구인|심판청구)[^‘’“”§]*?의\s+", masked[item:head.start()]))
+    if leads:
+        item += leads[-1].end()
     return _clean(text[item:close.end()])[:300], close.end()
 
 
@@ -784,10 +788,22 @@ def decision_record(row: dict, fields: dict, article: int, branch: int, law_name
 # unambiguous: every question "…에 위반되는지 / 침해하는지 여부" is marked (소극), none (적극) or another mark, and
 # the majority part of 결정요지 (before the first "재판관 …" opinion) has no 위헌·헌법불합치 wording.
 _HOLDING_MARK_RE = re.compile(r"여부\s*[\(（]\s*([^)）]{1,12}?)\s*[\)）]")
-_HOLDING_MERITS_RE = re.compile(r"(?:위반|위배|침해|합치|반|어긋나)(?:되|하)는지|과잉형벌에\s*해당하는지|헌법에\s*위반")
+# a question asked in the negative form only ("…에 위반되는지 / 침해하는지 여부"): (소극) then means "no violation"
+_HOLDING_MERITS_RE = re.compile(r"(?:위반|위배|반|어긋나)(?:되|하)는지|침해(?:하|되)는지|과잉형벌에\s*해당하는지")
+# review follow-up: a question asked in the positive form ("헌법에 합치되는지 여부(소극)" is 헌법불합치, 2002헌바104) or
+# negated ("위반되지 않는지") flips the polarity of (소극): never read as 합헌
+_HOLDING_POSITIVE_RE = re.compile(
+    r"합치(?:되|하)는지|부합(?:되|하)는지|정당화|합헌인지|정당한지|허용되는지|타당한지|적합한지"
+    r"|(?:위반|위배|반|어긋나|침해)(?:되|하)지\s*(?:않|아니)")
+# a mention as a point of comparison only ("갑법 제5조가 형법 제311조와 비교하여 평등원칙에 위반되는지")
+_HOLDING_COMPARE_RE = re.compile(r"[^,.]{0,12}?(?:와|과|에)\s*(?:비교하여|비교할\s*때|비하여|달리|견주어)")
 _HOLDING_ADVERSE_RE = re.compile(
-    r"헌법에\s*위반된다(?!고)|헌법에\s*위반됨|헌법에\s*합치되지\s*아니|헌법불합치|한정위헌|위헌(?:이다|임을|이므로|으로\s*결정)"
-    r"|위헌\s*결정을|효력을\s*상실")
+    r"헌법에\s*위반된다(?!고)|헌법에\s*(?:위반|위배)된다고\s*할\s*것이(?:다|므로)|헌법에\s*위반됨|헌법에\s*위배된다(?!고)|헌법에\s*위배됨|헌법에\s*합치(?:되|하)지\s*아니"
+    r"|헌법불합치|한정위헌|위헌(?:이다|임을|이므로|으로\s*(?:결정|선언))|위헌[^.。]{0,20}결정|효력을\s*상실"
+    r"|침해한다(?!고)|침해하므로|침해하여\s*(?:헌법|위헌)")
+# where the majority part of 결정요지 ends: an individual opinion ("재판관 갑, 을의 반대의견", "[반대의견]"), not
+# "재판관 전원의 일치된 의견으로" (the majority itself)
+_OPINION_START_RE = re.compile(r"재판관\s(?![^.]{0,10}전원)[^.]{0,80}?의\s*[가-힣\s‘’']{0,30}?의견|[\[【(]?\s*(?:반대|별개|보충)의견")
 
 
 def classify_holding(fields: dict, article: int, branch: int, law_name: str, case_number: Any) -> tuple[str, Optional[dict]]:
@@ -801,23 +817,32 @@ def classify_holding(fields: dict, article: int, branch: int, law_name: str, cas
     mark such as "(한정 소극)", a question on the article that is not about 위헌 such as 적법요건, another case type)."""
     held = _clean(fields.get("판시사항"))
     gist = _clean(fields.get("결정요지"))
-    majority = re.split(r"재판관\s", gist, maxsplit=1)[0]
+    cut = _OPINION_START_RE.search(gist)
+    majority = gist[:cut.start()] if cut else gist
     marks = list(_HOLDING_MARK_RE.finditer(held))
     labels = [re.sub(r"\s+", "", m.group(1)) for m in marks]
-    if any("적극" in x for x in labels) or _HOLDING_ADVERSE_RE.search(majority):
+    # any (적극) mark, also one not after "여부" ("…이 위헌인지(적극)")
+    if any("적극" in x for x in labels) or re.search(r"[\(（][^)）]{0,8}적극", held) or _HOLDING_ADVERSE_RE.search(majority):
         return "adverse", None
     if not marks or any(x != "소극" for x in labels):
         return "none", None
     named = names_article(held, law_name, article, branch)
     me = (article, branch)
-    refs, last = [], 0
+    refs, compared, last = [], 0, 0
     for m in marks:
+        question = held[last:m.start()]
+        if _HOLDING_POSITIVE_RE.search(question):
+            return "none", None     # polarity of (소극) flipped or unclear: never 합헌 (review follow-up)
         q_refs = [r for r in _ANY_ARTICLE_RE.finditer(held, last, m.start())
                   if (int(r.group(1)), int(r.group(2) or 0)) == me] if named else []
-        if q_refs and not _HOLDING_MERITS_RE.search(held[last:m.start()]):
+        own = [r for r in q_refs if not _HOLDING_COMPARE_RE.match(held, r.end())]
+        compared += len(q_refs) - len(own)
+        if own and not _HOLDING_MERITS_RE.search(question):
             return "none", None     # e.g. "…제311조에 대한 심판청구가 적법한지 여부(소극)": possibly 각하
-        refs += q_refs
+        refs += own
         last = m.end()
+    if compared and not refs:
+        return "none", None         # named only as a point of comparison: not this article's holding
     if not refs:
         # every holding is (소극) and none is on this article: no adverse holding at all, nothing on this article
         # (2016헌마54 for 민법 제839조의2: 공무원연금법 제46조의4 quotes it; 참조조문 lists it)
@@ -954,7 +979,9 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
     cands = [(r, 1) for r in tier1] + [(r, 2) for r in tier2] + [(r, 3) for r in tier3]
     # #138: a tier-3 row whose 사건명 has no statute-review mark (기소유예처분취소, 재판취소 등; rank 3) is low weight:
     # still read within max_scan, but unread or unusable it does not make the result incomplete_search
-    low = {id(r) for r, t in cands if t == 3 and _other_title_rank(r.get("사건명", ""), article, branch) == 3}
+    # a 사건명 ending in "등" ("…취소 등") may hide a statute review (2016헌마33: 헌법재판소법 제68조 제1항 한정위헌)
+    low = {id(r) for r, t in cands if t == 3 and _other_title_rank(r.get("사건명", ""), article, branch) == 3
+           and not re.search(r"(?<![가-힣])등\s*$", _clean(r.get("사건명")))}
     to_scan, rest = cands[:max_scan], cands[max_scan:]
 
     def unusable(r: dict, tier: int, reason: str) -> dict:
@@ -1011,6 +1038,8 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
                 continue
         elif tier >= 2 and target_names and not no_article and not side_names \
                 and not re.search(_article_rx(article, branch), order_text) \
+                and not re.search(r"내지|부터", order_text) and not _order_unparsed_tokens(order_text) \
+                and classify_order(order_text, article, branch, law_name)["review_reason"] != "adverse_unattributed" \
                 and _quoted_in_other_provision_only(target, article, branch):
             # #138: the 주문 names other articles, never this number, and 심판대상조문 names the article only inside the
             # text of another statute's provision (99헌바112: 새마을금고법 제20조 quotes 형법 제355조)
@@ -1121,8 +1150,10 @@ def read_summary(out: dict) -> str:
             + f", 이 조문에 대한 위헌·헌법불합치·한정위헌 {len(out['adverse_decisions'])}건.")
     other = counts.get("다른 조항 결정", 0)
     if other:
-        text += (f" 다른 조항 결정 {other}건은 주문이 다른 조항(이 조문을 '중 … 부분'으로 언급)을 판단한 것입니다"
-                 "(decided_provision).")
+        hit = sum(1 for d in recs if d["outcome"] == "other_provision"
+                  and set(str(d.get("decided_provision_outcome") or "").split("/")) & set(ADVERSE))
+        text += (f" 다른 조항 결정 {other}건(그중 다른 조항 위헌·헌법불합치·한정위헌 {hit}건)은 주문이 다른 조항(이 조문을 "
+                 "'중 … 부분'으로 언급)을 판단한 것이며 이 조문 자체에 대한 결정이 아닙니다(decided_provision).")
     held = sum(1 for d in recs if d.get("outcome_source") == "판시사항")
     if held:
         text += f" 주문이 제공되지 않아 판시사항으로 분류한 결정 {held}건(outcome_source)."

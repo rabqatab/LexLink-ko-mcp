@@ -33,6 +33,24 @@ All notable changes to LexLink are documented here in both English and Korean.
   - All 151 go to `other_provision`: 89 from review and 62 from a clean non-specific 합헌/각하.
   - None goes from adverse to anything else.
   - Most are 양벌규정 decisions ("제91조 중 '… 제87조 … 위반행위를 하면 … 벌금형' 부분"), where the underlying offence article is not decided.
+- `not_scanned` is kept complete on purpose (issue item 6). The LexAgent app (PR #314) counts unread candidates as `not_scanned.length + unscannable.length` when `incomplete_only_other_titles` is true. A shortened list would undercount it without an app change, so only the statement collapses the list into counts by title tier.
+- Review follow-ups (986853d review):
+  - 판시사항 polarity: a question asked in the positive or negated form is never read as 합헌. This covers "헌법에 합치되는지 / 부합하는지 / 정당화되는지 / 합헌인지 여부(소극)" (2002헌바104 is 헌법불합치) and "위반되지 않는지". Such a row becomes `unscannable` "주문 미제공".
+  - Only "…에 위반되는지 / 위배되는지 / 침해하는지 여부(소극)" (also 반하는지, 어긋나는지, 과잉형벌에 해당하는지) reads as 합헌 or 기각.
+  - A (적극) mark anywhere in 판시사항 (also not after "여부") is adverse.
+  - The 결정요지 guard also catches "헌법에 위배된다", "헌법에 합치하지 아니한다", "침해한다", "위헌…결정", "위헌으로 선언" and "…위반된다고 할 것이다". The majority part now ends only at an individual opinion ("재판관 갑, 을의 반대의견", "[반대의견]"); "재판관 전원의 일치된 의견으로" is the majority itself.
+  - A 판시사항 that names the article only as a point of comparison ("…와 비교하여", "…에 비하여", "…와 달리") is not this article's holding: "주문 미제공".
+  - The item-5 drop no longer applies when the 주문 has a range ("내지", "부터 … 까지"), an unattributed adverse 주문 or an unparsed 위헌 wording. Those rows take the main path.
+  - A rank-3 사건명 ending in "등" ("…취소 등") is not low weight. 2016헌마33, titled "…취소 등", holds 헌법재판소법 제68조 제1항 한정위헌.
+  - The statement says "다른 조항 결정 N건(그중 다른 조항 위헌·헌법불합치·한정위헌 M건)…이 조문 자체에 대한 결정이 아닙니다". `decided_provision` drops a leading "청구인 …의" (2021헌마1192).
+  - Re-checked live 2026-12-16, 58 articles at `max_scan` 8, main 65da8a8 vs this branch:
+    - adverse 28 → 28, with the same adverse decisions for every article.
+    - needs_review 4 → 1, incomplete 20 → 21, no_adverse 6 → 8.
+  - Effect of the "등" exception:
+    - 군형법 제92조의6 at `max_scan` 8 goes from incomplete to no_adverse; its 3 unread rows are 기소유예처분취소.
+    - 형법 제307조, 제250조 and 제347조 stay incomplete at 8, with 7, 2 and 4 low-weight rows.
+    - With every candidate read, 군형법 제92조의6 and 형법 제307·250·347조 are no_adverse.
+  - The corpus check is unchanged: 151 changes, all to other_provision, none from adverse.
 - `citation_verdicts` (live, 18 articles: the 11 public articles, 민법 제839조의2 and the adverse controls): 2 change.
   - 형법 제311조 goes from `constitutional_needs_review` to `constitutional_incomplete`; the verdict stays `ambiguous`.
   - 민법 제839조의2 goes from `ambiguous` (`constitutional_needs_review`) to `verified`.
@@ -1078,6 +1096,24 @@ All notable changes to LexLink are documented here in both English and Korean.
   - 바뀐 것은 151쌍이고, 모두 `other_provision`으로 바뀌었다. 검토에서 89쌍, 깨끗한 비특정 합헌·각하에서 62쌍이다.
   - adverse에서 다른 결과로 바뀐 것은 0쌍이다.
   - 대부분 양벌규정 결정이다("제91조 중 '… 제87조 … 위반행위를 하면 … 벌금형' 부분"). 이 경우 처벌 조문 자체는 판단 대상이 아니다.
+- `not_scanned`는 일부러 전체 목록으로 둔다(이슈 항목 6). LexAgent 앱(PR #314)은 `incomplete_only_other_titles`가 참일 때 `not_scanned.length + unscannable.length`로 읽지 못한 수를 센다. 목록을 줄이면 앱을 바꾸지 않는 한 이 수가 줄어든다. 그래서 statement에서만 사건명 단계별 건수로 줄여 쓴다.
+- 리뷰 후속(986853d 리뷰):
+  - 판시사항 극성: 긍정형이나 부정형으로 묻는 질문은 합헌으로 읽지 않는다. 대상은 "헌법에 합치되는지 / 부합하는지 / 정당화되는지 / 합헌인지 여부(소극)"(2002헌바104는 헌법불합치)와 "위반되지 않는지"다. 이런 행은 `unscannable` "주문 미제공"이 된다.
+  - "…에 위반되는지 / 위배되는지 / 침해하는지 여부(소극)"(반하는지, 어긋나는지, 과잉형벌에 해당하는지 포함)만 합헌이나 기각으로 읽는다.
+  - 판시사항 어디든 (적극)이 있으면 adverse다("여부" 뒤가 아니어도 같다).
+  - 결정요지 검사에 "헌법에 위배된다", "헌법에 합치하지 아니한다", "침해한다", "위헌…결정", "위헌으로 선언", "…위반된다고 할 것이다"를 더했다. 다수의견 부분은 개별 의견("재판관 갑, 을의 반대의견", "[반대의견]")에서만 끝난다. "재판관 전원의 일치된 의견으로"는 다수의견 그 자체다.
+  - 판시사항이 이 조문을 비교 대상으로만 언급하면("…와 비교하여", "…에 비하여", "…와 달리") 이 조문의 판단이 아니다. 이 경우 "주문 미제공"이다.
+  - 항목 5의 제외 규칙은 다음 경우에 쓰지 않고 main 경로대로 처리한다: 주문에 범위("내지", "부터 … 까지")가 있거나, 조문을 지목하지 않은 adverse 주문이 있거나, 해석하지 못한 위헌 문구가 있을 때.
+  - "등"으로 끝나는 3순위 사건명("…취소 등")은 비중 낮음에서 뺀다. 예: 2016헌마33("…취소 등")은 헌법재판소법 제68조 제1항 한정위헌이다.
+  - statement는 "다른 조항 결정 N건(그중 다른 조항 위헌·헌법불합치·한정위헌 M건)…이 조문 자체에 대한 결정이 아닙니다"라고 쓴다. `decided_provision`은 앞의 "청구인 …의"를 뺀다(2021헌마1192).
+  - 2026-12-16 실호출 재확인, 58개 조문 `max_scan` 8, main 65da8a8 대 이 브랜치:
+    - adverse는 28 → 28이고, 조문마다 adverse 결정이 같다.
+    - needs_review 4 → 1, incomplete 20 → 21, no_adverse 6 → 8이다.
+  - "등" 예외의 효과:
+    - 군형법 제92조의6은 `max_scan` 8에서 incomplete → no_adverse가 됐다. 읽지 못한 3건은 기소유예처분취소다.
+    - 형법 제307조·제250조·제347조는 8에서 incomplete 그대로이고, 비중 낮은 행은 각각 7건·2건·4건이다.
+    - 후보를 모두 읽으면 군형법 제92조의6과 형법 제307·250·347조 모두 no_adverse다.
+  - 코퍼스 결과는 그대로다: 151건이 바뀌었고 모두 other_provision으로 바뀌었으며, adverse에서 바뀐 것은 0건이다.
 - `citation_verdicts`(실호출 18개: 공개 조문 11개, 민법 제839조의2, adverse 대조): 바뀐 것은 2건이다.
   - 형법 제311조는 `constitutional_needs_review`에서 `constitutional_incomplete`로 바뀌었고, 판정은 `ambiguous` 그대로다.
   - 민법 제839조의2는 `ambiguous`(`constitutional_needs_review`)에서 `verified`가 됐다.

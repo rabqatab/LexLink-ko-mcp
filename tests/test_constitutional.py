@@ -1588,7 +1588,7 @@ def test_low_weight_candidates_never_make_it_incomplete_on_their_own():
     usable body, is listed (low_weight_unread) but not counted; one with such a mark still is."""
     t1 = {"헌재결정례일련번호": "1", "사건번호": "2099헌바1", "종국일자": "20990101", "사건명": "갑법 제7조 위헌소원"}
     low1 = {"헌재결정례일련번호": "2", "사건번호": "2099헌마2", "종국일자": "20980101", "사건명": "기소유예처분취소"}
-    low2 = {"헌재결정례일련번호": "3", "사건번호": "2099헌마3", "종국일자": "20970101", "사건명": "재판취소 등"}
+    low2 = {"헌재결정례일련번호": "3", "사건번호": "2099헌마3", "종국일자": "20970101", "사건명": "재판취소"}
     rev = {"헌재결정례일련번호": "4", "사건번호": "2099헌바4", "종국일자": "20960101", "사건명": "을법 제3조 등 위헌소원"}
     body1 = {"사건번호": "2099헌바1", "사건명": t1["사건명"], "전문": "【주　　문】갑법 제7조는 헌법에 위반되지 아니한다.【이　　유】"}
 
@@ -1610,6 +1610,10 @@ def test_low_weight_candidates_never_make_it_incomplete_on_their_own():
     assert out["decision_status"] == "incomplete_search" and sc["incomplete_only_other_titles"] is True
     assert sc["not_scanned_by_title"] == {"article_in_title": 0, "law_in_title": 0, "other_review_title": 1,
                                           "no_review_title": 1}
+    # a 사건명 ending in "등" may hide a statute review (2016헌마33 "…취소 등"): it counts
+    etc = dict(low2, 사건명="기소유예처분취소 등")
+    out = run([t1, etc], 1, {"1": body1})
+    assert out["decision_status"] == "incomplete_search" and out["searched_scope"]["low_weight_unread"] == []
     # an adverse low-weight row that is read is never hidden
     adverse = {"사건번호": "2099헌마2", "사건명": "기소유예처분취소",
                "전문": "【주　　문】1. 갑법 제7조는 헌법에 위반된다. 2. 기소유예처분을 취소한다.【이　　유】"}
@@ -1634,3 +1638,64 @@ def test_review_statement_also_says_unread_candidates_count(check):
     assert "읽지 않은 후보 1건(사건명에 이 조문 1건)" in st
     assert st.endswith("결과 판정에 넣는 후보 중 읽지 않았거나 쓸 수 없는 것이 있습니다. 결과는 읽은 결정에 한합니다(목록: "
                        "searched_scope.not_scanned·unscannable, max_scan을 늘려 더 읽을 수 있음).")
+
+
+# ---- #138 review follow-ups ----
+
+@pytest.mark.parametrize("held,gist,how", [
+    # S1: a question in the positive form flips (소극): "헌법에 합치되는지 여부(소극)" is 헌법불합치 (2002헌바104)
+    ("형법 제311조가 헌법에 합치되는지 여부(소극)", "", "none"),
+    ("형법 제311조가 과잉금지원칙에 부합하는지 여부(소극)", "", "none"),
+    ("형법 제311조가 과잉금지원칙에 위반되지 않는지 여부(소극)", "", "none"),
+    ("형법 제311조에 의한 제한이 헌법상 정당화되는지 여부(소극)", "", "none"),
+    ("형법 제311조가 합헌인지 여부(소극)", "", "none"),
+    # S1: the majority 결정요지 guard
+    (HELD_2017HB456, "형법 제311조는 헌법에 합치하지 아니한다.", "adverse"),
+    (HELD_2017HB456, "형법 제311조는 헌법에 위배된다.", "adverse"),
+    (HELD_2017HB456, "형법 제311조는 과잉금지원칙에 반하여 표현의 자유를 침해한다.", "adverse"),
+    (HELD_2017HB456, "형법 제311조는 헌법에 위반되므로 위헌으로 선언한다.", "adverse"),
+    (HELD_2017HB456, "재판관 전원의 일치된 의견으로 형법 제311조는 헌법에 위반된다.", "adverse"),
+    (HELD_2017HB456, "형법 제311조를 A로 해석하는 한 헌법에 위반된다고 할 것이다.", "adverse"),
+    # a (적극) mark not after "여부"
+    (HELD_2017HB456 + " 나. 형법 제307조 제2항이 위헌인지(적극)", "", "adverse"),
+    # a dissent stays outside the majority part
+    (HELD_2017HB456, "형법 제311조는 위헌이라고 할 수 없다. 재판관 갑의 반대의견 형법 제311조는 헌법에 위반된다.", "ok"),
+    (HELD_2017HB456, "형법 제311조는 위헌이라고 할 수 없다. [반대의견] 형법 제311조는 헌법에 위반된다.", "ok"),
+    # S2: named only as a point of comparison
+    ("갑법 제5조가 형법 제311조와 비교하여 평등원칙에 위반되는지 여부(소극)", "", "none"),
+    ("갑법 제5조가 형법 제311조에 비하여 과잉형벌에 해당하는지 여부(소극)", "", "none"),
+])
+def test_holding_polarity_and_guards(held, gist, how):
+    got, _ = cn.classify_holding({"판시사항": held, "결정요지": gist}, 311, 0, "형법", "2017헌바456")
+    assert got == how
+
+
+@pytest.mark.parametrize("order", [
+    "1.구 새마을금고법 제66조 제1항 제2호는 헌법에 위반된다.2.형법 제354조 내지 제356조는 헌법에 위반되지 아니한다.",
+    "1.구 새마을금고법 제66조 제1항 제2호는 헌법에 위반된다.2.형법 제354조부터 제356조까지는 헌법에 위반되지 아니한다.",
+    "1.구 새마을금고법 제20조 제1항 제7호에 대한 심판청구를 각하한다.2.위 법률조항은 헌법에 위반된다.",
+    "1.구 새마을금고법 제20조 제1항 제7호에 대한 심판청구를 각하한다.2.이 사건 법률조항은 위헌이다.",
+])
+def test_quoted_target_drop_exceptions(order):
+    """S3: a range, an unattributed adverse 주문 or an unparsed 위헌 wording keeps the row (main path)."""
+    title = "구 새마을금고법 제66조 제1항 제2호 등 위헌소원"
+    rows = [{"헌재결정례일련번호": "1", "사건번호": "99헌바112", "종국일자": "20010118", "사건명": title}]
+    f = {"사건번호": "99헌바112", "종국일자": "20010118", "사건명": title, "심판대상조문": TARGET_99HB112, "판시사항": "",
+         "결정요지": "", "참조조문": "", "전문": f"【주　　문】{order}【이　　유】1. 사건개요"}
+    out = cn.check_article(law_name="형법", article=355, branch=0, search=lambda q: {"rows": rows, "total": 1},
+                           service=lambda i: dict(f))
+    assert out["decisions"] and not out["searched_scope"]["dropped_no_article_in_order"]
+
+
+def test_decided_provision_drops_the_claimant_lead():
+    """2021헌마1192 (live 주문 shape): the provision starts after "청구인 …의"."""
+    order = ("청구인 사단법인 ○○협회 심판청구 및 청구인 임○○, 이○○의 가축전염병 예방법(2017. 10. 31. 법률 제14977호로 "
+             "개정된 것) 제48조 제3항 제2호 중 ‘제19조 제1항’, ‘제20조 제1항’에 관한 부분에 대한 심판청구를 모두 각하한다.")
+    rec = _rec(order, 19, "가축전염병 예방법")
+    assert rec["outcome"] == "other_provision"
+    assert rec["decided_provision"].startswith("가축전염병 예방법(2017. 10. 31. 법률 제14977호로 개정된 것) 제48조")
+
+
+def test_statement_counts_other_provision_adverse(check):
+    out = check(law_name=GACHUK, article=50)
+    assert "다른 조항 결정 1건(그중 다른 조항 위헌·헌법불합치·한정위헌 1건)" in out["statement"]
