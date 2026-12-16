@@ -13,6 +13,7 @@ Pure functions over parsed lawService bodies (no network). Everything here is co
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterator, Optional
 
@@ -1520,7 +1521,11 @@ def _assess(c: dict) -> None:
 # ---------------------------------------------------------------------------
 
 _BOX = "┌┬┐│├┼┤└┴┘─"
-_TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2})\.\s")
+_TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.\s")     # "가.", "가의2.", "1.", "1의2."
+_AMOUNT_DONE_RE = re.compile(r"\d{1,3}(?:,\d{3})*(?:만?원)?")       # a whole amount: "300", "1,000", "200만원"
+_BASIS_DONE_RE = re.compile(r"(?:이)?(?:법|영)제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-힣]목)?")
+# an "N) " item of a list written in an amount cell ("1) 승합자동차등: 8만원2) 승용…"), not "가목1)부터3)까지"
+_LIST_NO_RE = re.compile(r"(?:^|(?<=[원\s)]))(\d{1,2})\)(?=\s|[가-힣])")      # also "1)승합"
 _SUB_RE = re.compile(r"^\s*(?:\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))\s")
 _BASIS_START_RE = re.compile(r"^(?:이\s*법|이\s*영|법|영|시행령|시행규칙)(?:\s|제|$)")   # "법" alone starts one too
 
@@ -1567,19 +1572,44 @@ def _raw_cells(line: str) -> Optional[list[str]]:
     return ["" if all(c in _BOX + " " for c in p) else re.sub("[" + _BOX + "]", "", p) for p in parts]
 
 
-def box_tables(text: str) -> list[list[str]]:
-    """Runs of lines from a '┌' line to the next '└' line (stripped)."""
-    tables, cur = [], None
-    for ln in text.splitlines():
+def box_table_spans(text: str) -> list[tuple[int, int]]:
+    """(first, last) line index of each run from a '┌' line to the next '└' line."""
+    spans, start = [], None
+    for i, ln in enumerate(text.splitlines()):
         s = ln.strip()
         if s.startswith("┌"):
-            cur = [s]
-        elif cur is not None:
-            cur.append(s)
-            if s.startswith("└"):
-                tables.append(cur)
-                cur = None
-    return tables
+            start = i
+        elif start is not None and s.startswith("└"):
+            spans.append((start, i))
+            start = None
+    return spans
+
+
+def box_tables(text: str) -> list[list[str]]:
+    """Runs of lines from a '┌' line to the next '└' line (stripped)."""
+    lines = text.splitlines()
+    return [[ln.strip() for ln in lines[a:b + 1]] for a, b in box_table_spans(text)]
+
+
+def _box_map() -> dict:
+    """Every box-drawing character (U+2500..U+257F) to its light single-line equivalent (one character each)."""
+    groups = {
+        "─": "─━┄┅┈┉╌╍═╴╶╸╺╼╾", "│": "│┃┆┇┊┋╎╏║╵╷╹╻╽╿",
+        "┌": "┌┍┎┏╒╓╔╭", "┐": "┐┑┒┓╕╖╗╮", "└": "└┕┖┗╘╙╚╰", "┘": "┘┙┚┛╛╜╝╯",
+        "├": "├┝┞┟┠┡┢┣╞╟╠", "┤": "┤┥┦┧┨┩┪┫╡╢╣", "┬": "┬┭┮┯┰┱┲┳╤╥╦", "┴": "┴┵┶┷┸┹┺┻╧╨╩",
+        "┼": "┼┽┾┿╀╁╂╃╄╅╆╇╈╉╊╋╪╫╬",
+    }
+    return {ord(c): light for light, cs in groups.items() for c in cs}
+
+
+_BOX_TRANS = _box_map()
+
+
+def normalize_box(text: str) -> str:
+    """Older 별표 (measured: 근로기준법 시행령 별표 7 as in force 2012-2018) draw their tables with heavy and mixed
+    lines (┏━┯┓ ┃ ┠─┼┨ ┗━┷┛). Map them to the light set the table reader knows. One character for one, so line
+    numbers and lengths stay those of the published text."""
+    return text.translate(_BOX_TRANS)
 
 
 _WORD_END = "는은을를에의며,)"
@@ -1612,10 +1642,34 @@ def _kind_of(label: str) -> str:
     return "digit" if label[:1].isdigit() else "hangul"
 
 
-def parse_fine_table(lines: list[str]) -> Optional[dict]:
+_HANGUL_LEADS = "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"   # 가 나 다 … 하, then 거 너 … 허, 고 … 호, 구 … 후, 그 … 흐, 기 … 히
+_LEAD_INDEX = {0: 0, 2: 1, 3: 2, 5: 3, 6: 4, 7: 5, 9: 6, 11: 7, 12: 8, 14: 9, 15: 10, 16: 11, 17: 12, 18: 13}
+_VOWELS = (0, 4, 8, 13, 18, 20)     # ㅏ ㅓ ㅗ ㅜ ㅡ ㅣ
+
+
+def next_hangul_label(label: Optional[str]) -> Optional[str]:
+    """The 목-style label after ``label`` ("투." -> "푸", "하." -> "거"), None when ``label`` is not one."""
+    m = re.fullmatch(r"([가-힣])\.", label or "")
+    if not m:
+        return None
+    code = ord(m.group(1)) - 0xAC00
+    lead, vowel, tail = code // 588, (code % 588) // 28, code % 28
+    if tail or lead not in _LEAD_INDEX or vowel not in _VOWELS:
+        return None
+    li, vi = _LEAD_INDEX[lead] + 1, _VOWELS.index(vowel)
+    if li == len(_LEAD_INDEX):
+        li, vi = 0, vi + 1
+        if vi == len(_VOWELS):
+            return None
+    lead_code = sorted(_LEAD_INDEX, key=_LEAD_INDEX.get)[li]
+    return chr(0xAC00 + lead_code * 588 + _VOWELS[vi] * 28)
+
+
+def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dict]:
     """Parse one box table of 위반행위 | 근거 법조문 | 차수별 금액... into
     {columns: {violation, basis, amounts: [labels]}, unit, rows}, or None when the layout is not recognised
-    with certainty (no 위반행위 column, a data line whose cell count differs, a row that cannot be started)."""
+    with certainty (no 위반행위 column, a data line whose cell count differs, a row that cannot be started).
+    ``wide_basis`` (#124, #126): a column titled "해당 법조문"/"법조문"/"해당 법규정" (older tables) is the 근거 column too."""
     body = lines[1:]
     sep_idx = next((i for i, s in enumerate(body) if s.startswith("├")), None)
     if sep_idx is None:
@@ -1652,7 +1706,7 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
     vi = next((i for i, t in enumerate(squash) if "위반행위" in t), None)
     if vi is None:
         return None
-    bi = next((i for i, t in enumerate(squash) if "근거" in t and i != vi), None)
+    bi = next((i for i, t in enumerate(squash) if ("근거" in t or (wide_basis and ("법조문" in t or "법규정" in t))) and i != vi), None)
     amt = [i for i in range(n) if i not in (vi, bi)]
     if not amt or any(not labels[i] for i in amt):
         return None
@@ -1669,21 +1723,31 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
     top_kind: Optional[str] = None
     basis_to: Optional[dict] = None
 
+    unsure = False      # a join that cannot be told from two cells set one under the other (then not read)
+
     def add_amounts(tgt: dict, c: list[str]) -> None:
+        nonlocal unsure
         for i in amt:
             if c[i].strip():
-                tgt["amounts"][labels[i]] = tgt["amounts"].get(labels[i], "") + c[i].strip()
+                have = tgt["amounts"].get(labels[i], "")
+                if have and _AMOUNT_DONE_RE.fullmatch(have) and c[i].strip()[:1].isdigit():
+                    unsure = True       # "100" + "150": another row's amount, not a wrapped one ("1,0" + "00" is)
+                tgt["amounts"][labels[i]] = have + c[i].strip()
 
     def add_basis(piece: str, starts_sub: bool) -> None:
         """The 근거 cell wraps like any other: its pieces join the parent until a piece that opens with 법/영 while a
         하위 행 is open (that sub-row's own 근거); a continuation such as "의2" on a 하위 행's first line is the
         parent's."""
-        nonlocal basis_to
+        nonlocal basis_to, unsure
         piece = piece.strip()
         if not piece:
             return
+
+        def done(b: str) -> bool:      # a whole citation already ("법 제33조제1항제1호"), so "법 제…" is another one
+            return bool(_BASIS_START_RE.match(piece)) and bool(_BASIS_DONE_RE.fullmatch(re.sub(r"\s+", "", b or "")))
         if sub is not None and _BASIS_START_RE.match(piece):
             if "basis" in sub and basis_to is sub:
+                unsure = unsure or done(sub["basis"])
                 sub["basis"] += piece
             else:
                 sub["basis"] = piece
@@ -1691,27 +1755,43 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
             return
         tgt = basis_to if basis_to is not None else parent
         cur = tgt.get("basis", "")
+        unsure = unsure or done(cur)
         tgt["basis"] = cur + (" " if cur in ("법", "영", "이 법", "이 영") else "") + piece
 
     data_off = 1 + sep_idx      # index of data[0] inside ``lines`` (lines[0] is the top border)
+    gap = False     # an all-blank line since the last line with text (rows of heavy-line tables are set apart so)
     for idx, (s, c) in enumerate(drows):
         abs_i = data_off + idx
         if c is None:
             if s.startswith("├"):
                 need_new, sub = True, None
                 later_sep = later_sep or idx > 0
+            gap = False
             continue
         if not any(x.strip() for x in c):
+            gap = parent is not None
             continue
+        after_gap, gap = gap, False
         if len(c) != n:   # merged amount cell: the one amount applies to every 차수 column
             c = c[:2] + [c[2]] * (n - 2)
         v = c[vi].strip()
         is_top = bool(v and _TOP_RE.match(v))
-        lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2})\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
+        lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
         label = lab.group(1) if lab else None
+        if after_gap and not lab and parent is not None and v and (nxt := next_hangul_label(parent["label"])) \
+                and re.match(nxt + r"\s", v) and all(c[i].strip() for i in amt) and bi is not None and c[bi].strip() \
+                and not any(c2 is not None and re.match(r"^\s*" + nxt + r"\.", c2[vi]) for _, c2 in drows[idx + 1:]):
+            # #126: a row whose label lost its "." (정보통신망법 시행령 별표 9: "푸 법 제64조…" after "투."): set apart by a
+            # blank line, the very next label in order, its own amounts and 근거 on that very line, and no "푸." later in
+            # the table. The label is kept as printed ("푸").
+            label, is_top = nxt, True
         # a "가." under a numbered row is that row's sub-row, not a new top-level row
         as_sub = parent is not None and top_kind is not None and is_top and _kind_of(label) != top_kind
-        if parent is not None and v and (_SUB_RE.match(v) or as_sub):
+        # wide_basis: a table continued from the previous page starts with a 하위 행 ("1)"); the next
+        # "2)" is its sibling, not its 하위 행
+        sib = bool(wide_basis and parent is not None and label and parent["label"]
+                   and _SUB_RE.match(parent["label"] + " ") and _SUB_RE.match(v) and _depth(label) == _depth(parent["label"]))
+        if parent is not None and v and (_SUB_RE.match(v) or as_sub) and not sib:
             sub = {"label": label, "depth": _depth(label), "_p": [c[vi].strip()], "amounts": {}}
             parent["sub_rows"].append(sub)
             parent["_span"][1] = abs_i
@@ -1721,7 +1801,7 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
             if bi is not None:
                 add_basis(c[bi], True)
             continue
-        if need_new or is_top:
+        if need_new or is_top or sib:
             if not v:
                 return None
             parent = {"label": label, "_p": [c[vi].strip()], "basis": "", "amounts": {}, "sub_rows": [],
@@ -1736,13 +1816,19 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
         tgt = sub if sub is not None else parent       # a wrapped continuation of the open cell
         if tgt is None:
             return None
+        # #126: after a blank line, a line without a row label that brings another amount or 근거 to a cell that
+        # already has one is a row of its own whose label is misprinted (정보통신망법 시행령 별표 9: "푸 법 제64조…"
+        # without its "."); joining it would give "300300". Not read with certainty.
+        if after_gap and (any(c[i].strip() and tgt["amounts"].get(labels[i]) for i in amt)
+                          or (bi is not None and c[bi].strip() and (tgt.get("basis") or parent.get("basis")))):
+            return None
         parent["_span"][1] = abs_i
         if v:
             tgt["_p"].append(v)
         if bi is not None:
             add_basis(c[bi], False)
         add_amounts(tgt, c)
-    if not rows or (not later_sep and any(r["label"] is None for r in rows)):
+    if unsure or not rows or (not later_sep and any(r["label"] is None for r in rows)):
         return None
     for r in rows:
         r["_raw"] = re.sub(r"\s+", "", "".join(r["_p"]))
@@ -1752,10 +1838,71 @@ def parse_fine_table(lines: list[str]) -> Optional[dict]:
             sr["violation"] = _join(sr.pop("_p"))
         if not r["sub_rows"]:
             del r["sub_rows"]
+    if not all(_amounts_placed(r) for r in rows):
+        return None
     return {"merged_amount_rows": any(len(c) == top_n for _, c in drows if c is not None and top_n and any(x.strip() for x in c)),
             "columns": {"violation": labels[vi], "basis": labels[bi] if bi is not None else None,
                         "amounts": [labels[i] for i in amt]},
             "unit": unit, "rows": rows, "header_end": data_off}
+
+
+def _amounts_placed(r: dict) -> bool:
+    """False when the amounts of a row and its 하위 행 cannot be placed with certainty (도로교통법 시행령 별표 6: one
+    "1) 승합 … 2) 승용 … 3) 이륜" list in the amount cell is shared by every 목, but sits on the lines of the first
+    목s): the row and a 하위 행 both carry amounts, some 하위 행 (leaves) do and others do not, a 하위 행 carries amounts
+    while one under it does too, or an amount cell holds an "N)" list that does not run 1), 2), 3) …"""
+    subs = r.get("sub_rows") or []
+    for who in [r] + subs:
+        for v in who["amounts"].values():
+            nums = [int(x) for x in _LIST_NO_RE.findall(v)]
+            if nums and nums != list(range(1, len(nums) + 1)):
+                return False
+    if not subs:
+        return True
+    has = [bool(sr["amounts"]) for sr in subs]
+    if r["amounts"] and any(has):
+        return False
+    # nesting by label style, not the stored depth (a "가." and a "1)" under "2." are two levels: 식품위생법 시행령 별표 2)
+    rk = [_label_rank(sr.get("label")) for sr in subs]
+    leaf = [i + 1 == len(subs) or rk[i + 1] <= rk[i] for i in range(len(subs))]
+    if any(has):
+        for i, sr in enumerate(subs):
+            if not leaf[i] or has[i] or re.match(r"^\s*\S+\s*삭\s*제\s*(?:<|$)", sr.get("violation") or ""):
+                continue        # a deleted 하위 행 ("3) 삭제 <2023. 2. 28.>") has no amount; "삭제 요청을 …" is not one
+            # a leaf without amounts is fine only under a 하위 행 that has them (소방시설법 시행령 별표 10: 2) and its 가)~다))
+            j, covered = i - 1, False
+            depth = rk[i]
+            while j >= 0:
+                if rk[j] < depth:
+                    if has[j]:
+                        covered = True
+                        break
+                    depth = rk[j]
+                j -= 1
+            if not covered:
+                return False
+    for i in range(len(subs)):      # a 하위 행 with amounts and a deeper one under it with amounts
+        if has[i] and not leaf[i]:
+            j = i + 1
+            while j < len(subs) and rk[j] > rk[i]:
+                if has[j]:
+                    return False
+                j += 1
+    return True
+
+
+def _label_rank(label: Optional[str]) -> int:
+    """Nesting level of a 하위 행 label: "가." (under a numbered row) 1, "1)" 2, "가)" 3, "(1)" 4, else 5."""
+    lb = label or ""
+    if re.fullmatch(r"[가-힣](?:의\d+)?\.", lb):
+        return 1
+    if re.fullmatch(r"\d{1,2}\)", lb):
+        return 2
+    if re.fullmatch(r"[가-힣]\)", lb):
+        return 3
+    if re.fullmatch(r"\(\d{1,2}\)", lb):
+        return 4
+    return 5
 
 
 _BASIS_OK_RE = re.compile(r"제\d+조(?:의\d+)?(?:.*(?:[항호목]|[항호목]의\d+))?$")
@@ -1814,12 +1961,25 @@ def limit_source_lines(rows: list[dict], sources: list[dict], total: int = SOURC
         left -= sum(len(x) + overhead for x in kept)
 
 
-def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
+def _tables_of(text: str, normalize: bool) -> tuple[list[Optional[dict]], list[list[str]]]:
+    """(parsed tables, published lines of each table). With ``normalize`` heavy/mixed box lines are read as light
+    ones (normalize_box); the lines handed back are always the published ones."""
+    lines = text.splitlines()
+    ptext = normalize_box(text) if normalize else text
+    plines = ptext.splitlines()
+    spans = box_table_spans(ptext)
+    parsed = [parse_fine_table([ln.strip() for ln in plines[a:b + 1]], wide_basis=normalize) for a, b in spans]
+    return parsed, [[ln.strip() for ln in lines[a:b + 1]] for a, b in spans]
+
+
+def fine_rows_for(unit: dict, article: int, branch: int = 0, normalize: bool = True) -> dict:
     """{parsed, tables, parsed_tables, rows, unit, columns, warnings} for one 별표: its rows whose 위반행위 names
     법 제N조 (the row's own wording; when only a 하위 행 names it, that 하위 행 alone is returned under its parent).
-    ``parsed`` is false unless every box table of the 별표 was read with certainty (and there is one)."""
+    ``parsed`` is false unless every box table of the 별표 was read with certainty (and there is one).
+    ``normalize`` (#124 for as_of reads; #126 for current reads too): heavy/mixed box lines, a "법조문" 근거 column
+    and a table continued from the previous page are read. False is the reader before #126 (tests only)."""
     text = byeolpyo_text(unit)
-    tables = [parse_fine_table(t) for t in box_tables(text)]
+    tables, raw_tables = _tables_of(text, normalize)
     parsed = [t for t in tables if t]
     out: dict = {"tables": len(tables), "parsed_tables": len(parsed), "rows": [], "unit": None, "columns": None,
                  "parsed": bool(tables) and len(parsed) == len(tables), "warnings": [],
@@ -1836,7 +1996,6 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
                                for v in [*r["amounts"].values(), *(x for sr in r.get("sub_rows", []) for x in sr["amounts"].values())]):
         out["unit"] = "각 금액 칸에 표기"     # "200만원": the unit is written in the cells
     seen_headers: set = set()
-    raw_tables = box_tables(text)
     for t, tl in ((t, tl) for t, tl in zip(tables, raw_tables) if t):
         hdr = tl[:t["header_end"]]
         if tuple(hdr) not in seen_headers:      # tables of one 별표 often repeat the same header
@@ -1875,4 +2034,95 @@ def fine_rows_for(unit: dict, article: int, branch: int = 0) -> dict:
                 out["warnings"].append(f"{(r['label'] or '')} 행의 근거 법조문('{row.get('basis', '')}')을 확실하게 읽지 못했습니다.")
             out["rows"].append(row)
     out["rows"].sort(key=lambda r: _ROLE_ORDER[r["reference_role"]])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# one 별표 as published (annex_as_of, #124)
+# ---------------------------------------------------------------------------
+
+_ANNEX_NO_RE = re.compile(r"^\s*(?:\[?\s*별표\s*)?(\d{1,4})\s*(?:(?:의|-|_)\s*(\d{1,2}))?\s*\]?\s*$")
+_ANNEX_BARE_RE = re.compile(r"^\s*\[?\s*별표\s*\]?\s*$")      # a 별표 without a number ("[별표]")
+ANNEX_MIN_TEXT_LINES = 3      # fewer non-empty lines (title included): no readable text (image/HWP/PDF only)
+
+
+def parse_annex_no(value: Any, branch: Any = 0) -> tuple[int, int]:
+    """(번호, 가지번호) from 7, "7", "별표 7", "[별표 7]", "7의2", "7-2"; ValueError otherwise."""
+    if isinstance(value, bool) or value is None or str(value).strip() == "":
+        raise ValueError("annex_no (별표 번호, 예: 7, '7의2', '별표 7') is required.")
+    if _ANNEX_BARE_RE.match(str(value)):
+        value = 0
+    m = _ANNEX_NO_RE.match(str(value))
+    if not m:
+        raise ValueError(f"Invalid annex_no: {value!r} (예: 7, '7의2', '별표 7').")
+    no = int(m.group(1))
+    try:
+        given = int(str(branch if branch not in (None, "") else 0).strip())
+    except ValueError:
+        raise ValueError(f"Invalid annex_branch: {branch!r}") from None
+    br = int(m.group(2)) if m.group(2) else given
+    if m.group(2) and given and given != br:
+        raise ValueError("annex_no의 가지번호와 annex_branch가 다릅니다.")
+    if br < 0:
+        raise ValueError("annex_branch must not be negative.")
+    return no, br
+
+
+def annex_label(no: int, branch: int) -> str:
+    if not no and not branch:
+        return "별표"           # a 별표 without a number
+    return f"별표 {no}" + (f"의{branch}" if branch else "")
+
+
+def annex_title(unit: dict) -> str:
+    """별표제목 with HTML entities resolved ("삭제 &lt;2013.6.28&gt;" -> "삭제 <2013.6.28>")."""
+    import html
+    return html.unescape(_text(unit.get("별표제목")))
+
+
+def annex_deleted(unit: dict) -> bool:
+    """A deleted 별표: its title is "삭제 <date>" (도로교통법 시행령 별표 6의2)."""
+    return bool(re.match(r"^\s*삭\s*제\s*(?:<[^>]*>)?\s*$", annex_title(unit)))
+
+
+def annex_units_by_no(data: dict, no: int, branch: int) -> list[dict]:
+    """The 별표 units (별표구분 별표, not 서식) numbered ``no``의``branch``."""
+    return [u for u in byeolpyo_units(data)
+            if _int(u.get("별표번호")) == no and _int(u.get("별표가지번호")) == branch
+            and str(u.get("별표구분") or "별표") == "별표"]
+
+
+def annex_text_state(text: str) -> str:
+    """"text" when the 별표 body carries readable text, "empty" when it has none (or only its title lines)."""
+    return "text" if sum(1 for ln in text.splitlines() if ln.strip()) >= ANNEX_MIN_TEXT_LINES else "empty"
+
+
+def annex_rows(unit: dict) -> dict:
+    """Every row of a 별표 read as a 위반행위 | 근거 | 차수별 금액 table (heavy/mixed box lines included):
+    {tables, parsed_tables, parsed, unit, columns, rows [{table, label, violation, basis, amounts, sub_rows?}],
+    merged_amount_rows, has_remarks}. ``parsed`` is false unless every box table was read with certainty."""
+    text = byeolpyo_text(unit)
+    tables, _ = _tables_of(text, True)
+    parsed = [t for t in tables if t]
+    out: dict = {"tables": len(tables), "parsed_tables": len(parsed),
+                 "parsed": bool(tables) and len(parsed) == len(tables),
+                 "unit": None, "columns": None, "rows": [], "merged_amount_rows": False,
+                 "has_remarks": bool(re.search(r"비고|일반기준", text))}
+    if not out["parsed"]:
+        return out
+    # unit and columns are the first table's; tables_differ says when another table has other ones
+    out["tables_differ"] = len({json.dumps(t["columns"], ensure_ascii=False) for t in parsed}) > 1 or \
+        len({t["unit"] for t in parsed if t["unit"]}) > 1
+    for i, t in enumerate(tables, 1):
+        out["unit"] = out["unit"] or t["unit"]
+        out["columns"] = out["columns"] or t["columns"]
+        out["merged_amount_rows"] = out["merged_amount_rows"] or t["merged_amount_rows"]
+        out["rows"].extend({"table": i, **_public(r)} for r in t["rows"])
+    if not out["unit"]:
+        um = re.search(r"단위\s*[:：]\s*([^)\s]+)", text)
+        out["unit"] = um.group(1) if um else None
+    if not out["unit"] and any("원" in v for r in out["rows"]
+                               for v in [*r["amounts"].values(),
+                                         *(x for sr in r.get("sub_rows", []) for x in sr["amounts"].values())]):
+        out["unit"] = "각 금액 칸에 표기"
     return out
