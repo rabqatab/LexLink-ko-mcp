@@ -949,3 +949,42 @@ def test_a_column_titled_haedang_beopgyujeong_is_the_basis_on_as_of_reads():
     one, two = res["rows"]
     assert one["basis"] == "법 제39조" and one["amounts"] == {} and [s["amounts"]["금액"] for s in one["sub_rows"]] == ["1천만원", "500만원"]
     assert two["amounts"] == {"금액": "400만원"}
+
+
+def _t3(*body):
+    head = ["┌──────┬──────┬─────┐", "│위반행위    │근거 법조문 │금액      │", "├──────┼──────┼─────┤"]
+    return "\n".join(head + [f"│{v}│{b}│{a}│" for v, b, a in body] + ["└──────┴──────┴─────┘"])
+
+
+def test_nesting_is_by_label_style_under_a_numbered_row():
+    # as 식품위생법 시행령 별표 2 (2015): "2." › "가."(amount), "라." (none) › "1)", "2)" (amounts): read
+    food = _t3(("2. 법 제11조 위반", "법 제101조", ""), (" 가. 표시 위반", "", "200만원"),
+               (" 라. 기준 위반", "", ""), ("  1) 50% 이상", "", "50만원"), ("  2) 20% 이상", "", "20만원"))
+    res = ap.annex_rows(unit(food))
+    assert res["parsed"]
+    assert [(x["label"], x["amounts"]) for x in res["rows"][0]["sub_rows"]] == [
+        ("가.", {"금액": "200만원"}), ("라.", {}), ("1)", {"금액": "50만원"}), ("2)", {"금액": "20만원"})]
+    # "2." › "가."(amount) › "1)", "2)" (amounts): a 목 and its own 하위 행 both with amounts: not read
+    both = _t3(("2. 법 제11조 위반", "법 제101조", ""), (" 가. 표시 위반", "", "200만원"),
+               ("  1) 50% 이상", "", "50만원"), ("  2) 20% 이상", "", "20만원"))
+    assert ap.annex_rows(unit(both))["parsed"] is False
+
+
+def test_an_unspaced_list_and_a_verb_deleted_are_not_exceptions():
+    split = _t3(("4의2. 다음 차", "제160조", ""), (" 가. 법 제18조", "", "1)승합: 8만원"), ("한 차", "", "2)승용: 7만원"),
+                (" 나. 법 제21조", "", "3)이륜: 5만원"))
+    assert ap.annex_rows(unit(split))["parsed"] is False
+    verb = _t3(("1. 법 제5조 위반", "법 제90조", ""), (" 가. 위조한 경우", "", "100만원"), (" 나. 삭제 요청 거부", "", ""))
+    assert ap.annex_rows(unit(verb))["parsed"] is False
+    deleted = _t3(("1. 법 제5조 위반", "법 제90조", ""), (" 가. 위조한 경우", "", "100만원"), (" 나. 삭제 <2020.1.1.>", "", ""))
+    assert ap.annex_rows(unit(deleted))["parsed"]
+    # "가목1)부터3)까지" is not a list
+    ref = _t3(("1. 법 제5조 위반", "법 제90조", "가목1)부터3)까지의 금액"))
+    assert ap.annex_rows(unit(ref))["parsed"]
+
+
+def test_two_whole_citations_in_one_basis_cell_are_not_read():
+    two = _t3(("1. 법 제5조 위반", "법 제90조", "100만원"), ("한 경우", "법 제91조", ""))
+    assert ap.annex_rows(unit(two))["parsed"] is False
+    wrapped = _t3(("1. 법 제5조 위반", "법 제90조", "100만원"), ("한 경우", "제1항", ""))
+    assert ap.annex_rows(unit(wrapped))["rows"][0]["basis"] == "법 제90조제1항"

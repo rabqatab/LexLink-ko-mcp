@@ -1525,7 +1525,7 @@ _TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.\s")    
 _AMOUNT_DONE_RE = re.compile(r"\d{1,3}(?:,\d{3})*(?:만?원)?")       # a whole amount: "300", "1,000", "200만원"
 _BASIS_DONE_RE = re.compile(r"(?:이)?(?:법|영)제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-힣]목)?")
 # an "N) " item of a list written in an amount cell ("1) 승합자동차등: 8만원2) 승용…"), not "가목1)부터3)까지"
-_LIST_NO_RE = re.compile(r"(?:^|(?<=[원\s)]))(\d{1,2})\)(?=\s)")
+_LIST_NO_RE = re.compile(r"(?:^|(?<=[원\s)]))(\d{1,2})\)(?=\s|[가-힣])")      # also "1)승합"
 _SUB_RE = re.compile(r"^\s*(?:\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))\s")
 _BASIS_START_RE = re.compile(r"^(?:이\s*법|이\s*영|법|영|시행령|시행규칙)(?:\s|제|$)")   # "법" alone starts one too
 
@@ -1862,31 +1862,47 @@ def _amounts_placed(r: dict) -> bool:
     has = [bool(sr["amounts"]) for sr in subs]
     if r["amounts"] and any(has):
         return False
-    leaf = [i + 1 == len(subs) or subs[i + 1]["depth"] <= subs[i]["depth"] for i in range(len(subs))]
+    # nesting by label style, not the stored depth (a "가." and a "1)" under "2." are two levels: 식품위생법 시행령 별표 2)
+    rk = [_label_rank(sr.get("label")) for sr in subs]
+    leaf = [i + 1 == len(subs) or rk[i + 1] <= rk[i] for i in range(len(subs))]
     if any(has):
         for i, sr in enumerate(subs):
-            if not leaf[i] or has[i] or re.match(r"^\s*\S+\s*삭\s*제", sr.get("violation") or ""):
-                continue        # a deleted 하위 행 ("3) 삭제 <2023. 2. 28.>") has no amount
+            if not leaf[i] or has[i] or re.match(r"^\s*\S+\s*삭\s*제\s*(?:<|$)", sr.get("violation") or ""):
+                continue        # a deleted 하위 행 ("3) 삭제 <2023. 2. 28.>") has no amount; "삭제 요청을 …" is not one
             # a leaf without amounts is fine only under a 하위 행 that has them (소방시설법 시행령 별표 10: 2) and its 가)~다))
             j, covered = i - 1, False
-            depth = sr["depth"]
+            depth = rk[i]
             while j >= 0:
-                if subs[j]["depth"] < depth:
+                if rk[j] < depth:
                     if has[j]:
                         covered = True
                         break
-                    depth = subs[j]["depth"]
+                    depth = rk[j]
                 j -= 1
             if not covered:
                 return False
-    for i, sr in enumerate(subs):      # a 하위 행 with amounts and a deeper one under it with amounts
+    for i in range(len(subs)):      # a 하위 행 with amounts and a deeper one under it with amounts
         if has[i] and not leaf[i]:
             j = i + 1
-            while j < len(subs) and subs[j]["depth"] > sr["depth"]:
+            while j < len(subs) and rk[j] > rk[i]:
                 if has[j]:
                     return False
                 j += 1
     return True
+
+
+def _label_rank(label: Optional[str]) -> int:
+    """Nesting level of a 하위 행 label: "가." (under a numbered row) 1, "1)" 2, "가)" 3, "(1)" 4, else 5."""
+    lb = label or ""
+    if re.fullmatch(r"[가-힣](?:의\d+)?\.", lb):
+        return 1
+    if re.fullmatch(r"\d{1,2}\)", lb):
+        return 2
+    if re.fullmatch(r"[가-힣]\)", lb):
+        return 3
+    if re.fullmatch(r"\(\d{1,2}\)", lb):
+        return 4
+    return 5
 
 
 _BASIS_OK_RE = re.compile(r"제\d+조(?:의\d+)?(?:.*(?:[항호목]|[항호목]의\d+))?$")
