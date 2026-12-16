@@ -694,6 +694,18 @@ _ITEM_SCOPE_RE = re.compile(r"자는|사람은|자에\s*대하여는|자에\s*�
                             r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
 # an exception the parser cannot tie to a reference, in the condition or its 단서 ("상습범은 제외한다", "그러하지 아니하다")
 _EXC_MARK_RE = re.compile(r"그러하지\s*아니하다|예외로\s*한다|제외한다|적용하지\s*아니한다")
+# "고소가 있는 경우에만 공소를 제기할 수 있다", "공정거래위원회가 고발하는 경우에만 …": the 경우에만 of the condition's
+# own trigger, not a narrowing (#122); any other 경우에만 stays a scope mark
+_OWN_ONLY_RE = re.compile(r"(?:고소|고발|고발을\s*요청|청구)[^.,]{0,20}(?:있는|하는|한)\s*(?P<only>경우에만)\s*"
+                          r"공소를\s*제기할\s*수\s*있다")
+
+
+def _item_scoped(masked: str) -> bool:
+    """Does an 호 단서 hold a narrowing or exception mark (_ITEM_SCOPE_RE), the trigger's own 경우에만 aside?"""
+    own = {m.start("only") for m in _OWN_ONLY_RE.finditer(masked)}
+    return any(m.start() not in own for m in _ITEM_SCOPE_RE.finditer(masked))
+
+
 _REFILING_RE = re.compile(r"다시\s*공소를\s*제기|같은\s*범죄사실로")
 _PROVISO_RE = re.compile(r"다만\s*[,，]?\s")
 _ANY_RE = re.compile(r"")
@@ -1240,7 +1252,7 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
                 tied = [h for h, _ in ckeys]
                 entry = {"matched_via": "penal_article", "names_article": any(h.get("own") for h in tied),
                          "reference": _hit_label(tied[0]), "reference_role": "direct"}
-                if kind == "other" or _ITEM_SCOPE_RE.search(m_c):
+                if kind == "other" or _item_scoped(m_c):
                     # "다만, 협박한 자는 …", "과실로 위반한 자에 대하여는 …", "이 호의 죄 중 …", "「형법」 …", "전호의 죄는 …",
                     # "…없으나, 상습적으로 범한 자는 그러하지 아니하다", "자수한 자 … 공소를 제기할 수 없다": only a part
                     # of the 호, or an exception: a candidate (#112 review)
@@ -1354,8 +1366,10 @@ def find_prosecution_conditions(arts: list[dict], article: int, branch: int, hit
             if (entry is not None and not exc_refs and entry.get("applies") is not False
                     and (_EXC_MARK_RE.search(m_e) or _EXC_MARK_RE.search(m_c))):
                 # "…공소를 제기할 수 없다. 다만, 상습적으로 범한 자는 그러하지 아니하다": an exception the parser cannot tie
-                # to a reference, so the condition may not hold for every offender (#112 review)
-                entry["_scope_marked"] = True
+                # to a reference, so the condition may not hold for every offender (#112 review). A mark in the
+                # condition text itself is not in a 단서: the reason says so (#122)
+                if not entry.get("_scope_marked"):
+                    entry["_scope_marked"] = True if _EXC_MARK_RE.search(m_e) or in_item or in_proviso else "text"
             if entry is not None and subset:
                 entry["offence_subset"] = True      # "제1항의 죄 중 …": only some offences of the clause
                 entry["role_confidence"] = "low"
@@ -1503,8 +1517,9 @@ def _assess(c: dict) -> None:
         reasons.append(f"전제 요건({pre})" if pre else "전제 요건(원문 확인)")
     if c.get("nested_in_proviso"):
         reasons.append("단서 안의 조건")
-    if c.pop("_scope_marked", False):
-        reasons.append("단서에 대상 한정·예외 문구")
+    sm = c.pop("_scope_marked", False)
+    if sm:
+        reasons.append("대상 한정·예외 문구" if sm == "text" else "단서에 대상 한정·예외 문구")
     if c.pop("_item_outside", False):
         reasons.append("호 단서의 조건(그 호가 응답의 벌칙 항·호가 아님)")
     if c.get("role_confidence") or c["reference_role"] not in ("direct", "exception"):

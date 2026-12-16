@@ -131,7 +131,7 @@ TOOL_POLICIES: dict[str, dict] = {
     "dlytrm_search": _p("knowledge", "primary", "normal", 1),
     "lstrm_rlt_search": _p("knowledge", "primary", "normal", 1),
     "dlytrm_rlt_search": _p("knowledge", "primary", "normal", 1, "대체로 40KB 내외(직접 측정 9~97KB), 공무원은 약 207KB. trm_rlt_cd로 일부 축소 가능"),
-    "lstrm_rlt_jo_search": _p("knowledge", "primary", "large", 1, "크기 제어 없음. 측정 계약 9.8MB, 보증 2.7MB, 손해배상 2.0MB, 선의 181KB"),
+    "lstrm_rlt_jo_search": _p("knowledge", "primary", "large", 1, "offset/limit로 연계법령을 나눔(#118). 업스트림 원문 측정 계약 9.8MB, 선의 181KB"),
     "jo_rlt_lstrm_search": _p("knowledge", "primary", "normal", 1, "대부분 3~30KB, 소득세법 제12조는 약 390KB"),
     "ls_rlt_search": _p("knowledge", "primary", "normal", 1, "측정 4~49KB(3개 질의), 질의에 따라 더 클 수 있음"),
     "lstrm_search": _p("knowledge", "primary", "normal", 1),
