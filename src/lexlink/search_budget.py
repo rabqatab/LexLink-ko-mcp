@@ -458,20 +458,46 @@ def full_text_note(limit: int, size: int, rec: int, tool: str = "", fallback: bo
             f"{how}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
 
 
-def explicit_law_note(limit: int, size: int, args: dict) -> str:
+EXPLICIT_FIT_MARGIN = 1_000   # a suggested max_chars is checked to give at most limit - this (21,000)
+
+
+def fitting_max_chars(limit: int, size: int, cur: int, measure) -> Optional[int]:
+    """#127: the largest tried ``max_chars`` below ``cur`` whose page, rebuilt by ``measure(max_chars)``
+    (final text length; the upstream body is cached), is within ``limit - EXPLICIT_FIT_MARGIN``.
+    A proportional guess first, then lower guesses down to MIN_PAGE_CHARS; None when even that does
+    not fit. Page size is not proportional to max_chars (the first page takes 부칙/별표 only when they
+    fit), so every suggested value is measured, never only estimated."""
+    from .sizing import MIN_PAGE_CHARS
+    target = limit - EXPLICIT_FIT_MARGIN
+
+    def guess(mc: int, got: int) -> int:
+        return max(MIN_PAGE_CHARS, min(mc - 1_000, int(mc * target / max(got, 1)) // 1_000 * 1_000))
+
+    rec = guess(cur, size)
+    if rec >= cur:
+        return None
+    for _ in range(30):
+        got = measure(rec)
+        if got <= target:
+            return rec
+        if rec <= MIN_PAGE_CHARS:
+            return None
+        rec = guess(rec, got)
+    return None
+
+
+def explicit_law_note(limit: int, size: int, args: dict, rec: Optional[int] = None) -> str:
     """#127: the note of a law_service/eflaw_service answer over ``limit`` for a call that named jo or
-    offset/max_chars. The content is kept as asked; the note gives the next step."""
-    from .sizing import DEFAULT_PAGE_CHARS, MIN_PAGE_CHARS
+    offset/max_chars. The content is kept as asked; the note gives the next step: ``rec`` (a measured
+    max_chars, fitting_max_chars), or jo when no max_chars fits."""
     head = (f"응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(요청한 내용을 그대로 실음). "
             "클라이언트가 자를 수 있습니다.")
     if args.get("jo"):
         if args.get("sections") == "brief":
             return head + ' 조문만 필요하면 sections를 빼고 jo만 주세요(목차 제외).'
         return head
-    cur = int(args.get("max_chars") or DEFAULT_PAGE_CHARS)
-    rec = max(MIN_PAGE_CHARS, int(cur * (limit - 3_000) / size) // 1_000 * 1_000)
-    if rec >= cur:
-        return head + f" max_chars가 최소({MIN_PAGE_CHARS:,}자)라 더 줄일 수 없습니다(한 쪽에 조문단위를 하나 이상 담음)."
+    if rec is None:
+        return head + " 더 작은 max_chars로도 기준을 넘으므로(한 쪽에 조문단위를 하나 이상 담음) jo로 조문을 하나씩 받으세요."
     return head + f" max_chars={rec}로 줄여 offset={args.get('offset') or 0}부터 다시 받으세요."
 
 
@@ -498,20 +524,34 @@ def full_text_sized(tool: str, fn):
     law_service/eflaw_service calls that name jo or offset/max_chars (#127) keep their content too and
     gain a ``size_note`` when over the limit (explicit_law_note)."""
     sig = inspect.signature(fn)
+    sync = not inspect.iscoroutinefunction(fn)
+
+    def _measure(args: dict, mc: int) -> float:
+        """Final length of the same call with max_chars=mc (law tools are sync; the upstream body is cached)."""
+        if not sync:
+            return float("inf")
+        got = fn(**{**args, "max_chars": mc})
+        return text_len(got) if isinstance(got, dict) and got.get("status") == "ok" else float("inf")
 
     def finish(res, a, kw):
         limit = search_max_chars()
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        explicit = args.get("offset") is not None or args.get("max_chars") is not None
+        explicit =args.get("offset") is not None or args.get("max_chars") is not None
         if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
             if "size_note" in res:
                 return res
             try:
-                if text_len(res) <= limit:
+                size = text_len(res)
+                if size <= limit:
                     return res
-                return _noted(res, lambda size: explicit_law_note(limit, size, args))
+                rec = None
+                if not args.get("jo"):
+                    from .sizing import DEFAULT_PAGE_CHARS
+                    cur = int(args.get("max_chars") or DEFAULT_PAGE_CHARS)
+                    rec = fitting_max_chars(limit, size, cur, lambda mc: _measure(args, mc))
+                return _noted(res, lambda size: explicit_law_note(limit, size, args, rec))
             except Exception:
                 logger.warning("size note skipped for %s", tool, exc_info=True)
                 return res

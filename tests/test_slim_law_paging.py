@@ -9,6 +9,7 @@ synthetic laws only.
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -224,8 +225,14 @@ def golden_outputs(call) -> dict:
 
     def rec(name, res):
         # `law` is the additive #93 object of article responses; it is not part of main's bytes.
-        # `size_note` is additive too (#127: explicit pages over 22K; checked by the #127 tests below)
-        rest = {k: v for k, v in res.items() if k not in ("statement", "law", "size_note")}
+        # `size_note` is additive only on an answer over 22K without it (#127) and with the limit on;
+        # anywhere else there is none (the #119 TOC pages toc/None/* are re-paged and compared apart).
+        from lexlink.search_budget import text_len
+        bare = {k: v for k, v in res.items() if k != "size_note"}
+        limit_on = os.environ.get("LEXLINK_SEARCH_MAX_CHARS") != "off"
+        if not (limit_on and (text_len(bare) > 22_000 or name.startswith("toc/None/"))):
+            assert "size_note" not in res, name
+        rest = {k: v for k, v in bare.items() if k not in ("statement", "law")}
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
         out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 
@@ -360,7 +367,7 @@ def test_explicit_page_over_the_limit_names_a_smaller_max_chars(call, tool):
         assert rec < mc
         get_cache().invalidate()
         smaller = call(tool, mst="1", sections="full", offset=2, max_chars=rec, **extra)
-        assert text_len(smaller) <= 22_000 and "size_note" not in smaller
+        assert text_len(smaller) <= 21_000 and "size_note" not in smaller
     assert any("size_note" in p for p in pages.values())
 
 
@@ -377,11 +384,50 @@ def test_jo_with_brief_over_the_limit_points_at_jo_alone(call):
     assert "size_note" not in alone and text_len(alone) <= 22_000
 
 
-def test_explicit_page_at_the_floor_says_it_cannot_shrink():
-    from lexlink.search_budget import explicit_law_note
-    note = explicit_law_note(22_000, 30_000, {"offset": 5, "max_chars": 1000})
-    assert "max_chars=" not in note and "더 줄일 수 없습니다" in note
-    assert "max_chars=12000로 줄여 offset=0부터" in explicit_law_note(22_000, 30_000, {"offset": 0})
+def law_with_extras(n_extra=10) -> str:
+    """big_law plus 부칙 and a structure-heavy 별표: few text characters (so they go on the first page
+    within max_chars) but many characters of final JSON, so page size is not proportional to max_chars."""
+    d = json.loads(big_law(n_units=60, per=1200))
+    d["법령"]["부칙"] = {"부칙단위": [{"부칙내용": f"부칙{i} " + "사" * 400} for i in range(n_extra)]}
+    d["법령"]["별표"] = {"별표단위": [{f"별표키{k}": "아" for k in range(8)} for _ in range(n_extra * 10)]}
+    return json.dumps(d, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("n_extra", [8, 10, 12])
+def test_first_page_with_extras_suggestion_is_measured(call, n_extra):
+    """M1 (#127 review): on offset=0 the 부칙/별표 are in or out by budget, so a proportional max_chars
+    overshoots; the suggested value is rebuilt and measured, and following it once gives <= 21,000."""
+    from lexlink.search_budget import text_len
+    StubClient.payload["law"] = law_with_extras(n_extra)
+    proportional_over = False
+    for mc in (8000, 12000, 16000, 20000, 24000):
+        page = call("law_service", mst="1", offset=0, max_chars=mc)
+        if "size_note" not in page:
+            assert text_len(page) <= 22_000
+            continue
+        bare = {k: v for k, v in page.items() if k != "size_note"}
+        guess = max(1000, int(mc * 19_000 / text_len(bare)) // 1000 * 1000)
+        proportional_over |= text_len(call("law_service", mst="1", offset=0, max_chars=guess)) > 22_000
+        rec = int(page["size_note"].split("max_chars=")[1].split("로")[0])
+        follow = call("law_service", mst="1", offset=0, max_chars=rec)
+        assert rec < mc and text_len(follow) <= 21_000 and "size_note" not in follow
+    if n_extra == 10:
+        assert proportional_over   # the fixture reproduces the review's overshoot
+
+
+def test_fitting_max_chars_lowers_until_it_fits_or_gives_up():
+    from lexlink.search_budget import explicit_law_note, fitting_max_chars
+    tried = []
+
+    def overhead(mc):   # a fixed 15,000 on top of the page: the proportional guess overshoots
+        tried.append(mc)
+        return 15_000 + mc
+    assert fitting_max_chars(22_000, 39_000, 24_000, overhead) == 6000 and tried[0] > 6000
+    assert fitting_max_chars(22_000, 60_000, 20_000, lambda mc: 30_000) is None   # never fits: jo
+    assert fitting_max_chars(22_000, 30_000, 1000, lambda mc: 0) is None           # already at the floor
+    note = explicit_law_note(22_000, 30_000, {"offset": 5, "max_chars": 1000}, None)
+    assert "max_chars=" not in note.split("더 작은")[0] and "jo로 조문을 하나씩" in note
+    assert "max_chars=12000로 줄여 offset=0부터" in explicit_law_note(22_000, 30_000, {"offset": 0}, 12000)
 
 
 def test_limit_off_keeps_the_old_toc_page(call, monkeypatch):
