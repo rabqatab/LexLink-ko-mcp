@@ -2457,8 +2457,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "no_overruling_found_in_searched_set" (NOT "not overruled": see searched_scope and
             caveats; treat as 확인 필요). Also target, searched_scope, upstream_calls.
             With env LEXLINK_OVERRULE_GRAPH set to a usable file, also `dataset_check` {status (agrees / dataset_only /
-            live_only / not_in_dataset / conflict_in_dataset), edges, dataset_version, note}: a local 초안(AI 추출)
-            secondary source, never a verdict on its own. Absent otherwise.
+            dataset_needs_check / live_only / not_in_dataset / conflict_in_dataset), grade, edges, statement, ...}:
+            local 초안(AI 추출), never a verdict alone. Absent otherwise.
             Accepts "94므1713", "1994므1713" or a full citation; id must be digits.
 
         Examples:
