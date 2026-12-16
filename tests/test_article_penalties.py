@@ -759,14 +759,15 @@ BARE_LAW_BASIS = """┌─────────────────┬─
 
 
 def test_n1_sub_row_basis_written_as_a_bare_law_word_then_the_citation():
-    res = ap.fine_rows_for(unit(BARE_LAW_BASIS), 20, 0)
+    one = BARE_LAW_BASIS.replace("│                                  │법 제40조제3항│    │    │              │\n", "")
+    res = ap.fine_rows_for(unit(one), 20, 0)
     (row,) = res["rows"]
     assert row["basis"] == "법 제40조제1항"                                 # not glued with the sub-rows' pieces
     assert [s.get("basis", "").replace(" ", "") for s in row["sub_rows"]] == ["법제40조제3항", "법제40조제4항"]
     assert not res["warnings"]
-    # the same citation twice in one basis means pieces were glued twice: flagged, never trusted
-    (row,) = ap.fine_rows_for(unit(BARE_LAW_BASIS), 21, 0)["rows"]
-    assert row.get("basis_check") is True
+    # a whole citation followed by another "법 제…" line in the same cell: two cells set one under the other, not one
+    # wrapped citation (#130 review M1b): the table is not read
+    assert ap.fine_rows_for(unit(BARE_LAW_BASIS), 21, 0)["parsed"] is False
 
 
 TIER_TEXT = ("제12조를 위반하여 상해를 입힌 경우에는 7년 이하의 징역에 처하고, 중상해를 입힌 경우에는 3년 이상 10년 이하의 징역에 처하며, "
@@ -2002,12 +2003,107 @@ def test_unreferenced_exception_in_a_condition_makes_a_candidate(para):
         {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
         {"항번호": "②", "항내용": para}])])
     (c,) = _conds(body, 39)
+    assert c["assertion"] == "candidate"
+    # #122: a mark in the condition text itself is not called a 단서
+    reason = "단서에 대상 한정·예외 문구" if "다만" in para else "대상 한정·예외 문구"
+    assert reason in c["candidate_reasons"]
+
+
+@pytest.mark.parametrize("para", [
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 적용하지 아니한다.",
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 「형사소송법」 제232조는 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 「아동복지법」 제3조의 아동인 경우에는 "
+    "적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항을 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제232조제1항 및 제3항은 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 상습범에 대하여는 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제327조는 적용하지 아니한다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형사소송법」 제230조제1항은 상습범인 경우 이 항과 함께 적용하지 아니한다.",
+])
+def test_criminal_procedure_exception_in_the_condition_text_is_a_candidate(para):
+    # #122 review: no exemption for 「형사소송법」 provisions either ("제327조는 적용하지 아니한다" would undo the
+    # condition); every exception mark in the condition text demotes, as on main
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": para}])])
+    (c,) = _conds(body, 39)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+@pytest.mark.parametrize("para", [
+    # #122 review: an exception that only quotes another law still narrows who or what the condition covers
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「형법」 제260조제1항에 해당하는 경우에는 적용하지 아니한다.",
+    "② 제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다. 「아동복지법」 제3조의 아동인 경우에는 그러하지 아니하다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다. 「도로교통법」 제44조를 위반한 경우에는 그러하지 아니하다.",
+    "② 제1항의 죄(「형법」 제260조제1항에 해당하는 경우는 제외한다)는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "② 제1항의 죄(「아동복지법」 제3조의 아동을 대상으로 한 경우는 제외한다)는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+])
+def test_exception_quoting_another_law_in_the_condition_text_is_a_candidate(para):
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": para}])])
+    (c,) = _conds(body, 97)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+@pytest.mark.parametrize("tail", [
+    # #122 second review: only "「형사소송법」 … 은/는 … 적용하지 아니한다" is unrelated; another law's provision with any
+    # mark, or a 형사소송법 clause joined to a narrowing one, narrows the condition
+    "「아동복지법」 제17조는 피해자가 아동인 경우에 그러하지 아니하다.",
+    "「도로교통법」 제44조는 제외한다.",
+    "「도로교통법」 제44조를 제외한다.",
+    "「형법」 제260조는 상습범인 경우에는 그러하지 아니하다.",
+    "「형사소송법」 제230조제1항은 적용하지 아니하며 상습범은 그러하지 아니하다.",
+    "「아동복지법」 제17조는 제1항의 죄에 해당하는 경우에 그러하지 아니하다.",
+])
+@pytest.mark.parametrize("cond", ["제1항의 죄는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+                                  "제1항의 죄는 고소가 있어야 공소를 제기할 수 있다."])
+def test_other_law_exception_after_the_condition_is_a_candidate(cond, tail):
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② " + cond + " " + tail}])])
+    (c,) = _conds(body, 97)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+@pytest.mark.parametrize("para", [
+    "② 제1항의 죄(「형법」 제257조제1항은 제외한다)는 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
+    "② 제1항의 죄는 고소가 있어야 공소를 제기할 수 있다(「형법」 제257조는 제외한다).",
+])
+def test_other_law_exclusion_in_parentheses_is_a_candidate(para):
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": para}])])
+    (c,) = _conds(body, 97)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+def test_only_marker_outside_the_trigger_is_a_candidate():
+    # #122 review: "협박의 경우에만 …" narrows the 호; only "고소가 있는 경우에만 공소를 제기할 수 있다" is the trigger
+    item = "1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 협박의 경우에만 공소 제기에 피해자의 고소가 있어야 한다."
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
+         "호": [{"호번호": "1.", "호내용": item}, {"호번호": "2.", "호내용": "2. 제52조를 위반한 자"}]}])])
+    (c,) = _conds(body, 97)
     assert c["assertion"] == "candidate" and "단서에 대상 한정·예외 문구" in c["candidate_reasons"]
+
+
+def test_scoped_exception_with_another_law_in_the_condition_text_is_a_candidate():
+    # #122: an exception that names an offence stays a candidate even when it quotes another law
+    body = law_body(extra_articles=[_art(97, "벌칙", paras=[
+        {"항번호": "①", "항내용": "① 제39조제2항을 위반하여 약사를 폭행한 자는 5년 이하의 징역에 처한다."},
+        {"항번호": "②", "항내용": "② 제1항의 죄(「형법」 제260조제1항의 죄에 해당하는 경우는 제외한다)는 "
+                               "피해자의 명시한 의사에 반하여 공소를 제기할 수 없다."}])])
+    (c,) = _conds(body, 39)
+    assert c["assertion"] == "candidate" and "대상 한정·예외 문구" in c["candidate_reasons"]
 
 
 def test_bare_conditions_stay_asserted():
     for item in ("1. 제39조제2항을 위반하여 약사를 폭행ㆍ협박한 자. 다만, 피해자의 명시한 의사에 반하여 공소를 제기할 수 없다.",
-                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있어야 공소를 제기할 수 있다."):
+                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있어야 공소를 제기할 수 있다.",
+                 # #122: "경우에만 공소를" is the condition's own wording, not a narrowing
+                 "1. 제39조제2항을 위반한 자. 다만, 고소가 있는 경우에만 공소를 제기할 수 있다.",
+                 "1. 제39조제2항을 위반한 자. 다만, 공정거래위원회가 고발하는 경우에만 공소를 제기할 수 있다."):
         body = law_body(extra_articles=[_art(97, "벌칙", paras=[
             {"항번호": "①", "항내용": "① 다음 각 호의 어느 하나에 해당하는 자는 5년 이하의 징역에 처한다.",
              "호": [{"호번호": "1.", "호내용": item}]}])])

@@ -15,10 +15,13 @@ import bisect
 import copy
 import html
 import json
+import logging
 import re
 from typing import Any, Optional
 
 from .article_text import article_unit_text
+
+logger = logging.getLogger(__name__)
 
 AUTO_BRIEF_THRESHOLD = 20_000   # a body up to this many characters comes back whole when sections is omitted
 DEFAULT_PAGE_CHARS = 20_000
@@ -632,13 +635,26 @@ def law_toc(raw: Any, offset: Optional[int], max_chars: Optional[int], stop: Opt
     return out
 
 
-def law_notice(toc_total: int, next_offset: Optional[int]) -> str:
+def toc_next(next_offset: int, auto: bool) -> str:
+    """The continuation call of a TOC page. Without sections an offset pages 조문단위 (page_law), so the
+    automatic view (sections omitted) must name sections="brief" to get the next TOC page."""
+    return f'sections="brief", offset={next_offset}' if auto else f"offset={next_offset}"
+
+
+def law_notice(toc_total: int, next_offset: Optional[int], auto: bool = False) -> str:
     text = (f"조문 본문이 {AUTO_BRIEF_THRESHOLD}자를 넘어 목차(조문 {toc_total}개)만 돌려줍니다. "
             '조문 본문은 jo로 조문을 지정하거나, sections="full"로 전체를, '
             'sections="full"과 offset/max_chars로 조문 단위 쪽을 받으세요.')
     if next_offset is not None:
-        text += f" 목차가 길어 일부만 담았습니다: 이어 받기 offset={next_offset}."
+        text += f" 목차가 길어 일부만 담았습니다: 이어 받기 {toc_next(next_offset, auto)}."
     return text
+
+
+def toc_size_note(limit: int, toc_total: int, start: int, end: int, auto: bool) -> str:
+    """#119: the leading note of a TOC page that was shortened to keep the answer within ``limit``."""
+    return (f"응답이 크기 기준({limit:,}자)을 넘지 않도록 목차(조문 {toc_total:,}개)를 나눠 {start + 1}~{end}번째만 "
+            f"담았습니다(빠진 항목 없이 다음 쪽으로 이어짐). 다음 쪽: {toc_next(end, auto)}. "
+            '조문 하나는 jo, 본문은 sections="full"과 offset/max_chars로 받으세요.')
 
 
 def _toc_detail(toc: dict) -> Optional[dict]:
@@ -650,9 +666,16 @@ def _toc_detail(toc: dict) -> Optional[dict]:
 
 
 def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], with_article: bool = False,
-              toc_source_raw: Optional[str] = None, finish=None) -> dict:
+              toc_source_raw: Optional[str] = None, finish=None, fit_chars: Optional[int] = None,
+              final=None, auto: bool = False) -> dict:
     """TOC brief of a full law response (``with_article``: keep the response's own body and take
-    the TOC from ``toc_source_raw``, the whole-law payload)."""
+    the TOC from ``toc_source_raw``, the whole-law payload).
+
+    ``fit_chars`` (#119; the TOC-only view without ``max_chars``): when the answer as sent (``final``:
+    the result with what the tool adds afterwards, statement included; measured as the MCP SDK's pretty
+    JSON) is over it, the page ends earlier and gains a leading ``size_note``; the rest stays reachable
+    through ``next_offset``. An answer already within it is left exactly as before. ``auto``: sections
+    was omitted (the continuation then names sections="brief")."""
     raw = response.get("raw_content")
     source = toc_source_raw if toc_source_raw is not None else raw
     data = _parse_json(raw)
@@ -661,14 +684,56 @@ def brief_law(response: dict, offset: Optional[int], max_chars: Optional[int], w
         return dict(response)
     start = offset or 0
     first_end = start + len(toc["lexlink_toc"])
+    pages = {first_end: toc}
+    noted = []   # [limit] once the size fit has shortened the page
 
     def build(end: int) -> dict:  # under SLIM_RESPONSE the TOC page shrinks until the guard keeps it whole
-        page = toc if end == first_end else law_toc(source, offset, max_chars, stop=end)
-        return _brief_law_page(response, raw, source, page, with_article)
+        if end not in pages:
+            pages[end] = law_toc(source, offset, max_chars, stop=end)
+        page = pages[end]
+        out = _brief_law_page(response, raw, source, page, with_article, auto)
+        if noted and page.get("next_offset") is not None:
+            out = {"size_note": toc_size_note(noted[0], page["toc_total"], start, end, auto), **out}
+        return out
+
+    if fit_chars and not with_article and max_chars is None:
+        try:
+            first_end = _fit_toc_end(build, final or finish, toc["lexlink_toc"], start, first_end, fit_chars, noted)
+        except Exception:   # the fit is a size courtesy: on any failure serve the page as before
+            logger.warning("TOC size fit skipped", exc_info=True)
+            noted.clear()
+            first_end = start + len(toc["lexlink_toc"])
     return _slim_fit(build, lambda r: r.get("lexlink_toc"), start, first_end, finish)[1]
 
 
-def _brief_law_page(response: dict, raw: Any, source: Any, toc: dict, with_article: bool) -> dict:
+def _fit_toc_end(build, final, entries: list, start: int, end: int, limit: int, noted: list) -> int:
+    """The largest page end (at least one entry) whose answer as sent stays within ``limit``;
+    ``end`` itself when that answer already fits (nothing changes then)."""
+    from .search_budget import text_len
+
+    def size(e: int) -> int:
+        out = build(e)
+        return text_len(final(out) if final else out)
+
+    budget = limit
+    if size(end) <= budget:
+        return end
+    noted.append(limit)
+    for _ in range(8):   # estimate from the entries' pretty-JSON cost, then verify on the real answer
+        over = size(end) - budget
+        if over <= 0 or end - start <= 1:
+            break
+        removed = 0
+        while end - start > 1 and removed < over:
+            end -= 1
+            removed += len(json.dumps(entries[end - start], ensure_ascii=False)) + 6   # ",\n" + 4-space indent
+    while end - start > 1 and size(end) > budget:   # safety net: never leave it over when it can shrink
+        end -= 1
+    return end
+
+
+def _brief_law_page(response: dict, raw: Any, source: Any, toc: dict, with_article: bool,
+                    auto: bool = False) -> dict:
     data = _parse_json(raw)
     toc_detail = _toc_detail(toc)
     out = dict(response)
@@ -686,7 +751,7 @@ def _brief_law_page(response: dict, raw: Any, source: Any, toc: dict, with_artic
             out["truncated_note"] = out["notice"]
             out["truncated_detail"] = [toc_detail]
         return out
-    notice = law_notice(toc["toc_total"], next_offset)
+    notice = law_notice(toc["toc_total"], next_offset, auto)
     out["notice"] = notice
     law = data.get("법령") if isinstance(data.get("법령"), dict) else data
     kept: dict[str, Any] = {}
