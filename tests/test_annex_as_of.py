@@ -717,3 +717,22 @@ def test_a_whole_amount_or_citation_followed_by_another_is_not_read():
     assert res["parsed"] and res["rows"][0]["amounts"] == {"금액": "1,000"}       # a wrapped amount is still joined
     assert ap.parse_fine_table(ap.box_tables(GLUED.replace("나 법", "1의2. 법").replace("가. 법", "1. 법")
                                              .replace("다. 법", "2. 법"))[0])["rows"][1]["label"] == "1의2."
+
+
+LAW_RULE_COLUMN = """┌──────┬──────┬────┐
+│위반행위    │해당 법규정 │금액    │
+├──────┼──────┼────┤
+│1. 법 제12조│법 제39조   │        │
+│ 가. 1차    │            │1천만원 │
+│ 나. 2차    │            │500만원 │
+│2. 법 제14조│법 제39조   │400만원 │
+└──────┴──────┴────┘"""
+
+
+def test_a_column_titled_haedang_beopgyujeong_is_the_basis_on_as_of_reads():
+    # as 남녀고용평등법시행령 별표 (2001): the citation is never read as an amount
+    res = ap.annex_rows(unit(LAW_RULE_COLUMN))
+    assert res["parsed"] and res["columns"]["basis"] == "해당법규정" and res["columns"]["amounts"] == ["금액"]
+    one, two = res["rows"]
+    assert one["basis"] == "법 제39조" and one["amounts"] == {} and [s["amounts"]["금액"] for s in one["sub_rows"]] == ["1천만원", "500만원"]
+    assert two["amounts"] == {"금액": "400만원"}

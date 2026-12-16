@@ -1646,7 +1646,7 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
     """Parse one box table of 위반행위 | 근거 법조문 | 차수별 금액... into
     {columns: {violation, basis, amounts: [labels]}, unit, rows}, or None when the layout is not recognised
     with certainty (no 위반행위 column, a data line whose cell count differs, a row that cannot be started).
-    ``wide_basis`` (as_of reads, #124): a column titled "해당 법조문"/"법조문" (older tables) is the 근거 column too."""
+    ``wide_basis`` (as_of reads, #124): a column titled "해당 법조문"/"법조문"/"해당 법규정" (older tables) is the 근거 column too."""
     body = lines[1:]
     sep_idx = next((i for i, s in enumerate(body) if s.startswith("├")), None)
     if sep_idx is None:
@@ -1683,7 +1683,7 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
     vi = next((i for i, t in enumerate(squash) if "위반행위" in t), None)
     if vi is None:
         return None
-    bi = next((i for i, t in enumerate(squash) if ("근거" in t or (wide_basis and "법조문" in t)) and i != vi), None)
+    bi = next((i for i, t in enumerate(squash) if ("근거" in t or (wide_basis and ("법조문" in t or "법규정" in t))) and i != vi), None)
     amt = [i for i in range(n) if i not in (vi, bi)]
     if not amt or any(not labels[i] for i in amt):
         return None
