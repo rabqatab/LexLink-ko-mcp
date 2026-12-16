@@ -1638,11 +1638,34 @@ def _kind_of(label: str) -> str:
     return "digit" if label[:1].isdigit() else "hangul"
 
 
+_HANGUL_LEADS = "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"   # 가 나 다 … 하, then 거 너 … 허, 고 … 호, 구 … 후, 그 … 흐, 기 … 히
+_LEAD_INDEX = {0: 0, 2: 1, 3: 2, 5: 3, 6: 4, 7: 5, 9: 6, 11: 7, 12: 8, 14: 9, 15: 10, 16: 11, 17: 12, 18: 13}
+_VOWELS = (0, 4, 8, 13, 18, 20)     # ㅏ ㅓ ㅗ ㅜ ㅡ ㅣ
+
+
+def next_hangul_label(label: Optional[str]) -> Optional[str]:
+    """The 목-style label after ``label`` ("투." -> "푸", "하." -> "거"), None when ``label`` is not one."""
+    m = re.fullmatch(r"([가-힣])\.", label or "")
+    if not m:
+        return None
+    code = ord(m.group(1)) - 0xAC00
+    lead, vowel, tail = code // 588, (code % 588) // 28, code % 28
+    if tail or lead not in _LEAD_INDEX or vowel not in _VOWELS:
+        return None
+    li, vi = _LEAD_INDEX[lead] + 1, _VOWELS.index(vowel)
+    if li == len(_LEAD_INDEX):
+        li, vi = 0, vi + 1
+        if vi == len(_VOWELS):
+            return None
+    lead_code = sorted(_LEAD_INDEX, key=_LEAD_INDEX.get)[li]
+    return chr(0xAC00 + lead_code * 588 + _VOWELS[vi] * 28)
+
+
 def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dict]:
     """Parse one box table of 위반행위 | 근거 법조문 | 차수별 금액... into
     {columns: {violation, basis, amounts: [labels]}, unit, rows}, or None when the layout is not recognised
     with certainty (no 위반행위 column, a data line whose cell count differs, a row that cannot be started).
-    ``wide_basis`` (as_of reads, #124): a column titled "해당 법조문"/"법조문" (older tables) is the 근거 column too."""
+    ``wide_basis`` (#124, #126): a column titled "해당 법조문"/"법조문" (older tables) is the 근거 column too."""
     body = lines[1:]
     sep_idx = next((i for i, s in enumerate(body) if s.startswith("├")), None)
     if sep_idx is None:
@@ -1721,24 +1744,33 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
         tgt["basis"] = cur + (" " if cur in ("법", "영", "이 법", "이 영") else "") + piece
 
     data_off = 1 + sep_idx      # index of data[0] inside ``lines`` (lines[0] is the top border)
+    gap = False     # an all-blank line since the last line with text (rows of heavy-line tables are set apart so)
     for idx, (s, c) in enumerate(drows):
         abs_i = data_off + idx
         if c is None:
             if s.startswith("├"):
                 need_new, sub = True, None
                 later_sep = later_sep or idx > 0
+            gap = False
             continue
         if not any(x.strip() for x in c):
+            gap = parent is not None
             continue
+        after_gap, gap = gap, False
         if len(c) != n:   # merged amount cell: the one amount applies to every 차수 column
             c = c[:2] + [c[2]] * (n - 2)
         v = c[vi].strip()
         is_top = bool(v and _TOP_RE.match(v))
         lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2})\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
         label = lab.group(1) if lab else None
+        if after_gap and not lab and parent is not None and v and (nxt := next_hangul_label(parent["label"])) \
+                and re.match(nxt + r"\s", v) and any(c[i].strip() for i in amt):
+            # #126: a row whose label lost its "." (정보통신망법 시행령 별표 9: "푸 법 제64조…" after "투."): set apart by a
+            # blank line, the very next label in order, and its own amounts. The label is kept as printed ("푸").
+            label, is_top = nxt, True
         # a "가." under a numbered row is that row's sub-row, not a new top-level row
         as_sub = parent is not None and top_kind is not None and is_top and _kind_of(label) != top_kind
-        # wide_basis (as_of reads): a table continued from the previous page starts with a 하위 행 ("1)"); the next
+        # wide_basis: a table continued from the previous page starts with a 하위 행 ("1)"); the next
         # "2)" is its sibling, not its 하위 행
         sib = bool(wide_basis and parent is not None and label and parent["label"]
                    and _SUB_RE.match(parent["label"] + " ") and _SUB_RE.match(v) and _depth(label) == _depth(parent["label"]))
@@ -1766,6 +1798,12 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
             continue
         tgt = sub if sub is not None else parent       # a wrapped continuation of the open cell
         if tgt is None:
+            return None
+        # #126: after a blank line, a line without a row label that brings another amount or 근거 to a cell that
+        # already has one is a row of its own whose label is misprinted (정보통신망법 시행령 별표 9: "푸 법 제64조…"
+        # without its "."); joining it would give "300300". Not read with certainty.
+        if after_gap and (any(c[i].strip() and tgt["amounts"].get(labels[i]) for i in amt)
+                          or (bi is not None and c[bi].strip() and (tgt.get("basis") or parent.get("basis")))):
             return None
         parent["_span"][1] = abs_i
         if v:
@@ -1856,12 +1894,12 @@ def _tables_of(text: str, normalize: bool) -> tuple[list[Optional[dict]], list[l
     return parsed, [[ln.strip() for ln in lines[a:b + 1]] for a, b in spans]
 
 
-def fine_rows_for(unit: dict, article: int, branch: int = 0, normalize: bool = False) -> dict:
+def fine_rows_for(unit: dict, article: int, branch: int = 0, normalize: bool = True) -> dict:
     """{parsed, tables, parsed_tables, rows, unit, columns, warnings} for one 별표: its rows whose 위반행위 names
     법 제N조 (the row's own wording; when only a 하위 행 names it, that 하위 행 alone is returned under its parent).
     ``parsed`` is false unless every box table of the 별표 was read with certainty (and there is one).
-    ``normalize`` (as_of reads, #124) also reads tables drawn with heavy/mixed box lines; off by default so the
-    current-text answer stays as it was."""
+    ``normalize`` (#124 for as_of reads; #126 for current reads too): heavy/mixed box lines, a "법조문" 근거 column
+    and a table continued from the previous page are read. False is the reader before #126 (tests only)."""
     text = byeolpyo_text(unit)
     tables, raw_tables = _tables_of(text, normalize)
     parsed = [t for t in tables if t]

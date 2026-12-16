@@ -106,14 +106,19 @@ class Fake:
                 page = int(params.get("page") or 1)
                 return self._answer(rows[(page - 1) * 100: page * 100], len(rows))
             q = (params.get("query") or "").replace(" ", "")
-            rows = [r for r in Fake.rows if q in r["법령명한글"].replace(" ", "")]
+            rows = [r for r in Fake.rows if q in r["법령명한글"].replace(" ", "")
+                    or (params.get("target") == "law" and q and q == r.get("법령약칭명", "").replace(" ", ""))]
+            if params.get("efYd"):        # 시행일 range "A~B"
+                lo, hi = params["efYd"].split("~")
+                rows = [r for r in rows if lo <= r["시행일자"] <= hi]
             if Fake.add_current:
                 ids = {r["법령ID"] for r in rows}
                 rows += [r for r in Fake.rows if r["법령ID"] in ids and r["현행연혁코드"] == "현행" and r not in rows]
             if params.get("nw") == "3":
                 rows = [r for r in rows if r["현행연혁코드"] == "현행"]
             rows.sort(key=lambda r: r["시행일자"], reverse=True)
-            rows.sort(key=lambda r: r["법령명한글"])       # stable: name, then newest 시행일 first
+            if params.get("sort") != "efdes":
+                rows.sort(key=lambda r: r["법령명한글"])       # stable: name, then newest 시행일 first
             return self._answer(rows[:Fake.page_size], len(rows))
         key = (str(params.get("MST")), str(params.get("efYd")))
         if key not in Fake.bodies:
@@ -169,10 +174,10 @@ def test_normalize_box_keeps_lengths_and_reads_heavy_tables():
     assert na["amounts"]["1차"] == "20"
 
 
-def test_fine_rows_default_path_is_unchanged_and_normalize_is_opt_in():
+def test_fine_rows_reads_heavy_lines_on_the_current_path_too():
     u = unit(HEAVY_SHAPE)
-    assert ap.fine_rows_for(u, 14, 0)["parsed"] is False            # current-text behaviour kept (#124 regression rule)
-    res = ap.fine_rows_for(u, 14, 0, normalize=True)
+    assert ap.fine_rows_for(u, 14, 0, normalize=False)["parsed"] is False     # the reader before #126
+    res = ap.fine_rows_for(u, 14, 0)        # #126: the current (no as_of) path reads heavy/mixed lines too
     assert res["parsed"] and [r["label"] for r in res["rows"]] == ["나."]
     assert res["rows"][0]["source_lines"][0].startswith("┃나.")     # the published (heavy) line, not the normalized one
     assert res["header_lines"][0].startswith("┏")
@@ -622,3 +627,176 @@ def test_stale_staged_date_of_an_older_mst_is_picked_as_law_as_of_and_said(fake)
         assert out["staged"]["later_date_of_staged_mst"] is True
         assert out["announced_later_in_force"]["mst"] == "9018"
         assert "나중에 공포된 MST 9018" in out["statement"] and any("law_as_of 규칙" in w for w in out["warnings"])
+
+
+# rows of heavy-line tables are set apart by blank lines; one row's label lost its "." (as 정보통신망법 시행령 별표 9)
+GAP_SHAPE = """┏━━━━━━━━━━━━━┯━━━━━━━━━━━┯━━━┯━━━┓
+┃위반행위                  │근거 법조문           │1회   │2회   ┃
+┠─────────────┼───────────┼───┼───┨
+┃                          │                      │      │      ┃
+┃투. 법 제64조제2항에 따른 │법 제76조제4항제23호  │300   │600   ┃
+┃자료를 내지 않은 경우     │                      │      │      ┃
+┃                          │                      │      │      ┃
+┃푸 법 제64조제3항에 따른  │법 제76조제4항제24호  │300   │600   ┃
+┃검사를 거부한 경우        │                      │      │      ┃
+┃                          │                      │      │      ┃
+┃후. 법 제65조를 위반한 경 │법 제76조제4항제25호  │100   │200   ┃
+┃우                        │                      │      │      ┃
+┗━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━┷━━━┛
+"""
+
+
+def test_a_row_whose_label_lost_its_dot_is_its_own_row_never_joined():
+    res = ap.fine_rows_for(unit(GAP_SHAPE), 64, 0)
+    assert res["parsed"]
+    assert [(r["label"], r["basis"], r["amounts"]) for r in res["rows"]] == [
+        ("투.", "법 제76조제4항제23호", {"1회": "300", "2회": "600"}),
+        ("푸", "법 제76조제4항제24호", {"1회": "300", "2회": "600"})]      # never "300300"
+    assert ap.next_hangul_label("투.") == "푸" and ap.next_hangul_label("하.") == "거" and ap.next_hangul_label("1.") is None
+
+
+def test_an_unlabelled_row_after_a_blank_line_is_not_read():
+    # not the next label in order: the line cannot be placed with certainty, so the table is not read
+    bad = GAP_SHAPE.replace("┃푸 법 제64조제3항에 따른  ", "┃법 제64조제3항에 따른    ")
+    assert ap.fine_rows_for(unit(bad), 64, 0)["parsed"] is False
+    assert ap.annex_rows(unit(bad))["parsed"] is False
+
+
+# ---------------------------------------------------------------------------
+# #129 follow-ups
+# ---------------------------------------------------------------------------
+
+def _same_name_laws():
+    """근로기준법-like: an older 법령ID of the same name (in force until 1997), the current one from 1997-03-13."""
+    old = [row("근로시험법", "999050", "8501", "19900101", "19891201"),
+           row("근로시험법", "999050", "8601", "19970313", "19970313", "연혁")]   # its repeal date row (no body needed)
+    new = [row("근로시험법", "999051", "9701", "19970313", "19970313", "연혁"),
+           row("근로시험법", "999051", "9901", "20260101", "20251201", "현행")]
+    Fake.rows = old + new
+    old[1]["제개정구분명"] = "폐지"
+    lb = law_body()["법령"]
+    Fake.bodies = {(m, ef): {"법령": {**lb, "기본정보": {"법령명_한글": "근로시험법", "시행일자": ef}}}
+                   for m, ef in (("8501", "19900101"), ("9701", "19970313"), ("9901", "20260101"))}
+
+
+def test_penalties_as_of_follows_the_same_name_predecessor_within_five(fake):
+    _same_name_laws()
+    Fake.page_size = 1          # the newest-first name page lists only the current 법령ID: one more search finds the old one
+    out = fake("article_penalties", law_name="근로시험법", article=45, as_of="19950101")
+    assert out["status"] == "ok" and out["law"]["law_id"] == "999050" and out["law"]["mst"] == "8501"
+    assert out["same_name_predecessor"] == {"law_id": "999050", "replaced_law_id": "999051", "law_name": "근로시험법"}
+    assert any("구법(법령ID 999050)이 시행 중이었습니다" in w for w in out["warnings"])
+    assert any("same_name_laws): 999051" in w for w in out["warnings"])
+    assert out["upstream_calls"] <= 5 and len(Fake.calls) <= 5
+    assert [p.get("efYd") for e, p in Fake.calls if e == "/DRF/lawSearch.do"][2] == "19000101~19970312"
+    by_id = fake("article_penalties", law_id="999051", article=45, as_of="19950101")    # by 법령ID: never followed (law_as_of)
+    assert by_id["status"] == "error" and by_id["reason"] == "BEFORE_FIRST_ENFORCEMENT"
+    old_id = fake("article_penalties", law_id="999050", article=45, as_of="19950101")
+    assert old_id["law"]["mst"] == "8501"
+
+
+def test_penalties_as_of_predecessor_over_the_cap_is_call_budget(fake, monkeypatch):
+    import lexlink.upstream_count as uc
+    orig = uc.count_logical_call
+    n = []
+
+    def first_costs_three():          # name search 3 + history 1: no room for the same-name search, its history and the body
+        orig()
+        if not n:
+            n.append(1)
+            orig()
+            orig()
+    _same_name_laws()
+    Fake.page_size = 1
+    monkeypatch.setattr(uc, "count_logical_call", first_costs_three)
+    out = fake("article_penalties", law_name="근로시험법", article=45, as_of="19950101")
+    assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
+    assert "같은 이름의 구법" in out["message"] and any("law_id로 다시 호출" in h for h in out["hints"])
+    assert not services()           # no body of another date read
+
+
+def test_penalties_as_of_restores_same_name_laws_or_says_it_was_not_checked(fake):
+    _same_name_laws()
+    # the newest-first name page (3 rows) holds the current 법령ID's newest row and its 시행령's; the name-sorted page
+    # holds the law's own rows, the older 법령ID's too
+    Fake.rows += [row("근로시험법 시행령", "999052", "9902", "20260101", "20251201", "현행", "대통령령"),
+                  row("근로시험법 시행령", "999052", "9802", "20250101", "20241201", "연혁", "대통령령")]
+    Fake.page_size = 3
+    out = fake("article_penalties", law_name="근로시험법", article=45, as_of="20260301")     # no 과태료: calls to spare
+    assert out["law"]["law_id"] == "999051"
+    assert any(w.startswith("같은 이름의 다른 법령ID가 있습니다(same_name_laws): 999050") for w in out["warnings"])
+    searches = [p for e, p in Fake.calls if e == "/DRF/lawSearch.do"]
+    assert searches[-1].get("sort") is None and out["upstream_calls"] == 4 <= 5
+    full = fake("article_penalties", law_name="근로시험법", article=45)         # the current-text answer says the same
+    assert any("same_name_laws): 999050" in w for w in full["warnings"])
+    Fake.page_size = 100    # the page lists every row: no extra search
+    out = fake("article_penalties", law_name="근로시험법", article=45, as_of="20260301")
+    assert any("same_name_laws): 999050" in w for w in out["warnings"]) and out["upstream_calls"] == 3
+
+
+def test_penalties_as_of_same_name_note_when_the_cap_is_used_by_the_decree(fake):
+    Fake.page_size = 3      # name page: 시험법 시행령 rows (newest first) and the law's own newest row only
+    Fake.rows = LAW_ROWS + DEC_ROWS + [row(LAW, "999009", "1001", "19900101", "19891201")]
+    out = fake("article_penalties", law_name=LAW, article=14, as_of="20160301")
+    assert out["upstream_calls"] == 5 and out["fine_schedule_source"]["mst"] == "4002"
+    assert any("호출 상한 때문에 확인하지 못했습니다" in w for w in out["warnings"])
+
+
+def _staged_law():
+    # MST 7001 is staged (2018-01-01 and 2019-01-01); 7002 and 7003 were promulgated later on the same day and came into
+    # force before 2019-01-01. law_as_of's announcement_order_inversion names the latest (공포일자, 공포번호): 7003
+    Fake.rows = [row("단계시험법", "999070", "7001", "20190101", "20170101"),
+                 row("단계시험법", "999070", "7001", "20180101", "20170101"),
+                 row("단계시험법", "999070", "7002", "20180901", "20180601"),
+                 row("단계시험법", "999070", "7003", "20180701", "20180601"),
+                 row("단계시험법", "999070", "7101", "20260101", "20251201", "현행")]
+    lb = law_body()["법령"]
+    Fake.bodies = {("7001", "20190101"): {"법령": {**lb, "기본정보": {"법령명_한글": "단계시험법", "시행일자": "20190101"}}}}
+
+
+def test_penalties_as_of_stale_staged_version_warns_and_names_law_as_of_mst(fake):
+    _staged_law()
+    out = fake("article_penalties", law_name="단계시험법", article=45, as_of="20190201")
+    assert out["law"]["mst"] == "7001" and out["law"]["effective_date"] == "20190101"
+    assert out["versions_used"]["law"]["announced_later_in_force"]["mst"] == "7003"
+    assert any(w.startswith("확인 필요: 법: law_as_of 규칙") and "MST 7003" in w for w in out["warnings"])
+    la = fake("law_as_of", law_name="단계시험법", as_of="20190201")
+    assert la["announcement_order_inversion"]["earlier_effective_version"]["mst"] == "7003"
+
+
+def test_annex_as_of_unregistered_decree_abbreviation_resolves_cold_within_five(fake):
+    import lexlink.resolver as resolver_mod
+    for r_ in LAW_ROWS:
+        r_["법령약칭명"] = "시험약칭법"
+    try:
+        resolver_mod._resolver = resolver_mod.LawNameResolver()        # cold: nothing learned
+        cold = fake("annex_as_of", law_name="시험약칭법 시행령", annex_no=2, as_of="20160301")
+        assert cold["status"] == "ok" and cold["version"]["mst"] == "4002" and cold["upstream_calls"] <= 5
+        assert cold["law"]["law_name"] == DEC and any("법령약칭명" in w for w in cold["warnings"])
+        warm = fake("annex_as_of", law_name="시험약칭법 시행령", annex_no=2, as_of="20160301")   # the 약칭 is learned now
+        assert (warm["version"], warm.get("rows"), warm["warnings"]) == (cold["version"], cold.get("rows"), cold["warnings"])
+    finally:
+        for r_ in LAW_ROWS:
+            r_["법령약칭명"] = ""
+        resolver_mod._resolver = resolver_mod.LawNameResolver()
+
+
+def test_annex_as_of_predecessor_wording_and_not_found(fake):
+    _same_name_laws()
+    Fake.rows[1]["시행일자"] = "19920101"          # the old 법령ID repealed on 1992-01-01
+    out = fake("annex_as_of", law_name="근로시험법", annex_no=2, as_of="19950101")
+    assert out["reason"] == "AFTER_REPEAL" and out["same_name_predecessor"]["law_id"] == "999050"
+    assert any("구법(법령ID 999050)도 그날 이미 폐지된 뒤였습니다" in w for w in out["warnings"])
+    assert not any("시행 중이었습니다" in w for w in out["warnings"])
+    nf = fake("annex_as_of", law_name="근로시험법", annex_no=2, as_of="19910101")      # the old body has no 별표
+    assert nf["reason"] == "ANNEX_NOT_FOUND" and "같은 이름의 구법 법령ID 999050" in nf["message"]
+
+
+def test_annex_as_of_before_first_names_same_name_laws_of_another_lineage(fake):
+    other = [row("직제시험규칙", "999080", "8801", "19990101", "19990101", "연혁", "농림부령")]
+    cur = [row("직제시험규칙", "999081", "9811", "20130324", "20130324", "현행", "해양부령")]
+    Fake.rows = other + cur
+    out = fake("annex_as_of", law_name="직제시험규칙", annex_no=1, as_of="20000101")
+    assert out["reason"] == "BEFORE_FIRST_ENFORCEMENT"
+    assert "같은 이름·같은 법령구분의 구법도 그날 시행 중이지 않았습니다" in out["statement"]
+    assert "999080(농림부령)" in out["statement"]
