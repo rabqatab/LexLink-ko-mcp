@@ -7,23 +7,24 @@ alone never concludes "overruled". With the variable unset (or the file unusable
 
 Grades (#132): a ``verified`` edge (both extraction paths agree) is the only one that decides ``dataset_check.status``
 (``agrees*`` / ``dataset_only``). ``single_source`` (one path) and ``manual`` (a user decision on a judgment that does
-not use the words 변경/폐기) edges are grade ``needs_check`` (확인 필요): without a verified edge they give
-``dataset_needs_check`` plus a ``statement`` asking to read the original text, never an overruling conclusion.
-``conflict`` edges (the paths disagree on a detail) are grade ``conflict``. Each edge's ``grade_reason`` says why:
+not use the words 변경/폐기) edges are grade ``needs_check`` (확인 필요): without a verified or conflict edge they
+give ``dataset_needs_check``; without a verified edge always a ``statement`` asking to read the original text, never
+an overruling conclusion. ``conflict`` edges (the paths disagree on a detail) are grade ``conflict`` and outrank
+needs_check (precedence verified > conflict > needs_check). Each edge's ``grade_reason`` says why:
 ``both_paths`` (verified), ``declaration_only`` / ``reference_only`` (single_source by its one path: the 변경 선언 문장 or
 the 참조판례 (변경) mark), ``single_source`` (path not given), ``manual``, ``conflict``.
 
-Block list (#132): ``LEXLINK_OVERRULE_GRAPH_BLOCK`` may name a text file of ``edge_id`` values (one per line, first
-token; blank lines and ``#`` comments ignored). Those lines are left out at load time and counted (``blocked_edges``
-next to ``dataset_version`` in every ``dataset_check``; null when no block list is set), so a frozen dataset file is
-never edited. A block list that is set but unreadable turns the dataset off (with a warning) rather than serve
-edges known to be wrong.
+Block list (#132): ``LEXLINK_OVERRULE_GRAPH_BLOCK`` may name a text file of ``edge_id`` values (UTF-8, BOM allowed;
+each non-blank line exactly one ``ovr-`` + 16 hex id, ``#`` comments ignored). Those lines are left out at load time and
+counted (``blocked_edges`` next to ``dataset_version`` in every ``dataset_check``; null when no block list is set), so
+a frozen dataset file is never edited. A block list that is set but unreadable or malformed turns the dataset off
+(with a warning) rather than serve edges known to be wrong; listed ids missing from the graph are logged.
 
 Line format (unknown fields ignored)::
 
     {"overruling": {"case_no", "decided_on", "en_banc", ...},
      "overruled": {"case_no", "case_no_raw", "case_no_list", ...},
-     "scope": "full|to_extent_inconsistent|partial|unknown", "quote": "...",
+     "scope": "full|to_extent_inconsistent|partial|unknown", "quote": "...", "quote_span": {"field", "start", "end"},
      "sources": [...], "dataset_version": "...", "status": "verified|single_source|manual|conflict",
      "edge_id": "...", "method": "...", "paths": [...], "tags": [...],
      "manual": {"by", "decided_on", "basis", "basis_quote", "basis_span", "note"}}   # manual edges only (v0.2)
@@ -39,6 +40,7 @@ import copy
 import json
 import logging
 import os
+import re
 import threading
 from typing import Any, Iterable, Optional
 
@@ -48,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 ENV_VAR = "LEXLINK_OVERRULE_GRAPH"
 BLOCK_ENV_VAR = "LEXLINK_OVERRULE_GRAPH_BLOCK"
+EDGE_ID_RE = re.compile(r"ovr-[0-9a-f]{16}")   # the only token a block list line may hold
 STATUSES = ("verified", "manual", "single_source", "conflict")   # also the edge order in dataset_check
 NEEDS_CHECK_STATUSES = ("single_source", "manual")
 GRADES = {"verified": "verified", "manual": "needs_check", "single_source": "needs_check", "conflict": "conflict"}
@@ -99,12 +102,16 @@ def _opt(v: Any, n: int) -> Optional[str]:
     return _short(_s(v), n) or None
 
 
+def _span(v: Any) -> Optional[dict]:
+    return {k: (_short(v.get(k), TAG_MAX) if k == "field" else v.get(k)) for k in ("field", "start", "end")} \
+        if isinstance(v, dict) else None
+
+
 def _manual(v: Any) -> Optional[dict]:
     """The manual decision's rationale (who, when, which sentence); None when the line has no ``manual`` object."""
     if not isinstance(v, dict):
         return None
-    span = v.get("basis_span")
-    span = {k: span.get(k) for k in ("field", "start", "end")} if isinstance(span, dict) else None
+    span = _span(v.get("basis_span"))
     return {"by": _opt(v.get("by"), SOURCE_REF_MAX), "decided_on": _opt(v.get("decided_on"), SOURCE_REF_MAX),
             "basis": _opt(v.get("basis"), SOURCE_REF_MAX), "basis_quote": _opt(v.get("basis_quote"), QUOTE_MAX),
             "basis_span": span, "note": _opt(v.get("note"), QUOTE_MAX)}
@@ -151,6 +158,7 @@ def _parse_edge(obj: Any) -> Any:
         "overruling": {"case_no": ing_no, "decided_on": ing.get("decided_on"), "en_banc": ing.get("en_banc")},
         "scope": scope if scope in SCOPES else "unknown",
         "quote": quote,
+        "quote_span": _span(obj.get("quote_span")),
         "status": status,
         "grade": GRADES[status],
         "grade_reason": None,
@@ -188,12 +196,24 @@ class OverruleGraph:
             logger.warning("%s=%s: %s; continuing without the dataset", ENV_VAR, path, why)
 
     def _read_block(self, path: str, block_path: str) -> Optional[set[str]]:
+        """The listed edge_ids, or None (dataset off) when the file cannot be read or any line is not exactly one
+        ``ovr-`` + 16 hex token: a comma list, quotes, a JSON array or two ids on a line must not half-apply."""
         try:
-            with open(block_path, "r", encoding="utf-8") as f:
-                return {t.split()[0] for t in (ln.split("#", 1)[0] for ln in f) if t.strip()}
-        except (OSError, UnicodeDecodeError) as e:
+            with open(block_path, "r", encoding="utf-8-sig") as f:   # a BOM must not hide the first id
+                lines = f.read().splitlines()
+        except (OSError, UnicodeError) as e:
             self._warn(path, f"block list {BLOCK_ENV_VAR}={block_path} unreadable ({type(e).__name__})")
             return None
+        ids: set[str] = set()
+        for n, ln in enumerate(lines, 1):
+            tok = ln.split("#", 1)[0].strip()
+            if not tok:
+                continue
+            if not EDGE_ID_RE.fullmatch(tok):
+                self._warn(path, f"block list {BLOCK_ENV_VAR}={block_path} line {n} is not one edge_id")
+                return None
+            ids.add(tok)
+        return ids
 
     def _load(self, path: str, block_path: str = "") -> None:
         try:
@@ -273,8 +293,10 @@ class OverruleGraph:
             logger.warning("%s=%s: skipped %d line(s) with an unknown status %s", ENV_VAR, path,
                            sum(unknown.values()), self._stats["unknown_status"])
         if block_path:
-            logger.info("%s: blocked %d edge(s) of %s; %d listed id(s) not in the file", BLOCK_ENV_VAR, blocked,
-                        path, len(block - hit))
+            logger.info("%s: blocked %d edge(s) of %s", BLOCK_ENV_VAR, blocked, path)
+            if block - hit:   # a typo or an id from another dataset version: the edge it meant is still served
+                logger.warning("%s: %d listed edge_id(s) not in %s: %s", BLOCK_ENV_VAR, len(block - hit), path,
+                               ", ".join(sorted(block - hit)[:20]))
         self._index, self._versions, self._warned = index, sorted(versions), None
         self._blocked = blocked if block_path else None
 
@@ -314,8 +336,14 @@ def _needs_check_statement(edges: list[dict]) -> str:
               "single_source": "단일 출처", "manual": "수동 판단"}
     kinds = [f"{lab} {n}건" for r, lab in labels.items() if (n := sum(e["grade_reason"] == r for e in unv))]
     by = ", ".join(dict.fromkeys(e["overruling"]["case_no"] for e in unv))
-    return (f"데이터셋에 검증되지 않은 판례 변경 간선({', '.join(kinds)}; 변경 판결로 적힌 것: {by})이 있습니다. "
-            "확인 필요 등급이며 이 간선만으로 변경 여부를 정하지 않습니다. 원문을 확인하세요.")
+    out = (f"데이터셋에 검증되지 않은 판례 변경 간선({', '.join(kinds)}; 데이터셋이 변경 판결로 추정한 것: {by})이 있습니다. "
+           "확인 필요 등급이며 이 간선만으로 변경 여부를 정하지 않습니다. 원문을 확인하세요.")
+    manual_tags = {t for e in unv if e["status"] == "manual" for t in e["tags"]}
+    if any(e["status"] == "manual" for e in unv):
+        notes = [n for t, n in (("wording_not_overrule", "판결문에 '변경·폐기' 표현 없음"),
+                                ("list_open", "대상 목록이 '등'으로 열려 있음")) if t in manual_tags]
+        out += f" 수동 판단 간선: {', '.join(notes + ['변호사 검토 전'])}."
+    return out
 
 
 def _keys_of(texts: Iterable[Any]) -> set:
@@ -332,8 +360,10 @@ def dataset_check(keys: Iterable[CaseKey], live_status: Optional[str],
     is configured/usable. ``live_status`` is the live ``overruling_status`` (None when the scan did not run);
     ``live_overruling`` the case numbers of the decisions the live scan named as overruling (to tell ``agrees``
     from ``agrees_different_overruling``). A ``verified`` edge always decides the status; a conflicting edge next to
-    it only sets ``dataset_has_conflict``. Without one, ``single_source``/``manual`` edges give ``dataset_needs_check``
-    (``live_only`` when the live scan found the overruling) and ``statement``; only then ``conflict_in_dataset``."""
+    it only sets ``dataset_has_conflict``. Without one, a ``conflict`` edge gives ``conflict_in_dataset``; without
+    either, ``single_source``/``manual`` edges give ``dataset_needs_check`` (``live_only`` when the live scan found the
+    overruling). Precedence verified > conflict > needs_check for ``status`` and ``grade``; ``needs_check_edges`` and
+    ``statement`` report needs_check edges whenever there is no verified edge."""
     snap = _GRAPH.snapshot()
     if snap is None:
         return None
@@ -357,15 +387,15 @@ def dataset_check(keys: Iterable[CaseKey], live_status: Optional[str],
                 status = AGREES_UNMATCHED
             else:
                 status = AGREES if live_keys & ds_keys else AGREES_DIFFERENT
+    elif any(e["status"] == "conflict" for e in edges):
+        status = CONFLICT   # outranks needs_check edges (#132 review M2); statement/needs_check_edges still report them
     elif any(e["grade"] == "needs_check" for e in edges):
         status = LIVE_ONLY if live else NEEDS_CHECK   # never decides: the live scan or the original text does
-    elif any(e["status"] == "conflict" for e in edges):
-        status = CONFLICT
     else:
         status = LIVE_ONLY if live else NOT_IN_DATASET
     n_check = sum(e["grade"] == "needs_check" for e in edges)
     has_conflict = any(e["status"] == "conflict" for e in edges)
-    grade = "verified" if verified else "needs_check" if n_check else "conflict" if has_conflict else None
+    grade = "verified" if verified else "conflict" if has_conflict else "needs_check" if n_check else None
     used = sorted({e["dataset_version"] for e in edges if e["dataset_version"]}) or versions
     return {"status": status, "grade": grade, "needs_check_edges": n_check,
             "statement": _needs_check_statement(edges) if n_check and not verified else None,

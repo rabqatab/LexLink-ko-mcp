@@ -108,7 +108,7 @@ def test_edge_is_compact_and_quote_truncated(monkeypatch, tmp_path):
     ds = og.dataset_check([KEY], None)
     e = ds["edges"][0]
     assert len(e["quote"]) == og.QUOTE_MAX + 1 and e["quote"].endswith("…")
-    assert set(e) == {"overruling", "scope", "quote", "status", "grade", "grade_reason", "edge_id", "method", "paths",
+    assert set(e) == {"overruling", "scope", "quote", "quote_span", "status", "grade", "grade_reason", "edge_id", "method", "paths",
                       "tags", "sources", "dataset_version"}   # "manual" only on a line that has one
     assert ds["blocked_edges"] is None   # no block list set
     assert e["grade"] == "verified" and e["grade_reason"] == "both_paths" and e["edge_id"] is None and e["method"] is None and e["paths"] == e["tags"] == []
@@ -241,8 +241,9 @@ def _verdict(live, ds):
     return out["citations"][0], calls["n"]
 
 
-def _ds(status):
-    return {"status": status, "edges": [{"status": "verified"}], "dataset_version": "v", "note": og.DRAFT_NOTE}
+def _ds(status, edges=("verified",)):
+    return {"status": status, "edges": [{"status": x} for x in edges], "dataset_version": "v", "note": og.DRAFT_NOTE,
+            "needs_check_edges": sum(x in og.NEEDS_CHECK_STATUSES for x in edges)}
 
 
 @pytest.mark.parametrize("live", [ps.NONE_FOUND, ps.INCOMPLETE, ps.POSSIBLE])
@@ -433,7 +434,7 @@ def v02(status="verified", overruled="94므1713", **over):
     (["single_source", "manual"], ps.NONE_FOUND, "dataset_needs_check", "needs_check", 2, True),
     (["manual", "verified"], ps.NONE_FOUND, "dataset_only", "verified", 1, False),   # verified decides
     (["single_source", "verified"], ps.OVERRULED_FOUND, "agrees", "verified", 1, False),
-    (["manual", "conflict"], ps.NONE_FOUND, "dataset_needs_check", "needs_check", 1, True),
+    (["manual", "conflict"], ps.NONE_FOUND, "conflict_in_dataset", "conflict", 1, True),   # review M2
     (["conflict"], ps.NONE_FOUND, "conflict_in_dataset", "conflict", 0, False),
     (["verified"], ps.NONE_FOUND, "dataset_only", "verified", 0, False),
     ([], ps.NONE_FOUND, "not_in_dataset", None, 0, False),
@@ -547,10 +548,10 @@ def test_v01_file_loads_the_same(monkeypatch, tmp_path, caplog):
 
 def test_needs_check_citation_verdict_is_ambiguous_never_overruled():
     for live in (ps.NONE_FOUND, ps.INCOMPLETE, ps.POSSIBLE):
-        c, n = _verdict(live, _ds("dataset_needs_check"))
+        c, n = _verdict(live, _ds("dataset_needs_check", ("manual",)))
         assert c["verdict"] == "ambiguous" and "dataset_unverified_edge" in c["reasons"] and n == 1
         assert "dataset_overruled_live_unconfirmed" not in c["reasons"]
-    c, _ = _verdict(ps.OVERRULED_FOUND, _ds("live_only"))   # the live evidence decides; the edge adds nothing
+    c, _ = _verdict(ps.OVERRULED_FOUND, _ds("live_only", ("single_source",)))   # the live evidence decides; the edge adds nothing
     assert c["verdict"] == "overruled" and "dataset_unverified_edge" not in c["reasons"]
     assert "dataset_corroborates_overruling" not in c["reasons"]
 
@@ -604,10 +605,10 @@ def test_statement_splits_single_source_paths(monkeypatch, tmp_path):
 
 def _blocked_fixture(tmp_path):
     """Synthetic graph and block list (fixture only; the server's list is made after the user's approval)."""
-    g = write(tmp_path / "g.jsonl", v02("single_source", paths=["declaration"], edge_id="ovr-bad-1"),
-              v02("verified", edge_id="ovr-good"), v02("single_source", overruled="92다17754", edge_id="ovr-bad-2"))
+    g = write(tmp_path / "g.jsonl", v02("single_source", paths=["declaration"], edge_id="ovr-0000000000000b01"),
+              v02("verified", edge_id="ovr-0000000000000a01"), v02("single_source", overruled="92다17754", edge_id="ovr-0000000000000b02"))
     b = tmp_path / "block.txt"
-    b.write_text("# wrong edges (synthetic)\novr-bad-1  # read 그대로 유지 as 변경\n\novr-bad-2\novr-not-in-file\n",
+    b.write_text("# wrong edges (synthetic)\novr-0000000000000b01  # read 그대로 유지 as 변경\n\novr-0000000000000b02\novr-00000000000000ff\n",
                  encoding="utf-8")
     return g, b
 
@@ -616,19 +617,19 @@ def test_block_list_skips_and_counts(monkeypatch, tmp_path):
     g, b = _blocked_fixture(tmp_path)
     monkeypatch.setenv(og.ENV_VAR, str(g))
     before = og.dataset_check([KEY], None)
-    assert [e["edge_id"] for e in before["edges"]] == ["ovr-good", "ovr-bad-1"] and before["blocked_edges"] is None
+    assert [e["edge_id"] for e in before["edges"]] == ["ovr-0000000000000a01", "ovr-0000000000000b01"] and before["blocked_edges"] is None
     assert og.dataset_check([(1992, "다", 17754)], None)["status"] == "dataset_needs_check"
     monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
     ds = og.dataset_check([KEY], None)
-    assert [e["edge_id"] for e in ds["edges"]] == ["ovr-good"] and ds["blocked_edges"] == 2
+    assert [e["edge_id"] for e in ds["edges"]] == ["ovr-0000000000000a01"] and ds["blocked_edges"] == 2
     assert ds["needs_check_edges"] == 0 and ds["statement"] is None and ds["status"] == "dataset_only"
     other = og.dataset_check([(1992, "다", 17754)], None)
     assert other["status"] == "not_in_dataset" and other["edges"] == [] and other["blocked_edges"] == 2
     stats = og.load_stats()
     assert (stats["loaded"], stats["skipped"], stats["blocked"]) == (1, 0, 2)
-    assert stats["block_list_ids"] == 3 and stats["block_ids_not_found"] == ["ovr-not-in-file"]
+    assert stats["block_list_ids"] == 3 and stats["block_ids_not_found"] == ["ovr-00000000000000ff"]
     # editing the block list reloads (its mtime/size are part of the cache key)
-    b.write_text("ovr-bad-2\n", encoding="utf-8")
+    b.write_text("ovr-0000000000000b02\n", encoding="utf-8")
     os.utime(b, ns=(7, 7_000_000_000))
     ds = og.dataset_check([KEY], None)
     assert ds["blocked_edges"] == 1 and len(ds["edges"]) == 2
@@ -644,7 +645,7 @@ def test_unreadable_block_list_turns_dataset_off(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         assert og.dataset_check([KEY], None) is None   # never serve the edges the list was meant to hide
     assert any(og.BLOCK_ENV_VAR in r.getMessage() for r in caplog.records)
-    (tmp_path / "missing.txt").write_text("ovr-bad-1\n", encoding="utf-8")   # fixed: retried, no restart
+    (tmp_path / "missing.txt").write_text("ovr-0000000000000b01\n", encoding="utf-8")   # fixed: retried, no restart
     assert og.dataset_check([KEY], None)["blocked_edges"] == 1
     b.write_bytes(b"\xff\xfe\x00")
     monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
@@ -658,3 +659,118 @@ def test_blocked_edge_e2e_citation(monkeypatch, tmp_path, fake_upstream):
     monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
     c = _e2e()
     assert c["verdict"] == "verified" and c["overruled"]["dataset_check"]["blocked_edges"] == 2
+
+
+# ---- #132 review: M1 block list format, M2 conflict precedence, manual quote and statement -------------------
+
+BAD1 = "ovr-0000000000000b01"
+
+
+def _graph_with_bad(tmp_path):
+    return write(tmp_path / "g.jsonl", v02("single_source", paths=["declaration"], edge_id=BAD1))
+
+
+@pytest.mark.parametrize("content", [
+    "﻿" + BAD1 + "\n",                       # UTF-8 BOM before the first id
+    BAD1 + "\r\n# comment\r\n",                   # CRLF and comments
+    "  " + BAD1 + "   # reason\n\n   \n",         # spaces and a trailing comment
+])
+def test_block_list_valid_forms_block(monkeypatch, tmp_path, content):
+    monkeypatch.setenv(og.ENV_VAR, str(_graph_with_bad(tmp_path)))
+    b = tmp_path / "block.txt"
+    b.write_text(content, encoding="utf-8")
+    monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
+    ds = og.dataset_check([KEY], None)
+    assert ds["edges"] == [] and ds["blocked_edges"] == 1 and BAD1 not in json.dumps(ds)
+
+
+@pytest.mark.parametrize("content", [
+    f"{BAD1},ovr-0000000000000b02\n",             # comma list
+    f'"{BAD1}"\n',                                # quoted
+    json.dumps([BAD1]) + "\n",                    # JSON array
+    f"ovr-0000000000000b02 {BAD1}\n",             # two ids on one line
+    f"{BAD1}\novr-xyz\n",                         # a token that is not an edge_id
+    f"{BAD1}\nOVR-0000000000000B01\n",            # wrong case
+])
+def test_block_list_malformed_turns_dataset_off(monkeypatch, tmp_path, caplog, content):
+    monkeypatch.setenv(og.ENV_VAR, str(_graph_with_bad(tmp_path)))
+    b = tmp_path / "block.txt"
+    b.write_text(content, encoding="utf-8")
+    monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
+    with caplog.at_level(logging.WARNING):
+        assert og.dataset_check([KEY], None) is None   # fail closed, like an unreadable list
+    assert any("not one edge_id" in r.getMessage() for r in caplog.records)
+    b.write_text(BAD1 + "\n", encoding="utf-8")          # fixed list: back on, without a restart
+    os.utime(b, ns=(9, 9_000_000_000))
+    assert og.dataset_check([KEY], None)["blocked_edges"] == 1
+
+
+def test_block_list_ids_not_found_warn(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv(og.ENV_VAR, str(_graph_with_bad(tmp_path)))
+    b = tmp_path / "block.txt"
+    b.write_text("ovr-00000000000000ff\n", encoding="utf-8")
+    monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
+    with caplog.at_level(logging.WARNING):
+        ds = og.dataset_check([KEY], None)
+    assert ds["blocked_edges"] == 0 and len(ds["edges"]) == 1
+    warn = [r for r in caplog.records if r.levelno == logging.WARNING and "ovr-00000000000000ff" in r.getMessage()]
+    assert warn and "not in" in warn[0].getMessage()
+    assert og.load_stats()["block_ids_not_found"] == ["ovr-00000000000000ff"]
+
+
+# M2: precedence verified > conflict > needs_check (status, grade); needs_check_edges and statement always reported
+# when no verified edge; citation_verdicts gives ambiguous + dataset_unverified_edge from needs_check_edges.
+MIX = [  # statuses, live, ds status, grade, needs_check_edges, statement?, verdict, extra reasons
+    (["conflict", "single_source"], "found", "conflict_in_dataset", "conflict", 1, True, "overruled", ["overruled"]),
+    (["conflict", "single_source"], "none", "conflict_in_dataset", "conflict", 1, True, "ambiguous",
+     ["dataset_unverified_edge"]),
+    (["conflict", "single_source"], "failed", "conflict_in_dataset", "conflict", 1, True, "unverifiable",
+     ["overruling_unchecked", "dataset_unverified_edge"]),
+    (["conflict", "manual"], "none", "conflict_in_dataset", "conflict", 1, True, "ambiguous", ["dataset_unverified_edge"]),
+    (["conflict", "manual"], "found", "conflict_in_dataset", "conflict", 1, True, "overruled", ["overruled"]),
+    (["verified", "conflict", "single_source"], "none", "dataset_only", "verified", 1, False, "ambiguous",
+     ["dataset_overruled_live_unconfirmed"]),
+    (["verified", "conflict", "single_source"], "found", "agrees", "verified", 1, False, "overruled",
+     ["overruled", "dataset_corroborates_overruling"]),
+    (["verified", "manual"], "none", "dataset_only", "verified", 1, False, "ambiguous",
+     ["dataset_overruled_live_unconfirmed"]),
+    (["verified", "conflict"], "none", "dataset_only", "verified", 0, False, "ambiguous",
+     ["dataset_overruled_live_unconfirmed"]),
+    (["conflict"], "none", "conflict_in_dataset", "conflict", 0, False, "verified", []),   # S1: unchanged (v0.1 meaning)
+    (["single_source"], "none", "dataset_needs_check", "needs_check", 1, True, "ambiguous", ["dataset_unverified_edge"]),
+    (["manual"], "found", "live_only", "needs_check", 1, True, "overruled", ["overruled"]),
+]
+
+
+@pytest.mark.parametrize("statuses,live,st,grade,n_check,has_stmt,verdict,reasons", MIX)
+def test_m2_mixed_table(monkeypatch, tmp_path, fake_upstream, statuses, live, st, grade, n_check, has_stmt,
+                        verdict, reasons):
+    case, pid = ("94므1713", "111970") if live == "found" else ("92다17754", "1")
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", *[
+        v02(s, overruled=case, edge_id=f"ovr-{i:016x}") for i, s in enumerate(statuses)])))
+    c = _e2e(rows_pid=pid, case=case, fail=live == "failed")
+    ds = c["overruled"]["dataset_check"]
+    assert (ds["status"], ds["grade"], ds["needs_check_edges"], ds["statement"] is not None) == (
+        st, grade, n_check, has_stmt)
+    assert ds["dataset_has_conflict"] is ("conflict" in statuses)
+    assert c["verdict"] == verdict and c["reasons"] == reasons
+
+
+def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_path):
+    e = v02("manual", tags=["list_open", "wording_not_overrule"], quote="종래 판결들은 더 이상 효력을 유지할 수 없다",
+            quote_span={"field": "full_text", "start": 1200, "end": 1300, "x": 1})
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
+    ds = og.dataset_check([KEY], None)
+    got = ds["edges"][0]
+    assert got["quote"] == e["quote"] and got["quote_span"] == {"field": "full_text", "start": 1200, "end": 1300}
+    keys = list(got)
+    assert keys.index("quote") < keys.index("manual")   # quote first, then manual.basis_quote
+    st = ds["statement"]
+    assert "데이터셋이 변경 판결로 추정한 것: 2013므2250" in st and "변경 판결로 적힌" not in st
+    assert st.endswith("수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 대상 목록이 '등'으로 열려 있음, 변호사 검토 전.")
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("manual", tags=[]))))
+    assert og.dataset_check([KEY], None)["statement"].endswith("수동 판단 간선: 변호사 검토 전.")
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g3.jsonl", v02("single_source", tags=["list_open"]))))
+    assert "수동 판단 간선" not in og.dataset_check([KEY], None)["statement"]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g4.jsonl", edge())))   # v0.1 line: no quote_span
+    assert og.dataset_check([KEY], None)["edges"][0]["quote_span"] is None
