@@ -102,9 +102,15 @@ def _opt(v: Any, n: int) -> Optional[str]:
     return _short(_s(v), n) or None
 
 
+def _int(v: Any) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
 def _span(v: Any) -> Optional[dict]:
-    return {k: (_short(v.get(k), TAG_MAX) if k == "field" else v.get(k)) for k in ("field", "start", "end")} \
-        if isinstance(v, dict) else None
+    """{field, start, end}: field a string, start/end non-bool ints; any other value is null."""
+    if not isinstance(v, dict):
+        return None
+    return {"field": _opt(v.get("field"), TAG_MAX), "start": _int(v.get("start")), "end": _int(v.get("end"))}
 
 
 def _manual(v: Any) -> Optional[dict]:
@@ -213,6 +219,8 @@ class OverruleGraph:
                 self._warn(path, f"block list {BLOCK_ENV_VAR}={block_path} line {n} is not one edge_id")
                 return None
             ids.add(tok)
+        if not ids:   # empty, comments only or a lone BOM: nothing is blocked, which is likely not what was meant
+            logger.warning("%s=%s lists no edge_id; no edge is blocked", BLOCK_ENV_VAR, block_path)
         return ids
 
     def _load(self, path: str, block_path: str = "") -> None:

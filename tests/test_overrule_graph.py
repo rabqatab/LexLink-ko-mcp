@@ -774,3 +774,30 @@ def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_p
     assert "수동 판단 간선" not in og.dataset_check([KEY], None)["statement"]
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g4.jsonl", edge())))   # v0.1 line: no quote_span
     assert og.dataset_check([KEY], None)["edges"][0]["quote_span"] is None
+
+
+# ---- #132 review follow-ups: span types (S1), empty block list warning (N1) -----------------------------------
+
+@pytest.mark.parametrize("start,end,want", [
+    (10, 60, (10, 60)), (0, 0, (0, 0)), (True, False, (None, None)), ("10", 60.0, (None, None)),
+    (None, [1], (None, None)), ({"a": 1}, -1, (None, -1)),
+])
+def test_span_start_end_only_ints(monkeypatch, tmp_path, start, end, want):
+    m = {**MANUAL, "basis_span": {"field": "full_text", "start": start, "end": end}}
+    e = v02("manual", manual=m, quote_span={"field": 3, "start": start, "end": end})
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
+    got = og.dataset_check([KEY], None)["edges"][0]
+    assert (got["quote_span"]["start"], got["quote_span"]["end"]) == want and got["quote_span"]["field"] is None
+    assert got["manual"]["basis_span"] == {"field": "full_text", "start": want[0], "end": want[1]}
+
+
+@pytest.mark.parametrize("content", ["", "# only a comment\n\n", "﻿", "﻿\n# c\n"])
+def test_empty_block_list_warns_and_blocks_nothing(monkeypatch, tmp_path, caplog, content):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source", edge_id=BAD1))))
+    b = tmp_path / "block.txt"
+    b.write_text(content, encoding="utf-8")
+    monkeypatch.setenv(og.BLOCK_ENV_VAR, str(b))
+    with caplog.at_level(logging.WARNING):
+        ds = og.dataset_check([KEY], None)
+    assert ds["blocked_edges"] == 0 and len(ds["edges"]) == 1
+    assert any("lists no edge_id" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
