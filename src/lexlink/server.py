@@ -87,6 +87,25 @@ def _today() -> str:
 # review): its article_body then goes straight to JO instead of asking for the same body again.
 from contextvars import ContextVar as _ContextVar
 _whole_body_failures: _ContextVar = _ContextVar("lexlink_whole_body_failures", default=None)
+# annex_as_of / article_penalties(as_of): whether this call resolved (or began resolving) a 약칭, and its official name,
+# so that a CALL_BUDGET answer can say to call again with the official name (#129 review S4)
+_abbr_seen: _ContextVar = _ContextVar("lexlink_abbr_seen", default=None)
+
+
+def _note_abbr(official: Optional[str] = None) -> None:
+    rec = _abbr_seen.get()
+    if rec is not None:
+        rec["abbr"] = True
+        if official:
+            rec["official"] = official
+
+
+def _abbr_hint() -> list:
+    rec = _abbr_seen.get() or {}
+    if not rec.get("abbr"):
+        return []
+    o = rec.get("official")
+    return ["약칭으로 조회해 약칭 해석에 호출을 썼습니다. 정식 법령명" + (f"('{o}')" if o else "") + "으로 다시 호출하세요."]
 
 
 def note_whole_body_failure(mst, ef) -> None:
@@ -4754,6 +4773,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         want = normalize_law_name(name)
         if not want:
             return None
+        _note_abbr()
         cached = get_cache().get("lsAbrv", map_params_to_upstream({"oc": resolved_oc, "target": "lsAbrv", "type": "JSON"}))
         if cached is not None and cached.get("status") == "ok":
             _, root = parse_json_root(cached.get("raw_content", ""))
@@ -4938,6 +4958,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     if isinstance(base_official, dict):
                         return base_official   # upstream failure: never LAW_NOT_FOUND
                     if base_official and normalize_law_name(base_official) != normalize_law_name(base):
+                        _note_abbr(base_official + sfx)
                         try:
                             sub = _resolve_law_versions(base_official + sfx, resolved_oc, response_type,
                                                         need_history=need_history, include_repealed=include_repealed,
@@ -4985,6 +5006,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 if isinstance(official, dict):
                     return official   # upstream failure: never LAW_NOT_FOUND
                 if official and normalize_law_name(official) != normalize_law_name(law_name):
+                    _note_abbr(official)
                     sub = _resolve_law_versions(official, resolved_oc, response_type, need_history=need_history,
                                                 include_repealed=include_repealed, max_pages=max_pages,
                                                 exact_retry=exact_retry, use_law_cache=use_law_cache,
@@ -5040,6 +5062,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # kept apart from the same_name_laws dicts so no other tool's output changes (#97 law_hierarchy marks it)
         info["same_name_no_current_row"] = [rid for rid in same_name if rid not in has_current_ids]
         info["name_resolved_from"] = "official" if kind == "exact" else kind
+        if kind in ("alias", "abbreviation"):
+            _note_abbr(info["law_name"])
         # the rows the name search(es) returned, of every law (#124: article_penalties(as_of) finds the 시행령's 법령ID there)
         info["page_rows"] = searched_rows if kind != "id" else []
         # the first name search page was full (more rows than it holds): rows of an older same-name 법령ID may be beyond
@@ -6977,7 +7001,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     error_code=ErrorCode.VALIDATION_ERROR,
                     message=(f"호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 기준일에 시행 중이던 버전을 확정하지 못했습니다. "
                              "No answer is given rather than one from an unverified version."),
-                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."],
+                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."] + _abbr_hint(),
                     reason="CALL_BUDGET")
         return wrapper
 
@@ -7054,6 +7078,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         predecessor = None
         pre_checked = False     # the same-name search of the predecessor step ran (its rows list the other 법령IDs)
         if d:      # #124: the version in force on d (law_as_of's rule), not the current one
+            _abbr_seen.set({})
             set_call_cap(PENALTIES_CALL_BUDGET)   # logical requests, cache hits included; `used` follows them below
             # name -> 법령ID, then its history newest first with every page the cap leaves after the body (#124 review)
             got = _version_on("" if law_id else name, law_id or "", d, resolved_oc,
@@ -7064,7 +7089,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if got.get("error") or (not got["history_complete"] and got["sel"]["outcome"] == "before_first_version"):
                 raise ToolValidationError(
                     f"호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 기준일 {d}에 시행 중이던 버전을 확정하지 못했습니다.",
-                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."],
+                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."] + _abbr_hint(),
                     extra={"reason": "CALL_BUDGET"})
             info, sel = got["info"], got["sel"]
             other_lineage: list = []
@@ -7078,7 +7103,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         f"기준일 {d}에는 {info.get('law_name') or name}(법령ID {info.get('law_id', '')})의 첫 버전이 시행되기 전이라 같은 이름의 "
                         f"구법을 찾아야 하는데, 호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 그날 시행 중이던 버전을 확정하지 못했습니다.",
                         hints=["law_as_of(law_name, as_of)로 그날 시행 중이던 구법의 법령ID(same_name_predecessor.law_id)를 확인한 뒤 "
-                               "law_id로 다시 호출하세요."], extra={"reason": "CALL_BUDGET"})
+                               "law_id로 다시 호출하세요."] + _abbr_hint(), extra={"reason": "CALL_BUDGET"})
                 other_lineage = pre["other_lineage"]
                 pre_checked = True
                 if pre["same_name"]:
@@ -7131,7 +7156,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if used + 1 > PENALTIES_CALL_BUDGET:
             raise ToolValidationError(
                 f"법령명 해석에 업스트림 호출을 {used}회 써서 호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 본문을 읽을 수 없습니다.",
-                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."], extra={"reason": "CALL_BUDGET"})
+                hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."] + _abbr_hint(), extra={"reason": "CALL_BUDGET"})
         body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
         used += n_body
         if d:
@@ -7602,7 +7627,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             message=(f"호출 상한({ANNEX_CALL_BUDGET}회) 안에서 기준일에 시행 중이던 버전을 확정하지 못했습니다. "
                      "No annex text is given rather than one of an unverified version."),
             hints=["법령명 대신 6자리 법령ID를 주면 이름 검색을 건너뜁니다.",
-                   "law_as_of(law_name, as_of)로 그날 시행 중인 MST·시행일을 확인할 수 있습니다."],
+                   "law_as_of(law_name, as_of)로 그날 시행 중인 MST·시행일을 확인할 수 있습니다."] + _abbr_hint(),
             reason="CALL_BUDGET")
 
     def _annex_call_guard(fn):
@@ -7654,6 +7679,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             >>> annex_as_of(law_name="근로기준법 시행령", annex_no=7, as_of="2019-01-01")
         """
         from . import article_penalties as ap
+        _abbr_seen.set({})
         set_call_cap(ANNEX_CALL_BUDGET)
         name = require_text(law_name, "law_name").strip()
         no, br = ap.parse_annex_no(annex_no, annex_branch)
@@ -8614,8 +8640,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
     def _predecessor_note(pre: dict, d: str, outcome: str) -> str:
         """The warning for a same-name predecessor; one already repealed on d was not in force (방송법 on 1985-01-01)."""
-        head = (f"기준일 {d}에는 현행 법령ID {pre['replaced_law_id']}의 첫 버전이 시행되기 전이었고, 같은 이름의 구법(법령ID "
-                f"{pre['law_id']})")
+        head = (f"기준일 {d}에는 " + ("" if outcome == "repealed" else "현행 ")
+                + f"법령ID {pre['replaced_law_id']}의 첫 버전이 시행되기 전이었고, 같은 이름의 구법(법령ID {pre['law_id']})")
         if outcome == "repealed":
             return head + "도 그날 이미 폐지된 뒤였습니다."
         return head + "이 시행 중이었습니다. version은 구법의 것입니다."

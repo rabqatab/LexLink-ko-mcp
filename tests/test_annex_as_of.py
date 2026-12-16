@@ -787,6 +787,7 @@ def test_annex_as_of_predecessor_wording_and_not_found(fake):
     out = fake("annex_as_of", law_name="근로시험법", annex_no=2, as_of="19950101")
     assert out["reason"] == "AFTER_REPEAL" and out["same_name_predecessor"]["law_id"] == "999050"
     assert any("구법(법령ID 999050)도 그날 이미 폐지된 뒤였습니다" in w for w in out["warnings"])
+    assert not any("현행 법령ID" in w for w in out["warnings"])
     assert not any("시행 중이었습니다" in w for w in out["warnings"])
     nf = fake("annex_as_of", law_name="근로시험법", annex_no=2, as_of="19910101")      # the old body has no 별표
     assert nf["reason"] == "ANNEX_NOT_FOUND" and "같은 이름의 구법 법령ID 999050" in nf["message"]
@@ -894,4 +895,39 @@ def test_a_whole_amount_or_citation_followed_by_another_is_not_read():
     assert res["parsed"] and res["rows"][0]["amounts"] == {"금액": "1,000"}       # a wrapped amount is still joined
     assert ap.parse_fine_table(ap.box_tables(GLUED.replace("나 법", "1의2. 법").replace("가. 법", "1. 법")
                                              .replace("다. 법", "2. 법"))[0])["rows"][1]["label"] == "1의2."
+
+
+def test_next_label_rule_only_with_its_own_amounts_and_basis_and_no_later_label():
+    assert ap.fine_rows_for(unit(GAP_SHAPE), 64, 0)["parsed"]
+    # the same line without its 근거: not placed with certainty
+    no_basis = GAP_SHAPE.replace("┃푸 법 제64조제3항에 따른  │법 제76조제4항제24호  │", "┃푸 법 제64조제3항에 따른  │                      │")
+    assert ap.fine_rows_for(unit(no_basis), 64, 0)["parsed"] is False
+    # a "푸." later in the table: the bare "푸" line is not that row
+    later = GAP_SHAPE.replace("┃후. 법 제65조를 위반한 경 │", "┃푸. 법 제65조를 위반한 경 │")
+    assert ap.fine_rows_for(unit(later), 64, 0)["parsed"] is False
+
+
+def test_call_budget_after_an_abbreviation_says_to_use_the_official_name(fake, monkeypatch):
+    import lexlink.resolver as resolver_mod
+    import lexlink.upstream_count as uc
+    orig = uc.count_logical_call
+
+    def double():
+        orig()
+        orig()
+    for r_ in LAW_ROWS:
+        r_["법령약칭명"] = "시험약칭법"
+    try:
+        resolver_mod._resolver = resolver_mod.LawNameResolver()
+        monkeypatch.setattr(uc, "count_logical_call", double)
+        out = fake("annex_as_of", law_name="시험약칭법 시행령", annex_no=2, as_of="20160301")
+        assert out["reason"] == "CALL_BUDGET" and any("정식 법령명" in h and "약칭" in h for h in out["hints"])
+        pen = fake("article_penalties", law_name="시험약칭법", article=14, as_of="20160301")
+        assert pen["reason"] == "CALL_BUDGET" and any("정식 법령명('시험법')" in h for h in pen["hints"])
+        plain = fake("annex_as_of", law_name=DEC, annex_no=2, as_of="20160301")
+        assert not any("약칭" in h for h in plain.get("hints") or [])
+    finally:
+        for r_ in LAW_ROWS:
+            r_["법령약칭명"] = ""
+        resolver_mod._resolver = resolver_mod.LawNameResolver()
 

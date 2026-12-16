@@ -1779,9 +1779,11 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
         lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
         label = lab.group(1) if lab else None
         if after_gap and not lab and parent is not None and v and (nxt := next_hangul_label(parent["label"])) \
-                and re.match(nxt + r"\s", v) and any(c[i].strip() for i in amt):
+                and re.match(nxt + r"\s", v) and all(c[i].strip() for i in amt) and bi is not None and c[bi].strip() \
+                and not any(c2 is not None and re.match(r"^\s*" + nxt + r"\.", c2[vi]) for _, c2 in drows[idx + 1:]):
             # #126: a row whose label lost its "." (정보통신망법 시행령 별표 9: "푸 법 제64조…" after "투."): set apart by a
-            # blank line, the very next label in order, and its own amounts. The label is kept as printed ("푸").
+            # blank line, the very next label in order, its own amounts and 근거 on that very line, and no "푸." later in
+            # the table. The label is kept as printed ("푸").
             label, is_top = nxt, True
         # a "가." under a numbered row is that row's sub-row, not a new top-level row
         as_sub = parent is not None and top_kind is not None and is_top and _kind_of(label) != top_kind
