@@ -38,6 +38,17 @@ upstream for display=100 in both formats since #111).
 ``sort`` is suggested only where it turns the re-ranking off (prec, detc, expc, decc, special_decc).
 ``ranked_data``'s ``display``/``numOfRows`` keep the requested values.
 
+Two tools that cannot page with page/display (issues #118, #121):
+
+* ``aiSearch`` (``page`` is ignored upstream): rows are not dropped first. The first ``k`` rows keep
+  their full text and the rest become compact (``compact_row``: identifiers plus ``조문내용_발췌``,
+  the full article via law_josub), with the largest ``k`` that fits; ``rows_compacted`` and a warning
+  say so. Only if every row compact is still over the hard limit are trailing compact rows dropped
+  (warned; they cannot be fetched with this tool).
+* ``lstrm_rlt_jo_search`` (one lookup, rows nested under each term in ``법령용어 → 연계법령``): the
+  tool pages the nested list with ``offset``/``limit``; over the hard limit the first nested rows
+  that fit stay and ``next`` is ``{offset, limit}`` (the requested limit, else the rows that fit).
+
 Service tools are not cut. On the service tools with ``offset``/``max_chars`` paging, a whole-text
 answer over the soft limit keeps everything and gains a ``size_note`` naming that paging.
 
@@ -68,6 +79,16 @@ ROW_CONTAINERS = ("ranked_data", "parsed_data")
 NO_PAGE_TOOLS = frozenset({"aiSearch"})
 # tools that rank keyword rows within each upstream page without the over-fetch window
 NO_WINDOW_TOOLS = frozenset({"lnkLs_search"})
+# #121: aiSearch cannot page, so rows that do not fit with full text are kept in a compact form
+# (identifiers + a short excerpt; the full article via law_josub) instead of being dropped.
+COMPACT_ROW_TOOLS = frozenset({"aiSearch"})
+COMPACT_DROP_FIELDS = frozenset({"법령편장절관코드", "소관부처코드", "조문일련번호", "공포번호", "공포일자",
+                                 "제개정구분명", "소관부처명"})
+COMPACT_EXCERPT_CHARS = 60
+COMPACT_EXCERPT_FIELDS = ("조문내용",)   # only these become ``<field>_발췌``; names, titles and ids stay whole
+# #118: tools whose rows are nested under each term (no display/page upstream): (outer key, row list key).
+# The tool pages the nested list with offset/limit; the hard-limit cut keeps the first rows and sets next.
+NESTED_ROW_TOOLS = {"lstrm_rlt_jo_search": ("법령용어", "연계법령")}
 _OFF = {"0", "off", "false", "no", "none"}
 
 
@@ -257,6 +278,64 @@ def _adjust_after_cut(tool: str, out: dict, container: Optional[dict], kept: lis
                                    "rows_after_filter_before_size_cut": ctf.get("rows_after_filter")}
 
 
+def compact_row(row: Any) -> Any:
+    """A row cut down to its identifiers: verbose metadata fields are left out and the article text
+    (조문내용) is replaced by ``조문내용_발췌`` (its first COMPACT_EXCERPT_CHARS characters, whitespace
+    joined, ``…`` when cut). Every other field (법령명, 조문제목, ids) keeps its name and value.
+    ``compact: true`` marks the row."""
+    if not isinstance(row, dict):
+        return row
+    out = {}
+    for k, v in row.items():
+        if k in COMPACT_DROP_FIELDS:
+            continue
+        if k in COMPACT_EXCERPT_FIELDS and isinstance(v, str):
+            s = " ".join(v.split())
+            out[f"{k}_발췌"] = s[:COMPACT_EXCERPT_CHARS] + ("…" if len(s) > COMPACT_EXCERPT_CHARS else "")
+        elif isinstance(v, (dict, list)):
+            continue
+        else:
+            out[k] = v
+    out["compact"] = True
+    return out
+
+
+def normalize_nested(container: Any, outer: str, inner: str) -> Any:
+    """Copy of ``container`` where a holder's single row given as a dict (XML parses one row so; a
+    JSON term with one linked row has it too) becomes a one-row list. Other values are unchanged."""
+    if not isinstance(container, dict) or outer not in container:
+        return container
+
+    def one(h):
+        return {**h, inner: [h[inner]]} if isinstance(h, dict) and isinstance(h.get(inner), dict) else h
+    o = container.get(outer)
+    return {**container, outer: [one(h) for h in o] if isinstance(o, list) else one(o)}
+
+
+def nested_holders(container: Any, outer: str, inner: str) -> list:
+    """The dicts under ``container[outer]`` (one dict or a list of them) that hold a row list ``inner``."""
+    o = container.get(outer) if isinstance(container, dict) else None
+    holders = o if isinstance(o, list) else [o]
+    return [h for h in holders if isinstance(h, dict) and isinstance(h.get(inner), list)]
+
+
+def slice_nested(container: dict, outer: str, inner: str, start: int, stop: int) -> dict:
+    """Copy of ``container`` whose nested rows (concatenated over the holders, in order) are cut to
+    ``[start:stop]``. A holder keeps its other fields; its row list may become empty."""
+    pos = 0
+
+    def cut(h):
+        nonlocal pos
+        if not isinstance(h, dict) or not isinstance(h.get(inner), list):
+            return h
+        rows = h[inner]
+        a, b = max(0, start - pos), max(0, stop - pos)
+        pos += len(rows)
+        return {**h, inner: rows[a:b]}
+    o = container.get(outer)
+    return {**container, outer: [cut(h) for h in o] if isinstance(o, list) else cut(o)}
+
+
 def _raw_note(limit: int, grouped: bool, has_display: bool) -> str:
     note = (f"응답 크기 기준({limit:,}자)을 넘어 raw_content(업스트림 원문 문자열)를 뺐습니다. 행은 ranked_data/parsed_data에 "
             "모두 있습니다." + (" 원문이 필요하면 display를 줄여 받으세요." if has_display else ""))
@@ -313,6 +392,12 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     cand = _front(body, orig_statement, note) if note else result
     if hard is None or text_len(cand) <= hard:
         return cand
+    nest = NESTED_ROW_TOOLS.get(tool)
+    if nest and isinstance(body.get("parsed_data"), dict):
+        body["parsed_data"] = normalize_nested(body["parsed_data"], *nest)   # count and cut the same rows
+        n_rows = sum(len(h[nest[1]]) for h in nested_holders(body["parsed_data"], *nest))
+        if n_rows > 1:
+            return _shrink_nested(tool, body, orig_statement, note, args, nest, n_rows, hard)
     found = _row_list(body) if has_display else None
     raw_found = _raw_rows(body) if has_display and not found else None
     if not found and not raw_found:
@@ -321,6 +406,11 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         extra = (f" 그래도 {text_len(cand):,}자로 상한({hard:,}자)을 넘지만 이 도구는 쪽 나누기가 없어 행은 모두 실었습니다.")
         return _front(body, orig_statement, note + extra)
     rows = found[2] if found else raw_found[3]
+    if tool in COMPACT_ROW_TOOLS and found:
+        done, body, note = _compact_rows(tool, body, orig_statement, note, found, total, hard)
+        if done is not None:
+            return done
+        rows = body[found[0]][found[1]]   # every row compact and still over: cut those (warned below)
     page = max(1, _int(args.get("page"), 1))
     display = served_display(result, args, len(rows), total)
     served_rows = _int(result.get("rows_before_grouping"), len(rows))
@@ -357,6 +447,8 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
             rf = refetch_hint(page, display, n, served_rows)
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
+        if "rows_compacted" in out:
+            out["rows_compacted"] = n   # every row was compact before this cut
         out["total_count"] = total
         out["next"] = nxt
         if rf:
@@ -385,6 +477,85 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
 
     lo, hi = 1, len(rows) - 1  # at least one row stays; all rows are known not to fit
     best = compose(1)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        c = compose(mid)
+        if text_len(c) <= hard:
+            best, lo = c, mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+COMPACT_HOW = "전문은 law_josub(mst=법령일련번호, jo=조문번호(조문가지번호가 00이 아니면 '번호의가지번호'))로 조회하세요."
+
+
+def _compact_rows(tool: str, body: dict, statement: Optional[str], note: Optional[str], found, total, hard: int):
+    """#121: keep every row, the first ``k`` with full text and the rest compact (``compact_row``), with
+    the largest ``k`` that fits. Returns ``(result, body, note)``; result is None when even all-compact
+    rows do not fit, and then ``body`` has all rows compact (and a warning) for the row cut."""
+    ck, lk, rows = found
+    small = [compact_row(r) for r in rows]
+    n = len(rows)
+
+    def compose(k: int) -> dict:
+        out = dict(body)
+        out[ck] = {**body[ck], lk: rows[:k] + small[k:]}
+        m = n - k
+        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 중 {k + 1}~{n}번째 {m}건은 조문내용을 앞 "
+                f"{COMPACT_EXCERPT_CHARS}자 발췌(조문내용_발췌)로 줄이고 일부 메타데이터를 뺐습니다(compact: true). "
+                "이 도구는 쪽 나누기가 없어 행을 빼지 않고 줄였습니다. " + COMPACT_HOW)
+        out["rows_returned"] = n
+        out["rows_omitted"] = 0
+        out["rows_compacted"] = m
+        out["total_count"] = total
+        out["next"] = None
+        out["warnings"] = list(out.get("warnings") or []) + [warn]
+        st = statement.rstrip() + f" 단, 크기 상한으로 {k + 1}~{n}번째 행은 조문 발췌만 실었습니다(warnings)." if statement else None
+        return _front(out, st, (note + " " if note else "") + warn)
+
+    if text_len(compose(0)) > hard:
+        warn = (f"크기 상한({hard:,}자)으로 이 쪽 {n}건 모두 조문내용을 앞 {COMPACT_EXCERPT_CHARS}자 발췌로 줄였는데도 "
+                "넘어 아래와 같이 뒤쪽 행을 뺐습니다(compact: true). " + COMPACT_HOW)
+        out = dict(body)
+        out[ck] = {**body[ck], lk: small}
+        out["rows_compacted"] = n
+        out["warnings"] = list(out.get("warnings") or []) + [warn]
+        return None, out, (note + " " if note else "") + warn
+    lo, hi, best = 1, n - 1, compose(0)   # all n full-text rows are known not to fit
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        c = compose(mid)
+        if text_len(c) <= hard:
+            best, lo = c, mid + 1
+        else:
+            hi = mid - 1
+    return best, body, note
+
+
+def _shrink_nested(tool: str, body: dict, statement: Optional[str], note: Optional[str], args: dict,
+                   nest: tuple, n_rows: int, hard: int) -> dict:
+    """#118: keep the first nested rows that fit; ``next`` continues with the tool's offset/limit."""
+    outer, inner = nest
+    offset = max(0, _int(args.get("offset"), 0))
+    total = _int(body.get("rows_total"), offset + n_rows)
+    asked = _int(args.get("limit"), 0)   # a requested limit is kept for the next page (it may be cut again)
+
+    def compose(n: int) -> dict:
+        out = dict(body)
+        out["parsed_data"] = slice_nested(body["parsed_data"], outer, inner, 0, n)
+        nxt = {"offset": offset + n, "limit": asked if asked > 0 else n}
+        out["offset"] = offset
+        out["rows_returned"] = n
+        out["rows_omitted"] = n_rows - n
+        out["rows_total"] = total
+        out["next"] = nxt
+        warn = (f"크기 상한({hard:,}자)으로 {inner} {offset + 1}~{offset + n_rows}번째 {n_rows}건 중 앞 {n}건만 "
+                f"표시했습니다(생략 {n_rows - n}건, 전체 {total}건). 다음: offset={nxt['offset']}, limit={nxt['limit']}")
+        out["warnings"] = list(out.get("warnings") or []) + [warn]
+        return _front(out, statement, (note + " " if note else "") + warn)
+
+    lo, hi, best = 1, n_rows - 1, compose(1)
     while lo <= hi:
         mid = (lo + hi) // 2
         c = compose(mid)
