@@ -8,6 +8,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `article_penalties`: narrower demotion of prosecution conditions (issue #122)
+- A 호 단서 whose `경우에만` belongs to the condition's own trigger is the condition itself, not a narrowing: "다만, 고소가 있는 경우에만 공소를 제기할 수 있다", "…공정거래위원회가 고발하는 경우에만 …", "…피해자가 고소한 경우에만 …" are `asserted` again (고소, 고발, 고발을 요청, 청구 + 있는/하는/한 + "경우에만 공소를 제기할 수 있다"). Any other `경우에만` still demotes ("협박의 경우에만 공소 제기에 피해자의 고소가 있어야 한다", "폭행의 경우에만 공소를 제기할 수 있다").
+- An exception mark in the condition text itself (그러하지 아니하다, 예외로 한다, 제외한다, 적용하지 아니한다) still demotes in every shape, as on main, including 「형사소송법」 provisions ("「형사소송법」 제230조제1항은 적용하지 아니한다" stays a candidate: "제327조는 적용하지 아니한다" would undo the condition). Marks in a 단서 are unchanged.
+- When that mark is in the condition text and not in a 단서, the candidate reason is "대상 한정·예외 문구" (before: "단서에 대상 한정·예외 문구").
+- Checked offline: every synthetic case demoted by #112 is still a candidate; of the reviewers' 152 synthetic cases (59 + 38 + 55) only the three trigger 호 단서 above turn asserted; the 204-law sweep of saved bodies (21,569 articles, 350 conditions) has 0 changes in `prosecution_conditions` or `penalties`.
+- Follow-ups (not in this change):
+  - The opposite wording "고소가 없어도 / 고소 없이도 공소를 제기할 수 있다" is not detected (asserted since before #122), nor other sentences with no exception mark that narrow the condition ("「형법」 제260조제1항은 피해자의 명시한 의사에 반하여도 공소를 제기할 수 있다", the 제외하고 form "제1항의 죄는 「형법」 제257조제1항은 제외하고 …").
+  - Switching off 형사소송법 complaint-procedure provisions (제230조, 제232조) is left a candidate; a precise reading waits for a real case (none in the 204-law corpus).
+
 #### Search size limit follow-ups: `lstrm_rlt_jo_search` paging (issue #118) and `aiSearch` compact rows (issue #121)
 - #118: `lstrm_rlt_jo_search` has no upstream `display`/`page` and its rows are nested under one term (`법령용어 → 연계법령`), so the #106 limits only dropped `raw_content`: "계약" was still 2,362,642 chars. The tool now takes optional `offset` (0-based) and `limit` and pages the nested list itself (rows concatenated over the terms in upstream order; still one upstream call). A paged answer has `offset`, `rows_returned`, `rows_total`, `next` (`{offset, limit}` or null) and no `raw_content` (it holds every row; `raw_content_omitted: true`); an offset past the end warns. Over the hard limit (45,000) the first nested rows that fit stay, with `rows_omitted`, `next` (the requested `limit`, else the number of rows that fit) and a Korean line in `warnings`. Without `offset`/`limit` and within 22,000 the answer is unchanged byte for byte (checked live: "공정한이용", same text as origin/main apart from `request_id`).
 - #121: `aiSearch` ignores `page` upstream (checked again: page=2 returns the page 1 rows), so rows cut by the hard limit could not be fetched. Rows are no longer dropped first: the first `k` rows keep full text and the rest become compact (verbose metadata such as 소관부처, 공포번호, 조문일련번호 left out; only 조문내용 is replaced, by `조문내용_발췌`, its first 60 characters; 법령명, 조문제목, the ids and other fields keep their names and values; `compact: true`), with the largest `k` that fits. `rows_compacted` (compact rows actually returned), `rows_omitted: 0`, `next: null`, a warning and the `statement` say so. The warning names the compacted range (rows `k+1`-N) and the full-text call `law_josub(mst=법령일련번호, jo=조문번호)`, with jo written "번호의가지번호" when 조문가지번호 is not 00. Only if every row compact is still over the limit are trailing compact rows dropped (second warning; those rows cannot be fetched with this tool; `rows_compacted` is then the rows left). The description says the tool cannot page.
@@ -1007,6 +1016,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `article_penalties`: 처벌 조건 강등 규칙 축소(이슈 #122)
+- 호 단서의 `경우에만`이 조건 자체의 촉발 문구이면 대상 한정이 아닙니다. "다만, 고소가 있는 경우에만 공소를 제기할 수 있다", "…공정거래위원회가 고발하는 경우에만 …", "…피해자가 고소한 경우에만 …"은 다시 `asserted`입니다(고소·고발·고발을 요청·청구 + 있는/하는/한 + "경우에만 공소를 제기할 수 있다"). 그 밖의 `경우에만`은 그대로 강등합니다("협박의 경우에만 공소 제기에 피해자의 고소가 있어야 한다", "폭행의 경우에만 공소를 제기할 수 있다").
+- 조건 본문 안의 예외 표지(그러하지 아니하다, 예외로 한다, 제외한다, 적용하지 아니한다)는 main처럼 모든 문형에서 강등합니다. 「형사소송법」 조항도 마찬가지입니다("「형사소송법」 제230조제1항은 적용하지 아니한다"도 후보. "제327조는 적용하지 아니한다"는 조건 자체를 없앨 수 있음). 단서 안의 표지는 바뀌지 않았습니다.
+- 그 표지가 단서가 아니라 조건 본문에 있으면 후보 사유는 "대상 한정·예외 문구"입니다(이전: "단서에 대상 한정·예외 문구").
+- 오프라인 확인: #112에서 강등한 합성 사례는 모두 여전히 후보입니다. 리뷰어 합성 152건(59 + 38 + 55) 중 asserted로 바뀌는 것은 위 촉발 문구 호 단서 3건뿐입니다. 저장 본문 204개 법률 sweep(21,569개 조문, 조건 350건)에서 `prosecution_conditions`·`penalties` 변화 0건.
+- 후속(이번 변경 범위 밖):
+  - "고소가 없어도 / 고소 없이도 공소를 제기할 수 있다" 같은 반대 문구를 직접 감지하지 못합니다(#122 전부터 asserted). 예외 표지 없이 조건을 좁히는 다른 문장도 같습니다("「형법」 제260조제1항은 피해자의 명시한 의사에 반하여도 공소를 제기할 수 있다", 제외하고 활용형 "제1항의 죄는 「형법」 제257조제1항은 제외하고 …").
+  - 형사소송법 고소 절차 조항(제230조, 제232조) 배제는 후보로 둡니다. 정밀한 처리는 실제 사례가 나오면 다시 다룹니다(204개 법률 코퍼스에는 없음).
 
 #### 검색 크기 제한 후속: `lstrm_rlt_jo_search` 쪽 나누기(이슈 #118), `aiSearch` 압축 행(이슈 #121)
 - #118: `lstrm_rlt_jo_search`는 업스트림 `display`/`page`가 없고 행이 용어 하나 아래(`법령용어 → 연계법령`)에 중첩되어, #106 제한으로는 `raw_content`만 빠졌음("계약" 2,362,642자). 이제 선택 인자 `offset`(0부터)과 `limit`으로 도구가 중첩 목록을 직접 나눔(여러 용어면 업스트림 순서로 이어 셈, 업스트림 호출은 그대로 1회). 나눈 응답에는 `offset`, `rows_returned`, `rows_total`, `next`(`{offset, limit}` 또는 null)가 붙고 `raw_content`는 빠짐(모든 행을 담으므로, `raw_content_omitted: true`). offset이 끝을 넘으면 경고. 상한(45,000자)을 넘으면 들어가는 앞쪽 중첩 행만 남기고 `rows_omitted`, `next`(요청한 `limit`, 없으면 들어간 행 수), `warnings`의 한국어 한 줄로 알림. `offset`/`limit` 없이 22,000자 이하이면 바이트 단위로 그대로(운영 확인: "공정한이용"은 `request_id`만 빼면 origin/main과 같은 텍스트).
