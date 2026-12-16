@@ -1050,6 +1050,22 @@ http://www.law.go.kr/DRF/lawService.do?OC=test&target=prec&ID=228541&type=XML
 
 전체 30초 제한(대기와 작업 모두, 최악 약 30초 추가 지연)을 넘으면 `incomplete_search`·`partial: true`이고 작업은 다음 업스트림 호출 전에 멈춘다. 동시 확인은 4건까지이며 초과분은 대기 없이 즉시 `incomplete_search`이며, 응답 뒤에도 진행 중인 호출이 끝날 때까지(클라이언트 제한 약 60초까지) 자리가 유지될 수 있다. 기본 조회가 오류이면 `overruled_check`는 붙지 않는다. 모든 결과(`unverifiable` 포함)가 같은 키를 가진다. 확인이 실패해도 판례 본문은 그대로 오고 `overruled_check.verdict`만 `unverifiable`이 된다. 모든 `sections` 모드에서 동작하며, `offset`/`max_chars` 쪽 단위 조회에서는 첫 쪽(offset 생략 또는 0)에만 붙는다.
 
+### 판례 변경 데이터셋 (`dataset_check`, #98·#132)
+
+서버 환경변수 `LEXLINK_OVERRULE_GRAPH`가 읽을 수 있는 JSONL 파일을 가리킬 때만 `prec_status`, `prec_service(check_overruled)`의 `overruled_check`, `citation_verdicts`의 `overruled`에 `dataset_check`가 붙는다(없으면 키 자체가 없음). 로컬 조회라 업스트림 호출은 늘지 않는다. 초안(변호사 미검수, AI 추출) 보조 근거이며 데이터셋만으로 "변경됨"을 정하지 않는다.
+
+| 필드 | 설명 |
+|------|------|
+| `status` | `agrees` / `agrees_unmatched` / `agrees_different_overruling`(verified 간선과 라이브 변경 확인이 함께) / `dataset_only`(verified 간선, 라이브는 못 찾음) / `dataset_needs_check`(#132: verified·conflict 없이 single_source·manual 간선만 있고 라이브는 못 찾음) / `live_only`(verified 간선 없이 라이브만 변경 확인; 확인 필요 간선이 있어도 이 값) / `conflict_in_dataset`(verified 없이 conflict 간선; 확인 필요 간선이 섞여도 이 값) / `not_in_dataset` |
+| `grade` | #132. `verified` / `needs_check`(확인 필요: single_source·manual) / `conflict` / null(간선 없음). 우선순위 verified > conflict > needs_check(`status`와 같음) |
+| `needs_check_edges`, `statement` | #132. 확인 필요 간선 수. verified 간선이 없고 확인 필요 간선이 있으면 `statement`에 "검증되지 않은 간선(종류별 건수, 데이터셋이 변경 판결로 추정한 것)이 있으며 이 간선만으로 변경 여부를 정하지 않으니 원문을 확인하라"는 문장(conflict 간선이 함께 있어도), 아니면 null. 수동 간선이 있으면 tags에 따라 "판결문에 '변경·폐기' 표현 없음"(`wording_not_overrule`), "대상 목록이 '등'으로 열려 있음"(`list_open`)과 "변호사 검토 전"을 덧붙임 |
+| `edges[]` | `overruling {case_no, decided_on, en_banc}`, `scope`, `quote`(400자; 수동 간선은 종래 판결의 효력을 부정하는 문장), `quote_span {field, start, end}`(없으면 null), `status`(`verified`/`manual`/`single_source`/`conflict` 순으로 정렬), `sources`(5개, 문자열 200자), `dataset_version`. #132에서 더함: `grade`, `grade_reason`(`both_paths` / `declaration_only`(변경 선언 문장만) / `reference_only`(참조판례 (변경) 표시만) / `single_source`(경로 정보 없음) / `manual` / `conflict`), `edge_id`, `method`, `paths`, `tags`(12개, 60자), manual 간선만 `manual {by, decided_on, basis, basis_quote, basis_span {field, start, end}, note}` |
+| `dataset_version`, `blocked_edges`, `dataset_has_conflict`, `note` | `blocked_edges`(#132): 차단 목록(`LEXLINK_OVERRULE_GRAPH_BLOCK`)으로 로드에서 뺀 간선 수(파일 전체 기준). 차단 목록이 없으면 null |
+
+`citation_verdicts`: `dataset_only`이고 라이브가 변경을 못 찾으면 `ambiguous` + `dataset_overruled_live_unconfirmed`, verified 간선 없이 `needs_check_edges > 0`이면 `ambiguous` + `dataset_unverified_edge`(#132; 상태가 `conflict_in_dataset`이어도 같고, `overruled`가 되지 않음). conflict 간선만 있으면 판정을 바꾸지 않는다. 라이브 확인이 실패하면 두 경우 모두 사유만 붙고 `unverifiable`을 유지한다. 라이브와 verified 간선이 같은 변경 판결이면 `dataset_corroborates_overruling`, 다르면 `dataset_names_different_overruling`(판정은 라이브 근거로 `overruled`).
+
+데이터셋 파일: 한 줄에 간선 하나, 필수 필드는 변경된 사건번호(`overruled.case_no_list`/`case_no_raw`/`case_no`), `overruling.case_no`, `status`. 알 수 없는 `status`(이후 버전의 새 값)는 건너뛰고 값별로 세어 로드마다 한 번 경고한다. 차단 목록은 `edge_id`를 한 줄에 하나 적은 텍스트 파일(`#` 뒤는 주석, `utf-8-sig`)이며, 주석이 아닌 줄은 모두 `ovr-` + 16자리 hex 하나여야 한다. 설정했는데 읽을 수 없거나 형식이 틀리면(쉼표 목록, 따옴표, JSON 배열, 한 줄에 ID 둘) 틀린 간선을 내보내지 않도록 데이터셋을 끈다. 그래프에 없는 목록 ID는 WARNING 로그. 두 파일 모두 바뀌면(mtime·크기) 다음 조회에서 다시 읽는다.
+
 ### 크기 인식 응답 (`sections`, `offset`, `max_chars`)
 
 대상: `prec_service`(본문 필드 판례내용), `detc_service`(전문), `expc_service`(이유), `decc_service`(이유), `law_service`, `eflaw_service`. 모든 길이는 **글자(유니코드 코드포인트)** 단위이며 바이트가 아니다. LexAgent는 도구 결과를 24,000자로 제한하므로 긴 판결(30k~110k자)은 나누어 받는다.
