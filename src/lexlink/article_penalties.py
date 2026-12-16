@@ -621,25 +621,51 @@ def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, art
 
 # "제53조제4항 본문ㆍ제7항": 본문/단서/전단/후단 after a 항·호 does not end the reference list
 _PART_TAIL_RE = re.compile(r"(?<=[항호])(\s*(?:본문|단서|전단|후단))")
+_SAME_PARA_RE = re.compile(r"같은\s*항\s*(?=제\d+호)")       # "제2항제1호, 같은 항 제3호": the 항 named last
+_SAME_ART_RE = re.compile(r"같은\s*조")
+
+
+def _blank(text: str, a: int, b: int) -> str:
+    return text[:a] + " " * (b - a) + text[b:]
+
+
+def _coverage_text(text: str) -> str:
+    """The masked clause prepared for ref_coverage (same length): 본문/단서 after a 항·호 and "같은 항" before a 호 are
+    blanked so that the list goes on; a "같은 조" right after another law (masked to §) is broken so that it is never
+    read as this law's article."""
+    masked = _PART_TAIL_RE.sub(lambda m: " " * len(m.group(1)), _prep(text))
+    masked = _SAME_PARA_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    for m in list(_SAME_ART_RE.finditer(masked)):
+        before = masked[:m.start()]
+        last_tok = max((t.end() for t in _TOKEN_RE.finditer(before)), default=-1)
+        if before.rfind("§") > last_tok:
+            masked = masked[:m.start()] + "§" * (m.end() - m.start()) + masked[m.end():]
+    return masked
 
 
 def ref_coverage(text: Any, article: int, branch: int = 0) -> tuple[list[str], Optional[list[str]], str]:
     """(labels, scope, text) of the references to 제``article``조[의``branch``] in a penal clause, read with list carry-over
-    (parse_ref_list): ``labels`` every one of them ("제60조제1항", "제60조제2항", …), ``scope`` the ones outside
-    parentheses when each names a 항 or 호 (the clause covers only that part of the article), else None (the whole
-    article, or nothing read); ``text`` the labels joined, each list of the clause compacted on its own
-    ("제60조제1항ㆍ제2항", never a parenthesis merged into the list after it)."""
+    (parse_ref_list). The references outside parentheses are read with every parenthesis blanked, so a list goes on
+    after one ("제79조제2항(제3호는 제외한다)ㆍ제7항": 제2항 and 제7항, never 제2항제3호). ``labels`` every reference
+    (outside and inside parentheses), ``scope`` the outside ones when each names a 항 or 호 (the clause covers only that
+    part of the article), else None (the whole article, or nothing read); ``text`` the outside labels (the inside ones
+    only when there is none outside), each list compacted on its own ("제60조제1항ㆍ제2항")."""
     if not isinstance(text, str) or not text:
         return [], None, ""
-    masked = _PART_TAIL_RE.sub(lambda m: " " * len(m.group(1)), _prep(text))
-    refs = [r for r in parse_ref_list(masked) if _covers_article(r, article, branch)]
-    direct = [r for r in refs if _role(masked, r["start"]) == "direct"]
-    scope = list(dict.fromkeys(_ref_label(r) for r in direct)) if direct and all(r["항"] or r["호"] for r in direct) else None
+    masked = _coverage_text(text)
+    outside = masked
+    for a, b in _paren_spans(masked):
+        outside = _blank(outside, a, b)
+    out_refs = [r for r in parse_ref_list(outside) if _covers_article(r, article, branch)]
+    all_refs = [r for r in parse_ref_list(masked) if _covers_article(r, article, branch)]
+    scope = (list(dict.fromkeys(_ref_label(r) for r in out_refs))
+             if out_refs and all(r["항"] or r["호"] for r in out_refs) else None)
     groups: dict = {}
-    for r in refs:
-        groups.setdefault((r["group"], _role(masked, r["start"])), []).append(_ref_label(r))
+    for r in out_refs or all_refs:
+        groups.setdefault(r["group"], []).append(_ref_label(r))
     text_ = ", ".join(dict.fromkeys(scope_text(list(dict.fromkeys(g))) for g in groups.values()))
-    return list(dict.fromkeys(_ref_label(r) for r in refs)), scope, text_
+    labels = list(dict.fromkeys([_ref_label(r) for r in out_refs] + [_ref_label(r) for r in all_refs]))
+    return labels, scope, text_
 
 
 def scope_text(labels: list[str]) -> str:
@@ -736,16 +762,57 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
             **paragraph_coverage(all_arts, arts, penalties, article, branch)}
 
 
+# a sanction word anywhere in an article: the loose safety net of #139 reads every such article of the law
+SANCTION_WORD_RE = re.compile(r"징역|벌금|과태료|금고|구류|과료|처벌|처한다|형에 처|부과|죄")
+_LOOSE_RE = re.compile(r"제(\d+)조(?:의(\d+))?|제(\d+)항(?:의\d+)?(?:\s*(?:부터|내지|~)\s*제(\d+)항(?:의\d+)?)?")
+
+
+def loose_mentions(all_arts: list[dict], article: int, branch: int) -> list[dict]:
+    """#139 safety net, deliberately loose: every article of the law (the queried one aside) whose text holds a sanction
+    word (SANCTION_WORD_RE) and writes 제``article``조[의``branch``], read line by line with no parenthesis or 「」 handling:
+    the 항 written after it until the next 제N조 (ranges expanded), or the whole article when it is written without a
+    제N항 right after it. [{clause, article_title, reference, labels, text_match: True}]."""
+    out = []
+    for a in all_arts:
+        if (a["number"], a["branch"]) == (article, branch):
+            continue
+        lines = [a["title"]] + [u["text"] for u in a["units"]]
+        if not any(SANCTION_WORD_RE.search(t) for t in lines):
+            continue
+        bare, paras = False, set()
+        for text in lines:
+            for line in text.split("\n"):
+                cur = None
+                for m in _LOOSE_RE.finditer(line):
+                    if m.group(1):
+                        cur = (int(m.group(1)), int(m.group(2) or 0))
+                        if cur == (article, branch) and not re.match(r"\s*제\d+항", line[m.end():m.end() + 8]):
+                            bare = True
+                    elif cur == (article, branch):
+                        p1 = int(m.group(3))
+                        paras.update(range(p1, int(m.group(4) or p1) + 1))
+        if not (bare or paras):
+            continue
+        own = article_label(article, branch)
+        labels = [own] if bare else [f"{own}제{p}항" for p in sorted(paras)]
+        out.append({"clause": a["label"], "article_title": a["title"], "reference": scope_text(labels), "labels": labels,
+                    "text_match": True})
+    return out
+
+
 def paragraph_coverage(all_arts: list[dict], arts: list[dict], penalties: list[dict], article: int, branch: int) -> dict:
-    """#139: {paragraphs, uncovered_paragraphs, mentions, scanned_span}. ``paragraphs`` the numbered 항 of the article
-    (삭제 left out); ``mentions`` the clauses of the 벌칙 provisions that name the article but are no penalty hit (a
-    sanction the parser does not read, "제1항과 같은 형", 과태료의 부과ㆍ징수, 공무원 의제, 가중 ...): {clause,
-    article_title, reference, labels}; ``uncovered_paragraphs`` the 항 that no clause of the 벌칙 provisions names at all,
-    only when every direct hit names some 항·호 of it (article_scope) and some are left; ``scanned_span`` "제107조~제116조"
-    (the 벌칙 chapter) plus the titled articles."""
+    """#139: {article_found, paragraphs, self_penal, uncovered_paragraphs, mentions, scanned_span}. ``paragraphs`` the
+    numbered 항 of the article (삭제 left out); ``self_penal`` the article is itself one of the 벌칙 provisions;
+    ``mentions`` the clauses of the 벌칙 provisions that name the article but are no penalty hit (a sanction the parser
+    does not read, "제1항과 같은 형", 과태료의 부과ㆍ징수, 공무원 의제, 가중 ...), then the loose text matches
+    (loose_mentions) of articles not listed yet: {clause, article_title, reference, labels, text_match?};
+    ``uncovered_paragraphs`` the 항 that neither a clause of the 벌칙 provisions nor the loose search names, only when
+    every direct hit names some 항·호 of it (article_scope), the article is no sanction itself and some 항 are left
+    (false "uncovered" is worse than a missing one); ``scanned_span`` "제107조~제116조" plus the titled articles."""
     q = next((a for a in all_arts if (a["number"], a["branch"]) == (article, branch)), None)
     paras = list(dict.fromkeys(u["paragraph"] for u in (q or {}).get("units", [])
                                if u["paragraph"] and not u.get("is_item")))
+    self_penal = any((a["number"], a["branch"]) == (article, branch) for a in arts)
     hit_keys = {(h["article"], h["paragraph"], h["item"]) for h in penalties}
     via = {(h["article"], h["paragraph"]) for h in penalties if h.get("via_paragraph")}
     mentions, named = [], []
@@ -762,17 +829,24 @@ def paragraph_coverage(all_arts: list[dict], arts: list[dict], penalties: list[d
                 continue
             mentions.append({"clause": a["label"] + (u["paragraph"] or "") + (u["item"] or ""), "article_title": a["title"],
                              "reference": scope_text(labels), "labels": labels})
+    loose = loose_mentions(all_arts, article, branch)
+    listed = {m["clause"] for m in mentions}
+    mentions += [m for m in loose if m["clause"] not in listed and not any(x["clause"].startswith(m["clause"] + "제")
+                                                                         for x in mentions)]
+    named += [m["labels"] for m in loose]
     direct = [h for h in penalties if h["reference_role"] == "direct"]
     unc = []
-    if paras and direct and all(h.get("article_scope") for h in direct):
+    own_sanction = q is not None and any(SANCTION_WORD_RE.search(u["text"]) for u in q["units"])
+    if paras and direct and all(h.get("article_scope") for h in direct) and not self_penal and not own_sanction:
         # a 항 named anywhere in the 벌칙 provisions (a "(제33조제2항에서 준용하는 경우를 포함한다)", a 과태료 clause under a
-        # 부과ㆍ징수 title, "…제74조제1항을 위반하여 … 제1항과 같은 형에 처한다") is not listed
+        # 부과ㆍ징수 title, "…제74조제1항을 위반하여 … 제1항과 같은 형에 처한다") or by the loose search is not listed
         unc = [p for p in paras if _num(p, "항") and not any(covers_paragraph(h, _num(p, "항")) for h in direct)
                and not any(mentions_paragraph(h, _num(p, "항")) for h in penalties)
                and not any(_labels_cover(lb, _num(p, "항")) for lb in named)]
     ch = [a["label"] for a in arts if a["scope"] == "chapter"]
     span = ([ch[0] if len(ch) == 1 else f"{ch[0]}~{ch[-1]}"] if ch else []) + [a["label"] for a in arts if a["scope"] != "chapter"]
-    return {"paragraphs": paras, "uncovered_paragraphs": unc, "mentions": mentions, "scanned_span": ", ".join(span)}
+    return {"article_found": q is not None, "paragraphs": paras, "self_penal": self_penal, "uncovered_paragraphs": unc,
+            "mentions": mentions, "scanned_span": ", ".join(span)}
 
 
 def mention_covers(m: dict, para: Optional[tuple]) -> bool:
