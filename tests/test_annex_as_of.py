@@ -622,3 +622,98 @@ def test_stale_staged_date_of_an_older_mst_is_picked_as_law_as_of_and_said(fake)
         assert out["staged"]["later_date_of_staged_mst"] is True
         assert out["announced_later_in_force"]["mst"] == "9018"
         assert "나중에 공포된 MST 9018" in out["statement"] and any("law_as_of 규칙" in w for w in out["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# #130 review M1/M1b: amounts that cannot be placed with certainty are never read
+# ---------------------------------------------------------------------------
+
+# as 도로교통법 시행령 별표 6: one "1) 승합 2) 승용 3) 이륜" list in the amount cell is shared by every 목 of the row,
+# but it is printed on the lines of the first 목s (and 라. has its own list)
+ROAD_SHAPE = """┏━━━━━━━━━━━━━━━━━━━━┯━━━━━━━━┯━━━━━━━━━━━━┓
+┃위반행위 및 행위자                      │근거 법조문     │과태료 금액             ┃
+┠────────────────────┼────────┼────────────┨
+┃2. 다음 각 목의 어느 하나에 해당하는    │제160조제3항    │1) 승합자동차등: 10만원 ┃
+┃차의 고용주등                           │                │2) 승용자동차등: 9만원  ┃
+┃  가. 법 제13조제3항을 위반하여 중앙선  │                │3) 이륜자동차등: 7만원  ┃
+┃을 침범한 차                            │                │                        ┃
+┃  나. 법 제25조의2제1항을 위반한 차     │                │                        ┃
+┠────────────────────┼────────┼────────────┨
+┃4의2. 다음 각 목의 어느 하나에 해당하는 │제160조제3항    │                        ┃
+┃차의 고용주등                           │                │                        ┃
+┃  가. 법 제18조를 위반하여 횡단ㆍ유턴ㆍ │                │1) 승합자동차등: 8만원  ┃
+┃후진을 한 차                            │                │2) 승용자동차등: 7만원  ┃
+┃  나. 법 제21조제1항 및 제3항을 위반하  │                │3) 이륜자동차등: 5만원  ┃
+┃여 앞지르기를 한 차                     │                │                        ┃
+┃  다. 법 제22조를 위반하여 앞지르기를   │                │                        ┃
+┃한 차                                   │                │                        ┃
+┃  라. 법 제62조를 위반하여 고속도로등에 │                │1) 승합자동차등: 6만원  ┃
+┃서 횡단ㆍ유턴ㆍ후진을 한 차             │                │2) 승용자동차등: 5만원  ┃
+┃                                        │                │3) 이륜자동차등: 4만원  ┃
+┗━━━━━━━━━━━━━━━━━━━━┷━━━━━━━━┷━━━━━━━━━━━━┛
+"""
+
+
+def test_a_shared_amount_list_split_over_the_sub_rows_is_not_read():
+    for art in (13, 21, 22):
+        assert ap.fine_rows_for(unit(ROAD_SHAPE), art, 0, normalize=True)["parsed"] is False
+    assert ap.annex_rows(unit(ROAD_SHAPE))["parsed"] is False
+    # each shape alone: parent and 하위 행 both with amounts; only some 하위 행 with amounts; a list from "3)"
+    two, four = ROAD_SHAPE.split("┠────────────────────┼────────┼────────────┨\n┃4의2.")
+    assert ap.annex_rows(unit(two + "┗━━━━━━━━━━━━━━━━━━━━┷━━━━━━━━┷━━━━━━━━━━━━┛\n"))["parsed"] is False
+    head = ROAD_SHAPE.split("┃2. ")[0]
+    assert ap.annex_rows(unit(head + "┃4의2." + four))["parsed"] is False
+    one = head + ("┃1. 법 제5조를 위반한 차의 고용주등        │제160조제3항    │3) 이륜자동차등: 5만원  ┃\n"
+                  "┗━━━━━━━━━━━━━━━━━━━━┷━━━━━━━━┷━━━━━━━━━━━━┛\n")
+    assert ap.annex_rows(unit(one))["parsed"] is False
+    whole = one.replace("3) 이륜자동차등: 5만원", "1) 승합자동차등: 5만원")
+    res = ap.annex_rows(unit(whole))
+    assert res["parsed"] and res["rows"][0]["amounts"] == {"과태료금액": "1) 승합자동차등: 5만원"}
+
+
+SHARED_OK = """┌──────┬──────┬───┐
+│위반행위    │근거 법조문 │금액  │
+├──────┼──────┼───┤
+│가. 법 제5조│법 제90조   │100   │
+│ 1) 신고 위반│            │      │
+│ 2) 보고 위반│            │      │
+│나. 법 제6조│법 제91조   │      │
+│ 1) 신고 위반│            │10    │
+│ 2) 삭제 <2023. 2. 28.>│  │      │
+│ 3) 보고 위반│            │      │
+│  가) 기한 위반│          │20    │
+│  나) 거짓 보고│          │30    │
+└──────┴──────┴───┘"""
+
+
+def test_shared_parent_amount_deleted_sub_rows_and_nested_sub_rows_still_read():
+    res = ap.annex_rows(unit(SHARED_OK.replace("│ 3) 보고 위반│            │      │", "│ 3) 보고 위반│            │      │")))
+    assert res["parsed"], res
+    ga, na = res["rows"]
+    assert ga["amounts"] == {"금액": "100"} and all(not s["amounts"] for s in ga["sub_rows"])
+    assert [s["amounts"] for s in na["sub_rows"]] == [{"금액": "10"}, {}, {}, {"금액": "20"}, {"금액": "30"}]
+    # the same 하위 행 with its own amount and amounts under it: not placed with certainty
+    bad = SHARED_OK.replace("│ 3) 보고 위반│            │      │", "│ 3) 보고 위반│            │40    │")
+    assert ap.annex_rows(unit(bad))["parsed"] is False
+
+
+GLUED = """┌──────┬──────┬───┐
+│위반행위    │근거 법조문 │금액  │
+├──────┼──────┼───┤
+│가. 법 제5조│법 제90조   │100   │
+│를 위반한 자│            │      │
+│나 법 제6조 │            │150   │
+│를 위반한 자│            │      │
+│다. 법 제7조│법 제92조   │50    │
+└──────┴──────┴───┘"""
+
+
+def test_a_whole_amount_or_citation_followed_by_another_is_not_read():
+    assert ap.annex_rows(unit(GLUED))["parsed"] is False                         # never "100150"
+    basis = GLUED.replace("│나 법 제6조 │            │150   │", "│나 법 제6조 │법 제91조   │      │")
+    assert ap.annex_rows(unit(basis))["parsed"] is False                         # never "법 제90조법 제91조"
+    wrapped = GLUED.replace("│100   │", "│1,0   │", 1).replace("│나 법 제6조 │            │150   │", "│            │            │00    │")
+    res = ap.annex_rows(unit(wrapped))
+    assert res["parsed"] and res["rows"][0]["amounts"] == {"금액": "1,000"}       # a wrapped amount is still joined
+    assert ap.parse_fine_table(ap.box_tables(GLUED.replace("나 법", "1의2. 법").replace("가. 법", "1. 법")
+                                             .replace("다. 법", "2. 법"))[0])["rows"][1]["label"] == "1의2."

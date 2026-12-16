@@ -1521,7 +1521,11 @@ def _assess(c: dict) -> None:
 # ---------------------------------------------------------------------------
 
 _BOX = "┌┬┐│├┼┤└┴┘─"
-_TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2})\.\s")
+_TOP_RE = re.compile(r"^\s*(?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.\s")     # "가.", "가의2.", "1.", "1의2."
+_AMOUNT_DONE_RE = re.compile(r"\d{1,3}(?:,\d{3})*(?:만?원)?")       # a whole amount: "300", "1,000", "200만원"
+_BASIS_DONE_RE = re.compile(r"(?:이)?(?:법|영)제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-힣]목)?")
+# an "N) " item of a list written in an amount cell ("1) 승합자동차등: 8만원2) 승용…"), not "가목1)부터3)까지"
+_LIST_NO_RE = re.compile(r"(?:^|(?<=[원\s)]))(\d{1,2})\)(?=\s)")
 _SUB_RE = re.compile(r"^\s*(?:\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))\s")
 _BASIS_START_RE = re.compile(r"^(?:이\s*법|이\s*영|법|영|시행령|시행규칙)(?:\s|제|$)")   # "법" alone starts one too
 
@@ -1696,21 +1700,31 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
     top_kind: Optional[str] = None
     basis_to: Optional[dict] = None
 
+    unsure = False      # a join that cannot be told from two cells set one under the other (then not read)
+
     def add_amounts(tgt: dict, c: list[str]) -> None:
+        nonlocal unsure
         for i in amt:
             if c[i].strip():
-                tgt["amounts"][labels[i]] = tgt["amounts"].get(labels[i], "") + c[i].strip()
+                have = tgt["amounts"].get(labels[i], "")
+                if have and _AMOUNT_DONE_RE.fullmatch(have) and c[i].strip()[:1].isdigit():
+                    unsure = True       # "100" + "150": another row's amount, not a wrapped one ("1,0" + "00" is)
+                tgt["amounts"][labels[i]] = have + c[i].strip()
 
     def add_basis(piece: str, starts_sub: bool) -> None:
         """The 근거 cell wraps like any other: its pieces join the parent until a piece that opens with 법/영 while a
         하위 행 is open (that sub-row's own 근거); a continuation such as "의2" on a 하위 행's first line is the
         parent's."""
-        nonlocal basis_to
+        nonlocal basis_to, unsure
         piece = piece.strip()
         if not piece:
             return
+
+        def done(b: str) -> bool:      # a whole citation already ("법 제33조제1항제1호"), so "법 제…" is another one
+            return bool(_BASIS_START_RE.match(piece)) and bool(_BASIS_DONE_RE.fullmatch(re.sub(r"\s+", "", b or "")))
         if sub is not None and _BASIS_START_RE.match(piece):
             if "basis" in sub and basis_to is sub:
+                unsure = unsure or done(sub["basis"])
                 sub["basis"] += piece
             else:
                 sub["basis"] = piece
@@ -1718,6 +1732,7 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
             return
         tgt = basis_to if basis_to is not None else parent
         cur = tgt.get("basis", "")
+        unsure = unsure or done(cur)
         tgt["basis"] = cur + (" " if cur in ("법", "영", "이 법", "이 영") else "") + piece
 
     data_off = 1 + sep_idx      # index of data[0] inside ``lines`` (lines[0] is the top border)
@@ -1734,7 +1749,7 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
             c = c[:2] + [c[2]] * (n - 2)
         v = c[vi].strip()
         is_top = bool(v and _TOP_RE.match(v))
-        lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2})\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
+        lab = re.match(r"^\s*((?:[가-힣](?:의\d+)?|\d{1,2}(?:의\d+)?)\.|\d{1,2}\)|\(\d{1,2}\)|[가-힣]\))", v) if v else None
         label = lab.group(1) if lab else None
         # a "가." under a numbered row is that row's sub-row, not a new top-level row
         as_sub = parent is not None and top_kind is not None and is_top and _kind_of(label) != top_kind
@@ -1773,7 +1788,7 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
         if bi is not None:
             add_basis(c[bi], False)
         add_amounts(tgt, c)
-    if not rows or (not later_sep and any(r["label"] is None for r in rows)):
+    if unsure or not rows or (not later_sep and any(r["label"] is None for r in rows)):
         return None
     for r in rows:
         r["_raw"] = re.sub(r"\s+", "", "".join(r["_p"]))
@@ -1783,10 +1798,55 @@ def parse_fine_table(lines: list[str], wide_basis: bool = False) -> Optional[dic
             sr["violation"] = _join(sr.pop("_p"))
         if not r["sub_rows"]:
             del r["sub_rows"]
+    if not all(_amounts_placed(r) for r in rows):
+        return None
     return {"merged_amount_rows": any(len(c) == top_n for _, c in drows if c is not None and top_n and any(x.strip() for x in c)),
             "columns": {"violation": labels[vi], "basis": labels[bi] if bi is not None else None,
                         "amounts": [labels[i] for i in amt]},
             "unit": unit, "rows": rows, "header_end": data_off}
+
+
+def _amounts_placed(r: dict) -> bool:
+    """False when the amounts of a row and its 하위 행 cannot be placed with certainty (도로교통법 시행령 별표 6: one
+    "1) 승합 … 2) 승용 … 3) 이륜" list in the amount cell is shared by every 목, but sits on the lines of the first
+    목s): the row and a 하위 행 both carry amounts, some 하위 행 (leaves) do and others do not, a 하위 행 carries amounts
+    while one under it does too, or an amount cell holds an "N)" list that does not run 1), 2), 3) …"""
+    subs = r.get("sub_rows") or []
+    for who in [r] + subs:
+        for v in who["amounts"].values():
+            nums = [int(x) for x in _LIST_NO_RE.findall(v)]
+            if nums and nums != list(range(1, len(nums) + 1)):
+                return False
+    if not subs:
+        return True
+    has = [bool(sr["amounts"]) for sr in subs]
+    if r["amounts"] and any(has):
+        return False
+    leaf = [i + 1 == len(subs) or subs[i + 1]["depth"] <= subs[i]["depth"] for i in range(len(subs))]
+    if any(has):
+        for i, sr in enumerate(subs):
+            if not leaf[i] or has[i] or re.match(r"^\s*\S+\s*삭\s*제", sr.get("violation") or ""):
+                continue        # a deleted 하위 행 ("3) 삭제 <2023. 2. 28.>") has no amount
+            # a leaf without amounts is fine only under a 하위 행 that has them (소방시설법 시행령 별표 10: 2) and its 가)~다))
+            j, covered = i - 1, False
+            depth = sr["depth"]
+            while j >= 0:
+                if subs[j]["depth"] < depth:
+                    if has[j]:
+                        covered = True
+                        break
+                    depth = subs[j]["depth"]
+                j -= 1
+            if not covered:
+                return False
+    for i, sr in enumerate(subs):      # a 하위 행 with amounts and a deeper one under it with amounts
+        if has[i] and not leaf[i]:
+            j = i + 1
+            while j < len(subs) and subs[j]["depth"] > sr["depth"]:
+                if has[j]:
+                    return False
+                j += 1
+    return True
 
 
 _BASIS_OK_RE = re.compile(r"제\d+조(?:의\d+)?(?:.*(?:[항호목]|[항호목]의\d+))?$")
