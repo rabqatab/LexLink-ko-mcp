@@ -50,6 +50,8 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema
                    "description")}
 # #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
 ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
+# #132: prec_status names dataset_check's new status dataset_needs_check, grade and statement (2 bytes shorter).
+ALLOWED_DIFFS |= {("tools/list", "tools", "prec_status", "description")}
 
 
 def _diff(a, b, path=()):

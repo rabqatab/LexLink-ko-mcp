@@ -1392,6 +1392,11 @@ def _judge_precedent(pi, ctx) -> dict:
                     if not s_err:
                         flags.add("ambiguous")
                     _add(reasons, "dataset_overruled_live_unconfirmed")
+                elif ds_status == "dataset_needs_check" and s != "overruled_found":
+                    # only single_source/manual edges (#132): 확인 필요 at most, never "overruled"
+                    if not s_err:
+                        flags.add("ambiguous")
+                    _add(reasons, "dataset_unverified_edge")
                 elif ds_status == "agrees" and s == "overruled_found":
                     _add(reasons, "dataset_corroborates_overruling")
                 elif ds_status == "agrees_different_overruling" and s == "overruled_found":
