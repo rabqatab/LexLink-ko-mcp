@@ -629,18 +629,30 @@ def _blank(text: str, a: int, b: int) -> str:
     return text[:a] + " " * (b - a) + text[b:]
 
 
+_SPACED_ART_RE = re.compile(r"(제\d+조(?:의\d+)?)\s+(?=제\d+[항호])")      # "제13조 제1항" -> "제13조제1항"
+_SPACED_PARA_RE = re.compile(r"(제\d+항(?:의\d+)?)\s+(?=제\d+호)")       # "제1항 제2호" -> "제1항제2호"
+
+
 def _coverage_text(text: str) -> str:
-    """The masked clause prepared for ref_coverage (same length): 본문/단서 after a 항·호 and "같은 항" before a 호 are
-    blanked so that the list goes on; a "같은 조" right after another law (masked to §) is broken so that it is never
-    read as this law's article."""
-    masked = _PART_TAIL_RE.sub(lambda m: " " * len(m.group(1)), _prep(text))
-    masked = _SAME_PARA_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    """The masked clause prepared for ref_coverage: "제13조 제1항" and "제1항 제2호" are closed up; 본문/단서 after a
+    항·호 is blanked so that the list goes on; a "같은 조" right after another law (masked to §) is broken so that it is
+    never read as this law's article; "같은 항 제2호" becomes the 항 named last ("같은 조 제11항제1호를 위반하여 … 자,
+    같은 항 제2호를 위반하여": 제11항제2호)."""
+    masked = _SPACED_PARA_RE.sub(r"\1", _SPACED_ART_RE.sub(r"\1", _prep(text)))
+    masked = _PART_TAIL_RE.sub(lambda m: " " * len(m.group(1)), masked)
     for m in list(_SAME_ART_RE.finditer(masked)):
         before = masked[:m.start()]
         last_tok = max((t.end() for t in _TOKEN_RE.finditer(before)), default=-1)
         if before.rfind("§") > last_tok:
             masked = masked[:m.start()] + "§" * (m.end() - m.start()) + masked[m.end():]
-    return masked
+    while True:
+        m = _SAME_PARA_RE.search(masked)
+        if not m:
+            return masked
+        prev = [r for r in parse_ref_list(masked[:m.start()]) if r["조"] and r["항"] and not r["other_law"]]
+        rep = (_ref_label({"조": prev[-1]["조"], "항": (prev[-1]["항"][1], prev[-1]["항"][1]), "호": None})
+               if prev else " " * len(m.group(0)))
+        masked = masked[:m.start()] + rep + masked[m.end():]
 
 
 def ref_coverage(text: Any, article: int, branch: int = 0) -> tuple[list[str], Optional[list[str]], str]:
@@ -661,9 +673,13 @@ def ref_coverage(text: Any, article: int, branch: int = 0) -> tuple[list[str], O
     scope = (list(dict.fromkeys(_ref_label(r) for r in out_refs))
              if out_refs and all(r["항"] or r["호"] for r in out_refs) else None)
     groups: dict = {}
+    seen: set = set()
     for r in out_refs or all_refs:
-        groups.setdefault(r["group"], []).append(_ref_label(r))
-    text_ = ", ".join(dict.fromkeys(scope_text(list(dict.fromkeys(g))) for g in groups.values()))
+        lab = _ref_label(r)
+        if lab not in seen:          # "제75조제1항, 같은 조 제1항 및 제2항": each label once
+            seen.add(lab)
+            groups.setdefault(r["group"], []).append(lab)
+    text_ = ", ".join(dict.fromkeys(scope_text(g) for g in groups.values()))
     labels = list(dict.fromkeys([_ref_label(r) for r in out_refs] + [_ref_label(r) for r in all_refs]))
     return labels, scope, text_
 
@@ -764,6 +780,7 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
 
 # a sanction word anywhere in an article: the loose safety net of #139 reads every such article of the law
 SANCTION_WORD_RE = re.compile(r"징역|벌금|과태료|금고|구류|과료|처벌|처한다|형에 처|부과|죄")
+_OWN_SANCTION_RE = re.compile(_SANCTION_RE.pattern + r"|(?:과징금|이행강제금)(?:을|를)\s*부과(?:한다|할\s*수\s*있다|함)")
 _LOOSE_RE = re.compile(r"제(\d+)조(?:의(\d+))?|제(\d+)항(?:의\d+)?(?:\s*(?:부터|내지|~)\s*제(\d+)항(?:의\d+)?)?")
 
 
@@ -836,7 +853,9 @@ def paragraph_coverage(all_arts: list[dict], arts: list[dict], penalties: list[d
     named += [m["labels"] for m in loose]
     direct = [h for h in penalties if h["reference_role"] == "direct"]
     unc = []
-    own_sanction = q is not None and any(SANCTION_WORD_RE.search(u["text"]) for u in q["units"])
+    # the article itself imposes a sanction (…에 처한다, 과태료를 부과한다, 과징금을 부과할 수 있다), judged on the whole
+    # article; a duty article that only mentions 부과·죄·과태료 keeps its uncovered 항
+    own_sanction = q is not None and any(_OWN_SANCTION_RE.search(_prep(u["text"])) for u in q["units"])
     if paras and direct and all(h.get("article_scope") for h in direct) and not self_penal and not own_sanction:
         # a 항 named anywhere in the 벌칙 provisions (a "(제33조제2항에서 준용하는 경우를 포함한다)", a 과태료 clause under a
         # 부과ㆍ징수 title, "…제74조제1항을 위반하여 … 제1항과 같은 형에 처한다") or by the loose search is not listed

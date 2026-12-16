@@ -641,6 +641,31 @@ def test_139_review_lists_go_on_after_a_parenthesis_and_leave_it_out():
     assert cov("「국세징수법」 제12조제1항제3호, 같은 조 제2항 및 제3항을 준용한다", 12) == ([], None, "")
 
 
+def test_139_review2_spacing_same_para_and_duplicates():
+    cov = ap.ref_coverage
+    # spaced references are one reference ("제13조 제1항 또는 제3항": 제1항·제3항, not the whole article)
+    assert cov("제13조 제1항 또는 제3항을 위반한 자", 13)[1] == ["제13조제1항", "제13조제3항"]
+    assert cov("제13조제1항 제2호를 위반한 자", 13)[1] == ["제13조제1항제2호"]
+    # "같은 항 제2호" after other wording takes the 항 named last (공직선거법 제256조제1항제5호)
+    t = ("제108조제5항을 위반하여 여론조사를 한 자, 같은 조 제11항제1호를 위반하여 지시한 자, 같은 항 제2호를 위반하여 "
+         "여론조사에 응답한 자 또는 같은 조 제12항을 위반하여")
+    assert cov(t, 108)[1] == ["제108조제5항", "제108조제11항제1호", "제108조제11항제2호", "제108조제12항"]
+    # a label named twice is listed once (식품위생법 제97조제7호)
+    assert cov("제75조제1항에 따른 영업정지 명령을 위반한 자 또는 같은 조 제1항 및 제2항에 따른 영업소 폐쇄명령을 위반한 자", 75)[2] == \
+        "제75조제1항, 제75조제2항"
+
+
+def test_139_review2_only_a_sanctioning_article_suppresses_uncovered():
+    # a duty article that only mentions 과태료·부과 keeps its uncovered 항
+    duty = [_heading("제2장의2 보칙"), _art(80, "통지", paras=_hang("① 과태료 부과 사실을 통지하여야 한다.", "② 기록하여야 한다.")),
+            _heading("제4장 벌칙"),
+            _art(160, "벌칙", text="제160조(벌칙) 제80조제2항을 위반한 자는 1년 이하의 징역에 처한다.")]
+    assert ap.find_penalties(law_body(extra_articles=duty), 80)["uncovered_paragraphs"] == ["제1항"]
+    # an article that imposes one itself (과징금을 부과할 수 있다) gives none
+    duty[1] = _art(80, "과징금", paras=_hang("① 장관은 과징금을 부과할 수 있다.", "② 기록하여야 한다."))
+    assert ap.find_penalties(law_body(extra_articles=duty), 80)["uncovered_paragraphs"] == []
+
+
 def test_139_review_loose_safety_net_and_the_article_itself(tool):
     # M3: an article outside the 벌칙 provisions that punishes ("처벌") and writes the article: never "가리키지 않습니다"
     outside = [_heading("제2장의2 보칙"), _art(70, "의무", paras=_hang("① 신고하여야 한다.", "② 보고하여야 한다.")),
@@ -660,6 +685,11 @@ def test_139_review_loose_safety_net_and_the_article_itself(tool):
         _art(117, "벌칙", paras=_hang("① 제107조제1항의 죄를 범한 자는 가중한다.", "② 삭제"))])
     out = tool(law_name="시험법", article=107)
     assert "uncovered_paragraphs" not in out and "제107조는 그 자체가 벌칙" in out["statement"]
+    # with a hit too (철도안전법 제78조 ← 제80조)
+    FakeClient.bodies["5001"] = law_body(extra_articles=SCOPE_ARTS + [
+        _art(117, "벌칙", text="제117조(벌칙) 제107조제1항의 죄를 범하여 사람을 다치게 한 자는 10년 이하의 징역에 처한다.")])
+    out = tool(law_name="시험법", article=107)
+    assert [h["article"] for h in out["penalties"]] == ["제117조"] and "제107조는 그 자체가 벌칙" in out["statement"]
     # S4: no such article
     out = tool(law_name="시험법", article=999)
     assert out["statement"].startswith("시험법에서 제999조를 찾지 못했습니다") and any(

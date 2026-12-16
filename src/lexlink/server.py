@@ -7268,7 +7268,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                             + ". 가중·공무원 의제·부과 절차, 다른 법 조문의 같은 번호이거나 이 도구가 읽지 못한 제재일 수 있으니 원문을 확인하세요.")
         # #139 review M4: the article queried is itself one of the 벌칙 provisions (관세법 제277조, 철도안전법 제79조)
         self_note = (f" {_topic(art_label)} 그 자체가 벌칙·과태료 조항입니다(형량·금액은 이 조문 본문을 보세요)."
-                     if found.get("self_penal") and not own_penal else "")
+                     if found.get("self_penal") or own_penal else "")
         if other_para and penalties:
             unc_note = f" 이 조문의 다른 항만 가리키는 조항 {len(other_para)}건은 other_paragraph_penalties에 있습니다." + unc_note
         scope_note = (" 확인 범위는 이 법의 벌칙·과태료 조항입니다. 다른 법률의 벌칙, 다른 조문의 준용, "
@@ -7308,7 +7308,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 lead = f"직접 0건: {subj} 중 {tgt}{josa} 직접 가리키며 형벌·과태료를 정한 조항은 없습니다."
             else:
                 lead = f"{subj}은 {tgt}{josa} 가리키지 않습니다."
-            statement = lead + own_note + self_note + mention_note + schedule_note + tail_ind + tail_cond + scope_note
+            statement = lead + (own_note or self_note) + mention_note + schedule_note + tail_ind + tail_cond + scope_note
             if not found.get("article_found", True) and not all_hits:
                 # #139 review S4: no such article in the body (999, 23의1): never a confident "가리키지 않습니다"
                 statement = (f"{law_label}에서 {art_label}{josa} 찾지 못했습니다(이 본문에 없는 조문 번호). 조문 번호를 확인하세요."
