@@ -6202,21 +6202,30 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         def _side_failure(mst: str, ef: Optional[str], res: dict, state: str = "") -> dict:
             """The error answer for a side whose text could not be read (date or MST side): the upstream code is
-            kept (TIMEOUT, UPSTREAM_ERROR, API_NOT_SUBSCRIBED ...), never VALIDATION_ERROR."""
-            code = res.get("error_code") if res.get("status") != "ok" else None
-            why = str(res.get("message") or code or state or "unusable").strip().rstrip(".")
+            kept (TIMEOUT, UPSTREAM_ERROR, API_NOT_SUBSCRIBED ...), never VALIDATION_ERROR. #120: the retry hint
+            only for TIMEOUT/UPSTREAM_ERROR; 미신청 (also may_be_not_subscribed) gets the subscription hint; every
+            other code keeps the upstream's own hints and ``oc_source`` (OC_AUTH_FAILED: IP registration, OC)."""
+            failed = res.get("status") != "ok"
+            code = (res.get("error_code") if failed else None) or ErrorCode.UPSTREAM_ERROR
+            why = str(res.get("message") or (res.get("error_code") if failed else None) or state or "unusable").strip().rstrip(".")
             hints = ["조회 실패이지 조문 없음이 아닙니다."]
-            if code == ErrorCode.API_NOT_SUBSCRIBED:
+            own = [h for h in (res.get("hints") or []) if isinstance(h, str)] if failed else []
+            extra = {k: res[k] for k in ("oc_source", "may_be_not_subscribed") if failed and k in res}
+            if code == ErrorCode.API_NOT_SUBSCRIBED or extra.get("may_be_not_subscribed"):
                 hints.append("open.law.go.kr에서 해당 법령 본문 API(eflaw/law)를 신청하세요.")
-            else:
+                if code != ErrorCode.API_NOT_SUBSCRIBED:
+                    hints += own
+            elif code in (ErrorCode.TIMEOUT, ErrorCode.UPSTREAM_ERROR):
                 hints.append("잠시 후 다시 시도하세요.")
+            else:
+                hints += own
             where = f"MST {mst}" + (f"(시행 {ef})" if ef else "")
             return create_error_response(
-                error_code=code or ErrorCode.UPSTREAM_ERROR,
+                error_code=code,
                 message=(f"{where}의 {article_display}{_obj_particle(article_display)} 읽지 못해 비교하지 않았습니다: {why}. "
                          "Upstream request failed; no comparison is given."),
                 hints=hints,
-                failed_side={"mst": mst, "effective_date": ef, "state": state or None})
+                failed_side={"mst": mst, "effective_date": ef, "state": state or None}, **extra)
 
         def _date_side(d: str):
             """(article info | None, note | None, extra meta) for the date side ``d``."""

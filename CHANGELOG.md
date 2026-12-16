@@ -8,6 +8,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `law_service`/`eflaw_service`: the TOC view stays within 22K (issue #119)
+- Without `sections` (and with `sections="brief"` without `max_chars`), 민법 and 상법 came back as a TOC page of about 25.8K characters, over LexAgent's 24,000-character cut, with no `size_note` (#106 left the brief view out). The TOC page is now measured as sent (pretty JSON, statement included) and, when over `LEXLINK_SEARCH_MAX_CHARS` (22,000), ends earlier; the answer gains a leading `size_note` (after `statement`) that names the range, the next call (`sections="brief", offset=N`), `jo` for one article and `sections="full"` + `offset`/`max_chars` for bodies. No entry is dropped: `next_offset`, `truncated_detail` and the walk deliver every entry once.
+- The automatic view's continuation now says `sections="brief", offset=N` in `notice`, `lexlink_notice`, `statement` and `size_note`: with sections omitted, `offset` pages 조문단위 instead of the TOC, so the old "이어 받기 offset=N" led to the wrong view.
+- Unchanged: answers already within 22K (형법 12,134, 근로기준법 5,871 characters: byte-identical to main apart from `request_id`), explicit `max_chars`, `jo` + brief, and everything with the limit off (`LEXLINK_SEARCH_MAX_CHARS=off`). No new argument, no tool description change, upstream_calls unchanged.
+- Measured live 2026-12-16 (default call, first page / pages): `law_service` 민법 25,887 -> 21,990 (2 pages, 1,337 entries once), 상법 25,815 -> 21,991; `eflaw_service` 민법 25,812 -> 21,989, 상법 25,710 -> 22,000.
+
+#### `article_amendment_diff`: side failure hints follow the error code (issue #120)
+- A side whose text could not be read got "잠시 후 다시 시도하세요" for every code but API_NOT_SUBSCRIBED, and the upstream's `hints` and `oc_source` were dropped. Now the retry hint is given only for TIMEOUT and UPSTREAM_ERROR; API_NOT_SUBSCRIBED and UPSTREAM_HTML_ERROR with `may_be_not_subscribed` give the subscription hint (the latter keeps the upstream hints and the flag); every other code (OC_AUTH_FAILED: server IP registration, OC check) keeps the client's hints and `oc_source`. The error code and `failed_side` are unchanged. Live 2026-12-16 with a wrong OC: hints were "retry", now the IP/OC hints with `oc_source: "server"`.
+
 #### `article_penalties`: heavy-line 별표 tables read without `as_of` too (issue #126)
 - Decision (2026-12-16, user): the table reading #124 turned on for as_of reads (`normalize_box` for heavy/mixed box lines, a "법조문" 근거 column, a table continued from the previous page) is used on the current path as well. Current 별표 drawn with heavy lines were read as 0 tables (link + "확인 필요"): 도로교통법 시행령 별표 6, 정보통신망법 시행령 별표 9, 국민건강증진법 시행령 별표 5, 건축법 시행령 별표 16, 건설산업기본법 시행령 별표 7, 물환경보전법 시행령 별표 18, 전기사업법 시행령 별표 4.
 - Rows of heavy-line tables are set apart by blank lines, not separators. A line without a row label after a blank line that brings a second amount or 근거 to a cell that already has one is now a reason not to read the table (it would have joined two rows: "300300"). The one such line found (정보통신망법 시행령 별표 9, "푸 법 제64조제3항…" whose label lost its ".") is read as its own row only because it is the very next label in order ("투." → "푸"), set apart by a blank line, with its own amounts and 근거 on that line, and no "푸." later in the table; the label stays as printed ("푸").
@@ -990,6 +999,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `law_service`/`eflaw_service`: 목차 보기를 22K 이내로(이슈 #119)
+- `sections` 없이(그리고 `max_chars` 없는 `sections="brief"`로) 부르면 민법·상법이 약 25.8K자 목차 쪽으로 와 LexAgent의 24,000자 한도를 넘었고 `size_note`도 없었음(#106은 brief 보기를 뺐음). 이제 목차 쪽을 보내는 모양(pretty JSON, statement 포함)으로 재고, `LEXLINK_SEARCH_MAX_CHARS`(22,000)를 넘으면 쪽을 앞에서 끊음. 응답 앞(`statement` 다음)에 `size_note`를 붙여 담은 범위, 다음 호출(`sections="brief", offset=N`), 조문 하나는 `jo`, 본문은 `sections="full"`과 `offset`/`max_chars`를 안내함. 빠지는 항목 없음: `next_offset`, `truncated_detail`, 이어 받기로 모든 항목이 한 번씩 옴.
+- 자동 보기의 이어 받기 안내를 `notice`, `lexlink_notice`, `statement`, `size_note` 모두 `sections="brief", offset=N`으로 바꿈. sections를 빼고 `offset`만 주면 목차가 아니라 조문단위 쪽이 오므로 예전 "이어 받기 offset=N"은 다른 보기로 이끌었음.
+- 그대로인 것: 이미 22K 이내인 응답(형법 12,134자, 근로기준법 5,871자: `request_id` 외 main과 바이트 단위로 같음), `max_chars`를 준 호출, `jo` + brief, 한도를 끈 경우(`LEXLINK_SEARCH_MAX_CHARS=off`). 새 인자·도구 설명 변경 없음, upstream_calls 그대로.
+- 2026-12-16 실측(기본 호출, 첫 쪽 / 쪽 수): `law_service` 민법 25,887 -> 21,990자(2쪽, 1,337항목 한 번씩), 상법 25,815 -> 21,991자; `eflaw_service` 민법 25,812 -> 21,989자, 상법 25,710 -> 22,000자.
+
+#### `article_amendment_diff`: 한쪽 조회 실패 안내를 오류 코드에 맞춤(이슈 #120)
+- 본문을 읽지 못한 쪽은 API_NOT_SUBSCRIBED 말고는 모두 "잠시 후 다시 시도하세요"를 받았고 업스트림 `hints`와 `oc_source`는 버려졌음. 이제 재시도 안내는 TIMEOUT과 UPSTREAM_ERROR에만 붙음. API_NOT_SUBSCRIBED와 `may_be_not_subscribed`인 UPSTREAM_HTML_ERROR는 신청 안내를 받음(뒤의 것은 업스트림 hints와 그 표시도 유지). 나머지 코드(OC_AUTH_FAILED: 서버 IP 등록, OC 확인)는 클라이언트의 hints와 `oc_source`를 그대로 넘김. 오류 코드와 `failed_side`는 그대로. 2026-12-16 잘못된 OC로 실측: 예전 "재시도" 안내, 지금 IP/OC 안내와 `oc_source: "server"`.
 
 #### `article_penalties`: 기준일 없는 조회도 굵은 선 별표 표를 읽음(이슈 #126)
 - 결정(2026-12-16, 사용자): #124가 기준일 조회에만 켠 표 읽기(굵은 선·섞인 선의 `normalize_box`, "법조문" 근거 열, 앞 쪽에서 이어진 표)를 현행 경로에도 쓴다. 굵은 선으로 그린 현행 별표는 표 0개로 읽혀 링크와 "확인 필요"만 나갔다: 도로교통법 시행령 별표 6, 정보통신망법 시행령 별표 9, 국민건강증진법 시행령 별표 5, 건축법 시행령 별표 16, 건설산업기본법 시행령 별표 7, 물환경보전법 시행령 별표 18, 전기사업법 시행령 별표 4.
