@@ -201,6 +201,7 @@ returns a table of contents (`lexlink_toc`); use `jo` for one article.
 - upcoming_changes: Revisions promulgated but not yet in force (optionally for one article)
 - law_hierarchy: Short 법령 체계도 (시행령·시행규칙·행정규칙·자치법규 names/ids; lighter than chain_law_system)
 - law_as_of: The law (or one article) as in force on a given date D, with MST/시행일/공포일 (사건일 기준 적용 법령)
+- annex_as_of: One 별표 (e.g. 시행령 과태료 부과기준) as in force on date D, as table rows or published lines
 - article_amendment_diff: Compare how a specific article changed between two versions
 
 **Guided Workflows (Prompts):**
@@ -226,6 +227,7 @@ When a user asks about law changes over time:
 When a user asks what a law/article said (or which version applied) on a specific date:
 → Use law_as_of(law_name, as_of, article). Do NOT pass the date as ef_yd to eflaw_search/eflaw_service:
   there ef_yd is a 시행일 range filter / revision selector, not "in force on D"
+→ For a 별표 (과태료 금액 등) on that date: annex_as_of(law_name, annex_no, as_of) or article_penalties(..., as_of)
 
 **Chain Research Tools (one-call workflows):**
 - chain_full_research: Complete legal research — statutes + precedent analysis + interpretations + citations
@@ -4806,7 +4808,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                               max_pages: int = HISTORY_MAX_PAGES,
                               exact_retry: bool = False, use_law_cache: bool = False,
                               _abbrev_lookup: bool = True, lean: bool = False,
-                              history_floor: Optional[str] = None) -> dict:
+                              history_floor: Optional[str] = None, lean_all_versions: bool = False,
+                              name_sort: Optional[str] = None) -> dict:
         """Resolve a law name to one 법령ID and (optionally) all of its versions.
 
         history_floor (YYYYMMDD, need_history): only the versions from the one in force on that date onward
@@ -4872,10 +4875,13 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             exact_retry_requested = exact_retry
             if exact_retry and get_resolver().resolve(query_name) != query_name:
                 exact_retry = False  # an alias never equals an official name: no unconditional retry for it
-            stages: list = [({}, "first")]
+            # name_sort (#124, article_penalties(as_of)): the first search newest 시행일 first over every matching law, so
+            # its page also lists the "<law> 시행령" rows; the law is still matched by its exact name
+            stages: list = [({"sort": name_sort} if name_sort else {}, "first")]
             if lean:   # ONE name search over the current laws (nw=3), no retry, abbreviation or candidate search
                 _abbrev_lookup = False
-                stages = [({"nw": "3"}, "first")]
+                # lean_all_versions (#124, as_of reads): the default search instead, which also lists 연혁/시행예정 rows
+                stages = [({} if lean_all_versions else {"nw": "3"}, "first")]
             if include_repealed:
                 stages.append(({"nw": "1,2,3"}, "not_full"))
             if not lean:
@@ -5002,6 +5008,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         # kept apart from the same_name_laws dicts so no other tool's output changes (#97 law_hierarchy marks it)
         info["same_name_no_current_row"] = [rid for rid in same_name if rid not in has_current_ids]
         info["name_resolved_from"] = "official" if kind == "exact" else kind
+        # the rows the name search(es) returned, of every law (#124: article_penalties(as_of) finds the 시행령's 법령ID there)
+        info["page_rows"] = searched_rows if kind != "id" else []
         if name_warnings:
             info["name_warnings"] = list(name_warnings)  # not "warnings": those mean a truncated history
 
@@ -6922,14 +6930,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             return {"error": create_error_response(ErrorCode.UPSTREAM_ERROR, "법령 본문 응답을 해석할 수 없습니다.")}
         return {"data": data}
 
+    def _penalties_call_guard(fn):
+        """article_penalties(as_of) runs under a hard cap of its declared upstream_calls (#124 review); without as_of
+        no cap is set and nothing changes."""
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except CallCapExceeded:
+                return create_error_response(
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                    message=(f"호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 기준일에 시행 중이던 버전을 확정하지 못했습니다. "
+                             "No answer is given rather than one from an unverified version."),
+                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."],
+                    reason="CALL_BUDGET")
+        return wrapper
+
     @server.tool(annotations=TOOL_ANNOTATIONS)
     @handle_tool_error
+    @with_logical_counter
+    @_penalties_call_guard
     def article_penalties(
         law_name: Annotated[Optional[str], Field(description="법령명(예: '근로기준법'). law_id가 없으면 필수. Law name.")] = None,
         article: Annotated[Union[int, str, None], Field(description="위반하는 조문 번호(예: 14, '76의3', '제76조의3'). Article that is violated.")] = None,
         law_id: Annotated[Optional[Union[str, int]], Field(description="법령ID(law_name 대신). Law ID.")] = None,
         article_branch: Annotated[Union[int, str], Field(description="조문 가지번호(기본 0). Article branch number.")] = 0,
         source_lines: Annotated[str, Field(description="별표 원문 줄: direct(기본, 직접 행만)|all|none")] = "direct",
+        as_of: Annotated[Optional[Union[str, int]], Field(description="기준일(선택, 기본 현행): 법·시행령·별표를 그날 시행본으로.")] = None,
         oc: Optional[str] = None,
         ctx: Context = None,
     ) -> dict:
@@ -6956,6 +6983,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             law_id: 법령ID alternative
             article_branch: Article branch number (default 0)
             source_lines: direct (기본은 직접 행만) | all | none
+            as_of: Date D: law, 시행령 and 별표 as in force that day (versions_used)
             oc: Optional OC override
 
         Returns:
@@ -6980,13 +7008,40 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         sl_mode = str(source_lines or "direct").strip().lower()
         if sl_mode not in ("direct", "all", "none"):
             raise ValueError("'source_lines' must be 'direct', 'all' or 'none'")
+        d = normalize_as_of(as_of) if as_of not in (None, "") else None
         resolved_oc = resolve_oc(override_oc=oc)
         from .upstream_count import run_counted
         from . import article_penalties as ap
 
         name = _clean_law_name(require_text(law_name, "law_name")) if has_name else ""
-        info, used = run_counted(lambda: _resolve_law_versions(
-            name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
+        today = _today()
+        law_facts: dict = {}
+        if d:      # #124: the version in force on d (law_as_of's rule), not the current one
+            set_call_cap(PENALTIES_CALL_BUDGET)   # logical requests, cache hits included; `used` follows them below
+            # name -> 법령ID, then its history newest first with every page the cap leaves after the body (#124 review)
+            got = _version_on("" if law_id else name, law_id or "", d, resolved_oc,
+                              budget=PENALTIES_CALL_BUDGET, reserve=1, name_sort="efdes")
+            used = logical_calls() or 0
+            if isinstance(got.get("error"), dict):
+                return got["error"]
+            if got.get("error") or (not got["history_complete"] and got["sel"]["outcome"] == "before_first_version"):
+                raise ToolValidationError(
+                    f"호출 상한({PENALTIES_CALL_BUDGET}회) 안에서 기준일 {d}에 시행 중이던 버전을 확정하지 못했습니다.",
+                    hints=["6자리 법령ID(law_id)로 다시 호출하거나 law_as_of로 그날의 버전을 확인하세요."],
+                    extra={"reason": "CALL_BUDGET"})
+            info, sel = got["info"], got["sel"]
+            if sel["outcome"] != "in_force":
+                c0 = sel["selected"]
+                raise ToolValidationError(
+                    (f"기준일 {d}에는 {(c0['row'].get('법령명한글') if c0 else '') or info.get('law_name') or name}이(가) 폐지된 뒤입니다(MST {c0['mst']}, 시행 {c0['effective_date']})."
+                     if sel["outcome"] == "repealed" else
+                     f"기준일 {d}에는 {info.get('law_name') or name}(법령ID {info.get('law_id', '')})의 첫 버전이 시행되기 전입니다."),
+                    hints=["law_as_of(law_name, as_of)로 그날 시행 중이던 법령(같은 이름의 구법 포함)을 확인하세요."],
+                    extra={"reason": "AFTER_REPEAL" if sel["outcome"] == "repealed" else "BEFORE_FIRST_ENFORCEMENT"})
+            law_facts = _version_facts(got["cands"], sel, d, today)
+        else:
+            info, used = run_counted(lambda: _resolve_law_versions(
+                name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
         if info.get("status") == "error":
             return info
         warnings = list(info.get("warnings") or []) + list(info.get("name_warnings") or [])
@@ -7001,6 +7056,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
                 f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]))
         cur = info.get("current") or {}
+        if d:
+            cur = sel["selected"]["row"]
         mst = str(cur.get("법령일련번호", "") or "")
         if not mst:
             raise ValueError(f"법령 '{name or law_id}'의 MST를 확인할 수 없습니다.")
@@ -7010,8 +7067,17 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 hints=["정식 법령명 또는 6자리 법령ID(law_id)로 다시 호출하세요."], extra={"reason": "CALL_BUDGET"})
         body, n_body = run_counted(lambda: _read_law_body(cur, resolved_oc))
         used += n_body
+        if d:
+            used = max(used, logical_calls() or 0)
         if "error" in body:
             return body["error"]
+        if d:
+            meta_ef = re.sub(r"\D", "", str(_law_meta(body["data"]).get("effective") or ""))
+            if meta_ef and meta_ef != str(cur.get("시행일자", "")):
+                return create_error_response(
+                    ErrorCode.UPSTREAM_ERROR,
+                    f"MST {mst} 시행일 {cur.get('시행일자', '')}로 요청한 법 본문의 시행일자가 {meta_ef}입니다. 다른 시행일의 본문일 수 있어 답하지 않았습니다.",
+                    hints=["잠시 후 다시 시도하세요."], reason="BODY_EFFECTIVE_DATE_MISMATCH")
         law_label = info["law_name"]
         art_label = article_label(num, branch)
         found = ap.find_penalties(body["data"], num, branch)
@@ -7027,8 +7093,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "article": art_label,
             "penalties": penalties[:PENALTIES_LIST_MAX],
             "fine_schedule": [],
-            "source_url": law_page_url(law_label, art_label),
+            "source_url": law_page_url(law_label, art_label) if not d else _version_url(mst, str(cur.get("시행일자", ""))),
         }
+        decree_used: dict = {}
+        if d:
+            out["as_of"] = d
+            out["versions_used"] = {"law": law_facts}
+            if d > today:
+                warnings.append(f"기준일 {d}는 미래 날짜입니다. 오늘({today}) 알려진 개정만 반영합니다.")
         schedule_note = ""
         n_found_rows = 0
         if len(penalties) > PENALTIES_LIST_MAX:
@@ -7045,8 +7117,15 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if len(conditions) > CONDITIONS_MAX:
                 out["prosecution_conditions_total"] = len(conditions)
                 warnings.append(f"prosecution_conditions는 {CONDITIONS_MAX}/{len(conditions)}건만 싣습니다.")
+        decree_id = ""
+        if d and any(p["is_fine"] for p in all_hits):
+            # the 시행령's 법령ID from the law's own name search page (its rows list "<law> 시행령" too): no second search
+            want_dec = normalize_law_name(f"{law_label} 시행령")
+            decree_id = next((str(r.get("법령ID") or "") for r in (info.get("page_rows") or [])
+                              if normalize_law_name(r.get("법령명한글")) == want_dec and r.get("법령ID")), "")
         if any(p["is_fine"] for p in all_hits):
-            if used > PENALTIES_CALL_BUDGET - 2:     # decree search 1 (nw=3, no retry) + body 1
+            if (used > PENALTIES_CALL_BUDGET - 2) if not d else (PENALTIES_CALL_BUDGET - used < (2 if decree_id else 3)):
+                # decree search 1 (nw=3, no retry) + body 1; as_of: [search 1] + history 1 + body 1
                 warnings.append("확인 필요: 호출 상한(upstream 5회) 때문에 시행령 별표를 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
                 schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
             else:
@@ -7057,9 +7136,36 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     except ToolValidationError:   # LAW_NOT_FOUND: the law has no 시행령 of that name
                         return {"status": "not_found"}
 
-                dinfo, n = run_counted(_find_decree)
-                used += n
-                if dinfo.get("status") not in ("error", "not_found") and used + 1 > PENALTIES_CALL_BUDGET:
+                decree_skip = ""
+                if d:     # the 시행령 in force on d: its 법령ID history (law_as_of's rule), never the name rows
+                    dgot = _version_on("" if decree_id else decree_name, decree_id, d, resolved_oc, lean=True,
+                                       budget=PENALTIES_CALL_BUDGET - used, reserve=1)
+                    used = logical_calls() or 0
+                    if dgot.get("error") == "not_found":
+                        dinfo = {"status": "not_found"}
+                    elif isinstance(dgot.get("error"), dict):
+                        dinfo = {"status": "error"}
+                    elif dgot.get("error") == "budget" or (not dgot["history_complete"]
+                                                           and dgot["sel"]["outcome"] == "before_first_version"):
+                        decree_skip = (f"확인 필요: 호출 상한(upstream 5회) 때문에 기준일 {d}에 시행 중이던 '{decree_name}' 버전을 확정하지 못해 "
+                                       "별표를 조회하지 않았습니다(현행 별표로 대신하지 않음). annex_as_of(law_name, annex_no, as_of)로 확인하세요.")
+                    elif dgot["sel"]["outcome"] != "in_force":
+                        decree_skip = (f"확인 필요: 기준일 {d}에는 '{(dgot['info'].get('law_name') or decree_name)}'이(가) "
+                                       + ("폐지된 뒤입니다" if dgot["sel"]["outcome"] == "repealed" else "시행되기 전입니다(같은 이름의 구 시행령은 보지 않음)")
+                                       + ". 과태료 부과기준 별표를 조회하지 않았습니다.")
+                    else:
+                        drow = dgot["sel"]["selected"]["row"]
+                        dinfo = {**dgot["info"], "current": drow,
+                                 "law_name": str(drow.get("법령명한글") or "").strip() or dgot["info"].get("law_name") or decree_name}
+                        decree_used = _version_facts(dgot["cands"], dgot["sel"], d, today)
+                        out["versions_used"]["decree"] = decree_used
+                else:
+                    dinfo, n = run_counted(_find_decree)
+                    used += n
+                if decree_skip:
+                    warnings.append(decree_skip)
+                    schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                elif dinfo.get("status") not in ("error", "not_found") and used + 1 > PENALTIES_CALL_BUDGET:
                     warnings.append(f"확인 필요: 호출 상한(upstream 5회) 때문에 '{decree_name}' 본문은 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
                     schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
                 elif dinfo.get("status") in ("error", "not_found"):
@@ -7068,7 +7174,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 else:
                     dbody, n = run_counted(lambda: _read_law_body(dinfo.get("current") or {}, resolved_oc))
                     used += n
-                    if "error" in dbody:
+                    if d:
+                        used = max(used, logical_calls() or 0)
+                    d_meta_ef = (re.sub(r"\D", "", str(_law_meta(dbody["data"]).get("effective") or ""))
+                                 if d and "error" not in dbody else "")
+                    if d_meta_ef and d_meta_ef != str((dinfo.get("current") or {}).get("시행일자", "")):
+                        warnings.append(f"확인 필요: 시행령 본문의 시행일자({d_meta_ef})가 요청한 시행일과 달라 별표를 싣지 않았습니다(다른 시행일의 별표일 수 있음).")
+                        schedule_note = " 시행령 별표는 조회하지 못했습니다."
+                    elif "error" in dbody:
                         warnings.append(f"확인 필요: 시행령 본문을 읽지 못해 과태료 부과기준 별표를 조회하지 못했습니다({dbody['error'].get('error_code', '')}).")
                         schedule_note = " 시행령 별표는 조회하지 못했습니다."
                     else:
@@ -7077,7 +7190,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                  if "과태료" in str(u.get("별표제목", "")) and str(u.get("별표구분", "별표")) == "별표"]
                         sources, rows = [], []
                         for u in units:
-                            res = ap.fine_rows_for(u, num, branch)
+                            res = ap.fine_rows_for(u, num, branch, normalize=bool(d))
                             src = {"decree": dinfo["law_name"], "mst": str(dcur.get("법령일련번호", "") or ""),
                                    "decree_effective_date": str(dcur.get("시행일자", "") or ""),
                                    "byeolpyo": ap.byeolpyo_label(u), "title": str(u.get("별표제목", "")),
@@ -7108,6 +7221,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                 rows.extend({"byeolpyo": src["byeolpyo"], **r} for r in res["rows"])
                                 if not res["rows"]:
                                     warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}에서 '법 {art_label}'을 가리키는 행을 찾지 못했습니다. 별표 원문을 확인하세요.")
+                            elif d and ap.annex_text_state(ap.byeolpyo_text(u)) == "empty":
+                                src["text_available"] = False
+                                warnings.append(f"확인 필요: 기준일 {d}에 시행 중이던 {src['decree']} {src['byeolpyo']}({src['title']})는 업스트림에서 텍스트 본문이 제공되지 않습니다(이미지·HWP·PDF만). 현행 별표로 대신하지 않았습니다. PDF 링크의 원본을 확인하세요.")
                             else:
                                 warnings.append(f"확인 필요: {src['decree']} {src['byeolpyo']}({src['title']})의 표를 확실하게 읽지 못해 행을 싣지 않았습니다. PDF 링크의 별표 원문을 확인하세요.")
                             sources.append(src)
@@ -7238,6 +7354,22 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                          "(\"벌칙 없음\"이 아닙니다)." + own_note + schedule_note + tail_ind + tail_cond + " 이 도구는 같은 법의 벌칙·과태료 조항만 보며 다른 법률의 벌칙, "
                          "시행규칙, 형법 총칙·일반 규정은 확인하지 않습니다.")
             warnings.append("not_found_in_this_law: 다른 법률·형법 일반 규정·간접 위반(준용 등)은 이 도구가 확인하지 않습니다.")
+        if d:      # #124: the date and the versions read come first
+            def _vtxt(label: str, f: dict) -> str:
+                v = f["version"]
+                label = v.get("law_name") or label      # the name in force on d (a renamed law's old name)
+                st_ = f.get("staged") or {}
+                tags = ([("단계 시행 MST의 뒤 시행일" if st_.get("later_date_of_staged_mst") else "단계 시행 MST")
+                         + "(시행일 " + "·".join(st_.get("mst_effective_dates") or []) + ")"] if st_ else []) + (
+                    ["오늘 기준 시행 전 버전"] if f.get("not_yet_effective_today") else []) + (
+                    [f"기준일에 공포됐으나 시행 전인 개정 {len(f['promulgated_not_yet_effective'])}건"]
+                    if f.get("promulgated_not_yet_effective") else []) + (
+                    [f"나중에 공포된 MST {f['announced_later_in_force']['mst']}가 이미 시행 중(낡은 단계 시행본일 수 있음)"]
+                    if f.get("announced_later_in_force") else [])
+                return f"{label} MST {v['mst']}(시행 {v['effective_date']}" + ("; " + ", ".join(tags) if tags else "") + ")"
+            used_txt = _vtxt(law_label, law_facts) + (
+                ", " + _vtxt(f"{law_label} 시행령", decree_used) if decree_used else "")
+            statement = f"기준일 {d}에 시행 중이던 버전 기준({used_txt}). " + statement
         out["scanned_articles"] = found["scanned"]
         out["upstream_calls"] = used
         if warnings:
@@ -7354,6 +7486,352 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         while _pretty(fin) > PENALTIES_TARGET_CHARS and _cut_one():    # the cut warnings themselves can tip it over
             fin = _final()
         return fin
+
+    # ==================== TOOL: annex_as_of (#124) ====================
+    # a hard cap on the logical upstream requests of one call (cache hits included), equal to the declared policy
+    ANNEX_CALL_BUDGET = _TOOL_POLICIES["annex_as_of"]["upstream_calls"]
+    ANNEX_TARGET_CHARS = 22000   # pretty-JSON size the answer is held to (as article_penalties; the app cuts at 24,000)
+    ANNEX_LINE_CHARS_MAX = 400   # one published line longer than this is cut (line_truncated)
+
+    def _annex_budget_error() -> dict:
+        return create_error_response(
+            error_code=ErrorCode.VALIDATION_ERROR,
+            message=(f"호출 상한({ANNEX_CALL_BUDGET}회) 안에서 기준일에 시행 중이던 버전을 확정하지 못했습니다. "
+                     "No annex text is given rather than one of an unverified version."),
+            hints=["법령명 대신 6자리 법령ID를 주면 이름 검색을 건너뜁니다.",
+                   "law_as_of(law_name, as_of)로 그날 시행 중인 MST·시행일을 확인할 수 있습니다."],
+            reason="CALL_BUDGET")
+
+    def _annex_call_guard(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except CallCapExceeded:
+                return _annex_budget_error()
+        return wrapper
+
+    @server.tool(annotations=TOOL_ANNOTATIONS)
+    @handle_tool_error
+    @with_logical_counter
+    @_annex_call_guard
+    def annex_as_of(
+        law_name: Annotated[str, Field(description="법령명 또는 법령ID(예: '근로기준법 시행령').")],
+        annex_no: Annotated[Union[int, str], Field(description="별표 번호: 7, '7의2', '별표 7'.")],
+        as_of: Annotated[Optional[Union[str, int]], Field(description="기준일(기본 오늘), 예: 2019-01-01.")] = None,
+        annex_branch: Annotated[Union[int, str], Field(description="별표 가지번호(기본 0).")] = 0,
+        view: Annotated[str, Field(description="auto|rows|text")] = "auto",
+        article: Annotated[Optional[Union[int, str]], Field(description="'법 제N조' 행만(선택).")] = None,
+        offset: Annotated[int, Field(description="직전 응답의 next_offset.")] = 0,
+        oc: Optional[str] = None,
+        ctx: Context = None,
+    ) -> dict:
+        """
+        One 별표 (e.g. 과태료 부과기준) as in force on date D (기준일 시점 별표 본문).
+
+        Picks the version in force on D as law_as_of does (staged MSTs read at their 시행일) and returns that version's
+        별표: rows when it is a 위반행위 | 근거 | 차수별 금액 table read with certainty, else the published lines (text).
+        Never another version's 별표; no text (image/HWP only): text_available false.
+
+        Args:
+            law_name: Law name or 법령ID
+            annex_no: 별표 number
+            as_of: Date D (default today)
+            annex_branch: 가지번호
+            view: auto | rows | text
+            article: Only rows naming 법 제N조
+            offset: next_offset of the previous answer
+            oc: Optional OC override
+
+        Returns:
+            statement, in_force, version, staged?, promulgated_not_yet_effective?, annex {text_available, pdf_url},
+            table, rows [{label, violation, basis, amounts}] or text {lines}, next_offset, warnings
+
+        Examples:
+            >>> annex_as_of(law_name="근로기준법 시행령", annex_no=7, as_of="2019-01-01")
+        """
+        from . import article_penalties as ap
+        set_call_cap(ANNEX_CALL_BUDGET)
+        name = require_text(law_name, "law_name").strip()
+        no, br = ap.parse_annex_no(annex_no, annex_branch)
+        label = ap.annex_label(no, br)
+        today = _today()
+        d = normalize_as_of(as_of) if as_of not in (None, "") else today
+        mode = str(view or "auto").strip().lower()
+        if mode not in ("auto", "rows", "text"):
+            raise ValueError("'view' must be 'auto', 'rows' or 'text'")
+        try:
+            offset = int(offset or 0)
+        except (TypeError, ValueError):
+            raise ValueError("'offset' must be a non-negative integer") from None
+        if offset < 0:
+            raise ValueError("'offset' must be a non-negative integer")
+        art = normalize_article(article, 0) if article not in (None, "") else None
+        resolved_oc = resolve_oc(override_oc=oc)
+        by_id = re.fullmatch(r"\d{1,6}", name) is not None
+        law_id = name.zfill(6) if by_id else ""
+        clean = "" if by_id else _clean_law_name(name)
+        # name search (law_as_of's: repealed laws too) -> 법령ID history newest first (every page the budget leaves) -> body
+        got = _version_on(clean, law_id, d, resolved_oc, budget=ANNEX_CALL_BUDGET, reserve=1, include_repealed=True)
+        if got.get("error"):
+            return got["error"] if isinstance(got["error"], dict) else _annex_budget_error()
+        info, cands, sel = got["info"], got["cands"], got["sel"]
+        predecessor = None
+        order: list = []
+        if sel["outcome"] == "before_first_version" and got["history_complete"] and not by_id and cands:
+            # law_as_of's same_name_predecessor: an older 법령ID of this name (same lineage) in force on d. law_as_of reads
+            # every candidate's history; within the cap of 5 the candidates are tried newest first (their latest row on or
+            # before d in the same-name search), one history each, and the first one in force (or repealed) on d is taken
+            first_ef = cands[0]["effective_date"]
+            want_nm = re.sub(r"\s+", "", info["law_name"])
+
+            def _alts(rows: list) -> list:
+                found: dict = {}
+                for r in rows:
+                    rid = r.get("법령ID", "")
+                    if not rid or rid == info["law_id"] or re.sub(r"\s+", "", r.get("법령명한글", "")) != want_nm:
+                        continue
+                    m = found.setdefault(rid, {"law_id": rid, "law_type": r.get("법령구분명", ""),
+                                               "ministry": r.get("소관부처명", ""), "latest": ""})
+                    ef_ = str(r.get("시행일자", "") or "")
+                    if ef_ <= d and ef_ > m["latest"]:
+                        m["latest"] = ef_
+                return sorted((m for m in found.values() if m["latest"] and _same_lineage(
+                    info.get("law_type", ""), info.get("ministry", ""), m["law_type"], m["ministry"])),
+                    key=lambda m: m["latest"], reverse=True)
+
+            # the name search page often already lists the older 법령ID's rows (no extra request); else one search
+            order = _alts(info.get("page_rows") or [])
+        if sel["outcome"] == "before_first_version" and got["history_complete"] and not by_id and cands and not order:
+            res = run_search(get_client=_get_client, target="eflaw", query=info["law_name"],
+                             snake_params={"oc": resolved_oc, "target": "eflaw", "type": "JSON", "query": info["law_name"],
+                                           "display": 100, "page": 1, "nw": "1,2,3",
+                                           "ef_yd": f"19000101~{day_before(first_ef)}"},
+                             response_type="JSON", display=100, ranking_field="법령명한글", list_type="law",
+                             over_fetch_key="numOfRows")
+            if _result_error(res, "eflaw 동명 구법 조회"):
+                return create_error_response(
+                    ErrorCode.UPSTREAM_ERROR,
+                    f"기준일 {d}에는 {info['law_name']}(법령ID {info['law_id']})의 첫 버전이 시행되기 전인데, 같은 이름의 구법 조회가 "
+                    "실패해 그날 시행 중이던 법령을 확정하지 못했습니다.", hints=["잠시 후 다시 시도하세요."])
+            order = _alts(law_rows(res))
+        if order:
+            best = None
+            for m in order:
+                alt = _version_on("", m["law_id"], d, resolved_oc,
+                                  budget=ANNEX_CALL_BUDGET - (logical_calls() or 0), reserve=1)
+                if alt.get("error"):
+                    if isinstance(alt["error"], dict):
+                        return alt["error"]
+                    return _annex_budget_error()
+                if alt["sel"]["outcome"] in ("in_force", "repealed"):
+                    best = alt
+                    break
+                if not alt["history_complete"]:
+                    return _annex_budget_error()
+            if best is not None:
+                predecessor = {"law_id": best["info"]["law_id"], "replaced_law_id": info["law_id"],
+                               "law_name": best["info"].get("law_name", "")}
+                info = {**best["info"], "name_warnings": info.get("name_warnings"), "same_name_laws": None}
+                cands, sel = best["cands"], best["sel"]
+        warnings: list = list(info.get("name_warnings") or [])
+        if info.get("same_name_laws"):
+            warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
+                f"{s['law_id']}({s['law_type']})" for s in info["same_name_laws"]) + ". 다르면 법령ID로 다시 호출하세요.")
+        law_label = info.get("law_name") or name
+        out: dict = {"status": "ok",
+                     "law": {"law_name": law_label, "law_id": info.get("law_id", law_id),
+                             "law_type": info.get("law_type", "")},
+                     "as_of": d}
+        if predecessor:
+            out["same_name_predecessor"] = predecessor
+            warnings.append(f"기준일 {d}에는 현행 법령ID {predecessor['replaced_law_id']}의 첫 버전이 시행되기 전이었고, 같은 이름의 "
+                            f"구법(법령ID {predecessor['law_id']})이 시행 중이었습니다. version은 구법의 것입니다.")
+        if d > today:
+            warnings.append(f"기준일 {d}는 미래 날짜입니다. 오늘({today}) 알려진 개정만 반영합니다.")
+        if not got["history_complete"] and sel["outcome"] == "before_first_version":
+            return _annex_budget_error()
+        if sel["outcome"] == "before_first_version":
+            first = cands[0]["effective_date"] if cands else ""
+            out.update(in_force=False, reason="BEFORE_FIRST_ENFORCEMENT",
+                       statement=(f"기준일 {d}에는 {law_label}(법령ID {out['law']['law_id']})의 첫 버전"
+                                  + (f"(시행 {first})" if first else "") + "이 시행되기 전입니다. 별표를 싣지 않았습니다."
+                                  + (" 법령ID로 조회해 같은 이름의 구법은 보지 않았습니다(law_as_of와 같음)." if by_id else
+                                     " 같은 이름의 구법(같은 법령구분)도 그날 시행 중이지 않았습니다.")))
+            if warnings:
+                out["warnings"] = warnings
+            return out
+        c = sel["selected"]
+        out.update(_version_facts(cands, sel, d, today))
+        # the name in force on d (a renamed law's old name), the current one in parentheses
+        on_date = str(c["row"].get("법령명한글") or "").strip() or law_label
+        if normalize_law_name(on_date) != normalize_law_name(law_label):
+            on_date = f"{on_date}(현재 {law_label})"
+        if sel["outcome"] == "repealed":
+            out.update(in_force=False, reason="AFTER_REPEAL",
+                       statement=f"기준일 {d}에는 {on_date}이(가) 폐지된 뒤입니다(MST {c['mst']}, 시행 {c['effective_date']}). 별표를 싣지 않았습니다.")
+            if warnings:
+                out["warnings"] = warnings
+            return out
+        out["in_force"] = True
+        out["source_url"] = _version_url(c["mst"], c["effective_date"])
+        body = _read_law_body(c["row"], resolved_oc)
+        if "error" in body:
+            return body["error"]
+        meta_ef = re.sub(r"\D", "", str(_law_meta(body["data"]).get("effective") or ""))
+        if meta_ef and meta_ef != c["effective_date"]:
+            return create_error_response(
+                ErrorCode.UPSTREAM_ERROR,
+                f"MST {c['mst']} 시행일 {c['effective_date']}로 요청한 본문의 시행일자가 {meta_ef}입니다. 다른 시행일의 별표일 수 있어 싣지 않았습니다.",
+                hints=["잠시 후 다시 시도하거나 law.go.kr에서 그 시행일의 별표를 확인하세요."],
+                reason="BODY_EFFECTIVE_DATE_MISMATCH", version=describe(c))
+        units = ap.annex_units_by_no(body["data"], no, br)
+        if not units:
+            avail = [f"{ap.byeolpyo_label(u)}({ap.annex_title(u)[:30]})" for u in ap.byeolpyo_units(body["data"])
+                     if str(u.get("별표구분") or "별표") == "별표"]
+            raise ToolValidationError(
+                f"기준일 {d}에 시행 중이던 {on_date}(MST {c['mst']}, 시행 {c['effective_date']})에 {label}이(가) 없습니다.",
+                hints=["이 버전의 별표: " + (", ".join(avail[:15]) + (f" 외 {len(avail) - 15}개" if len(avail) > 15 else "") if avail else "없음"),
+                       "별표 번호는 개정으로 바뀔 수 있습니다(예: 산업안전보건법 시행령 별표 13 → 별표 35)."],
+                extra={"reason": "ANNEX_NOT_FOUND", "version": describe(c)})
+        u = units[0]
+        if len(units) > 1:
+            warnings.append(f"이 버전에 {label}이(가) {len(units)}개 있습니다. 첫 번째만 실었습니다.")
+        text = ap.byeolpyo_text(u)
+        annex_ef = re.sub(r"\D", "", str(u.get("별표시행일자") or ""))
+        out["annex"] = {"label": label, "title": ap.annex_title(u), "annex_effective_date": annex_ef or None,
+                        "text_available": ap.annex_text_state(text) == "text",
+                        "pdf_url": ap.byeolpyo_link(u), "file_url": None}
+        fl = str(u.get("별표서식파일링크") or "")
+        if fl:
+            out["annex"]["file_url"] = fl if fl.startswith("http") else "https://www.law.go.kr" + (fl if fl.startswith("/") else "/" + fl)
+        if annex_ef and annex_ef > d:
+            warnings.append(f"확인 필요: {label}의 별표시행일자({annex_ef})가 기준일보다 뒤입니다. 업스트림이 붙인 날짜이며 본문은 "
+                            f"시행일 {c['effective_date']} 버전의 것입니다.")
+        ver_txt = f"MST {c['mst']}, 시행 {c['effective_date']}"
+        flags = []
+        if out.get("staged"):     # law_as_of's rule picks the (MST, 시행일) as listed, also an earlier date of a staged MST
+            st_ = out["staged"]
+            flags.append("단계 시행 MST(시행일 " + "·".join(st_["mst_effective_dates"]) + ")"
+                         + ("의 뒤 시행일 본문" if st_["later_date_of_staged_mst"] else f"의 {c['effective_date']} 본문"))
+        if out.get("not_yet_effective_today"):
+            flags.append("오늘 기준 아직 시행 전인 버전")
+        if out.get("promulgated_not_yet_effective"):
+            flags.append(f"기준일에 공포됐으나 시행 전인 개정 {len(out['promulgated_not_yet_effective'])}건 있음")
+        if out.get("announced_later_in_force"):
+            x_ = out["announced_later_in_force"]
+            flags.append(f"이보다 나중에 공포된 MST {x_['mst']}(공포 {x_['announced_date']}, 시행 {x_['effective_date']})가 이미 시행 중이었음")
+            warnings.append(f"확인 필요: law_as_of 규칙(시행일이 기준일 이전인 것 중 가장 늦은 판)으로 MST {c['mst']}(시행 {c['effective_date']})를 "
+                            f"골랐으나, 나중에 공포된 MST {x_['mst']}(시행 {x_['effective_date']})가 먼저 시행되고 있었습니다. 고른 판은 이전 "
+                            "개정의 단계 시행일 본문이라 실제 시행 문구와 다를 수 있습니다. 두 판을 대조하세요.")
+        head = (f"기준일 {d}에 시행 중이던 {on_date}({ver_txt}"
+                + (f"; {', '.join(flags)}" if flags else "") + f")의 {label}")
+        if ap.annex_deleted(u):      # "삭제 <2013.6.28>": the 별표 was deleted, it is not an image-only one
+            out["annex"]["deleted"] = True
+            out["annex"].pop("text_available", None)
+            out["statement"] = (head + f"은 삭제된 별표입니다({out['annex']['title'][:40]}). 표를 싣지 않았습니다. "
+                                "삭제 전 내용은 그 전 기준일로 조회하세요.")
+            if warnings:
+                out["warnings"] = warnings
+            out["upstream_calls"] = logical_calls()
+            return out
+        if not out["annex"]["text_available"]:
+            out["statement"] = (head + f"({out['annex']['title'][:40]})은 업스트림에서 텍스트 본문이 제공되지 않습니다(이미지·HWP·PDF만). "
+                                "현행 별표로 대신하지 않았습니다. pdf_url·file_url의 원본을 확인하세요.")
+            warnings.append("확인 필요: 이 버전의 별표 본문이 텍스트로 제공되지 않아 표를 싣지 않았습니다.")
+            out["warnings"] = warnings
+            out["upstream_calls"] = logical_calls()
+            return out
+        parsed = ap.annex_rows(u)
+        out["table"] = {"parsed": parsed["parsed"], "tables": parsed["tables"], "parsed_tables": parsed["parsed_tables"]}
+        use_rows = mode == "rows" or (mode == "auto" and parsed["parsed"] and parsed["rows"])
+        if mode == "rows" and not parsed["parsed"]:
+            warnings.append("확인 필요: 표를 확실하게 읽지 못해 rows를 싣지 않았습니다(view='text'로 원문 줄을 보세요).")
+        lines = text.splitlines()
+
+        def _pretty(o) -> int:
+            return len(json.dumps(o, ensure_ascii=False, indent=2, default=str))
+
+        if use_rows and parsed["parsed"]:
+            out["table"].update(amount_unit=parsed["unit"], columns=parsed["columns"])
+            if parsed["merged_amount_rows"]:
+                out["table"]["merged_amount_note"] = "일부 행은 금액 칸이 합쳐져 있어(차수 구분 없음) 그 금액을 모든 차수에 같이 적었습니다."
+            out["table"]["violation_text_note"] = "violation은 표의 줄바꿈을 이어 붙인 텍스트라 원문과 띄어쓰기가 다를 수 있습니다. 금액·근거는 원문(view='text')으로 대조하세요."
+            if parsed["unit"] is None:
+                warnings.append(f"확인 필요: {label}의 금액 단위(만원 등)를 읽지 못했습니다.")
+            if parsed["has_remarks"]:
+                warnings.append(f"{label}에 일반기준·비고가 있습니다. 감경·가중·위반 횟수 기준은 그 부분을 보세요(view='text').")
+            if parsed.get("tables_differ"):
+                warnings.append(f"확인 필요: {label}의 표마다 열 제목·단위가 다릅니다. table.columns·amount_unit은 첫 표의 값이며, "
+                                "각 행의 table 번호와 amounts의 열 제목으로 구분하세요.")
+            rows = parsed["rows"]
+            if art is not None:
+                def _names(text: str) -> bool:
+                    return bool(ap.find_law_refs_detailed(re.sub(r"\s+", "", text or ""), art[0], art[1]))
+                kept = []
+                for r in rows:    # as article_penalties: a row naming it whole, else only its 하위 행 that name it
+                    if _names(r.get("violation", "")):
+                        kept.append(r)
+                        continue
+                    subs = [sr for sr in r.get("sub_rows", []) if _names(sr.get("violation", ""))]
+                    if subs:
+                        kept.append({**r, "sub_rows": subs, "matched_in": "sub_row"})
+                rows = kept
+                out["article_filter"] = f"법 {article_label(*art)}"
+            total = len(rows)
+            out["rows_total"] = total
+            out["rows"] = []
+            base = _pretty({**out, "statement": head + " " * 200, "warnings": warnings})
+            left = ANNEX_TARGET_CHARS - base
+            i = offset
+            while i < total:
+                n = _pretty(rows[i]) + 4
+                if n > left and out["rows"]:
+                    break
+                out["rows"].append(rows[i])
+                left -= n
+                i += 1
+            out["rows_returned"] = len(out["rows"])
+            out["next_offset"] = i if i < total else None
+            amt_cols = (parsed["columns"] or {}).get("amounts") or []
+            stmt = (head + f"({out['annex']['title'][:40]}) 표 {parsed['tables']}개에서 "
+                    + (f"법 {article_label(*art)}{_obj_particle(article_label(*art))} 가리키는 행 " if art is not None else "")
+                    + f"{total}행을 읽었습니다(금액 열: {', '.join(amt_cols)}; 단위 {parsed['unit'] or '확인 필요'}).")
+            if out["next_offset"] is not None:
+                stmt += f" 응답에는 {offset + 1}~{i}행을 실었고 다음은 offset={i}입니다."
+            out["statement"] = stmt + " rows는 LexLink가 표를 해석한 값입니다. 원문 대조는 view='text'."
+        else:
+            total = len(lines)
+            out["lines_total"] = total
+            out["text"] = {"line_offset": offset, "lines": []}
+            base = _pretty({**out, "statement": head + " " * 200, "warnings": warnings})
+            left = ANNEX_TARGET_CHARS - base
+            i = offset
+            cut_lines = 0
+            while i < total:
+                ln = lines[i].rstrip()
+                if len(ln) > ANNEX_LINE_CHARS_MAX:
+                    ln = ln[:ANNEX_LINE_CHARS_MAX]
+                    cut_lines += 1
+                n = len(json.dumps(ln, ensure_ascii=False)) + 8
+                if n > left and out["text"]["lines"]:
+                    break
+                out["text"]["lines"].append(ln)
+                left -= n
+                i += 1
+            out["lines_returned"] = len(out["text"]["lines"])
+            out["next_offset"] = i if i < total else None
+            if cut_lines:
+                warnings.append(f"{ANNEX_LINE_CHARS_MAX}자를 넘는 줄 {cut_lines}개는 앞부분만 실었습니다.")
+            why = ("" if mode == "text" else " 표를 확실하게 읽지 못해(행 단위로 해석하지 않음) 원문 줄을 그대로 싣습니다." if parsed["tables"]
+                   else " 상자 표가 없어 원문 줄을 그대로 싣습니다.")
+            out["statement"] = (head + f"({out['annex']['title'][:40]}) 원문 {total}줄 중 {offset + 1}~{i}줄입니다." + why
+                                + (f" 다음은 offset={i}입니다." if out["next_offset"] is not None else ""))
+        if warnings:
+            out["warnings"] = warnings
+        out["upstream_calls"] = logical_calls()
+        first = ["statement", "status", "in_force", "law", "as_of", "version", "in_force_period"]
+        return {**{k: out[k] for k in first if k in out}, **{k: v for k, v in out.items() if k not in first}}
 
     # ==================== PHASE 9: CHAIN TOOLS & UTILITIES ====================
 
@@ -7966,6 +8444,88 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         JO lookup ignores efYd for such a date and answers the earlier 시행일's unit; only the whole body
         (MST + efYd, no JO) holds that date's text."""
         return any(x["mst"] == c["mst"] and x["effective_date"] < c["effective_date"] for x in cands)
+
+    # ---- the version in force on D within a few calls (#124: annex_as_of, article_penalties(as_of)) ----
+    def _version_on(name: str, law_id: str, d: str, resolved_oc: str, *, budget: int, reserve: int = 1,
+                    lean: bool = False, include_repealed: bool = False, name_sort: Optional[str] = None) -> dict:
+        """{info, cands, sel, history_complete} for the version of one law in force on ``d``, or {"error": ...}.
+
+        The version is always picked from the 법령ID history (newest 시행일 first, down to the version in force on
+        ``d``: history_floor) with law_as_of's rule (select_as_of: latest 시행일 <= d, staged MSTs included). A name is
+        only resolved to its 법령ID: the name search lists only the rows under that name, and a name can cover two
+        stretches of one law's history (review of #124: 시설물의 안전 및 유지관리에 관한 특별법 시행령), so its rows never
+        pick the version. ``budget``: logical requests this resolution may use, ``reserve`` of them kept for the
+        caller's body read; the history gets every page left. ``lean``: one name search (default search, no retry).
+        Runs inside the caller's logical counter (with_logical_counter)."""
+        start = logical_calls() or 0
+
+        def spent() -> int:
+            return (logical_calls() or 0) - start
+
+        info: dict = {}
+        if not law_id:
+            try:
+                info = _resolve_law_versions(name, resolved_oc, "JSON", lean=lean, lean_all_versions=lean,
+                                             include_repealed=include_repealed, name_sort=name_sort)
+            except ToolValidationError as e:
+                if lean:
+                    return {"error": "not_found", "exception": e}
+                raise
+            if info.get("status") == "error":
+                return {"error": info}
+        pages = budget - spent() - reserve
+        if pages < 1:
+            return {"error": "budget", "info": info}
+        lid = law_id or str(info.get("law_id", "") or "")
+        hist = _resolve_law_versions("", resolved_oc, "JSON", need_history=True, law_id=lid,
+                                     history_floor=d, max_pages=pages)
+        if hist.get("status") == "error":
+            return {"error": hist}
+        if info:   # keep the name-search facts (name warnings, same_name_laws, the page rows)
+            hist = {**info, "rows": hist["rows"], "versions": hist["versions"], "current": hist["current"],
+                    **{k: hist[k] for k in ("history_cut_below", "history_page_cap_hit", "warnings") if k in hist}}
+        cands = build_candidates(hist.get("rows") or [])
+        sel = select_as_of(cands, d)
+        complete = True
+        if hist.get("history_page_cap_hit") and not hist.get("history_cut_below"):
+            # the listing stopped before reaching d: a selected version is sure only with an older row read
+            complete = bool(sel["selected"]) and any(c["effective_date"] < sel["selected"]["effective_date"] for c in cands)
+        return {"info": hist, "cands": cands, "sel": sel, "history_complete": complete}
+
+    def _version_facts(cands: list, sel: dict, d: str, today: str) -> dict:
+        """What an as_of answer says about the chosen version: describe(), in_force_period, staged, versions
+        promulgated by ``d`` but not yet in force, and whether the chosen one is not in force today."""
+        c = sel["selected"]
+        out: dict = {"version": describe(c)}
+        nxt = sel.get("next")
+        out["in_force_period"] = {"start": c["effective_date"], "end": day_before(nxt["effective_date"]) if nxt else None,
+                                  "end_inclusive": True, "open_ended": nxt is None}
+        same_mst = sorted(x["effective_date"] for x in cands if x["mst"] == c["mst"])
+        if len(same_mst) > 1:
+            out["staged"] = {"mst_effective_dates": same_mst,
+                             "later_date_of_staged_mst": _is_staged_later_date(c, cands),
+                             "note": "단계 시행 MST입니다. 본문은 이 MST의 시행일 "
+                                     f"{c['effective_date']}(MST+efYd) 본문을 읽었습니다."}
+        pending = [describe(x) for x in cands
+                   if str(x["row"].get("공포일자", "") or "") <= d < x["effective_date"]]
+        if pending:
+            out["promulgated_not_yet_effective"] = pending
+        if c["effective_date"] > today or str(c["row"].get("현행연혁코드", "")) == "시행예정":
+            out["not_yet_effective_today"] = True
+        # law_as_of's rule takes the latest 시행일 <= d; when that is a later date of an older staged MST, a version
+        # announced after it may already have been in force (시설물의 안전 및 유지관리에 관한 특별법 시행령 on 2019-02-01:
+        # MST 178894's 2019-01-01 date, while 전부개정 MST 201253 was in force from 2018-01-18)
+        anc = str(c["row"].get("공포일자", "") or "")
+        # (only for a later date of a staged MST: an ordinary 일부개정 with a delayed 시행일 is not flagged)
+        later = [x for x in cands if x["mst"] != c["mst"] and x["effective_date"] < c["effective_date"]
+                 and str(x["row"].get("공포일자", "") or "") > anc]
+        if later and _is_staged_later_date(c, cands):
+            x = max(later, key=lambda x: (str(x["row"].get("공포일자", "") or ""), x["effective_date"]))
+            out["announced_later_in_force"] = describe(x)
+        return out
+
+    def _version_url(mst: str, ef: str) -> str:
+        return f"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq={mst}&efYd={ef}"
 
     # ==================== TOOL 55: law_as_of ====================
     @server.tool(annotations=TOOL_ANNOTATIONS)
