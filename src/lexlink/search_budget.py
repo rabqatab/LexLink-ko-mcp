@@ -458,9 +458,45 @@ def full_text_note(limit: int, size: int, rec: int, tool: str = "", fallback: bo
             f"{how}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
 
 
+def explicit_law_note(limit: int, size: int, args: dict) -> str:
+    """#127: the note of a law_service/eflaw_service answer over ``limit`` for a call that named jo or
+    offset/max_chars. The content is kept as asked; the note gives the next step."""
+    from .sizing import DEFAULT_PAGE_CHARS, MIN_PAGE_CHARS
+    head = (f"응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(요청한 내용을 그대로 실음). "
+            "클라이언트가 자를 수 있습니다.")
+    if args.get("jo"):
+        if args.get("sections") == "brief":
+            return head + ' 조문만 필요하면 sections를 빼고 jo만 주세요(목차 제외).'
+        return head
+    cur = int(args.get("max_chars") or DEFAULT_PAGE_CHARS)
+    rec = max(MIN_PAGE_CHARS, int(cur * (limit - 3_000) / size) // 1_000 * 1_000)
+    if rec >= cur:
+        return head + f" max_chars가 최소({MIN_PAGE_CHARS:,}자)라 더 줄일 수 없습니다(한 쪽에 조문단위를 하나 이상 담음)."
+    return head + f" max_chars={rec}로 줄여 offset={args.get('offset') or 0}부터 다시 받으세요."
+
+
+def _noted(res: dict, make_note) -> dict:
+    """``res`` with a leading ``size_note`` (after ``statement``) that names the final size, the note included."""
+    def build(size):
+        note = make_note(size)
+        if "statement" in res:
+            return {"statement": res["statement"], "size_note": note,
+                    **{k: v for k, v in res.items() if k != "statement"}}
+        return {"size_note": note, **res}
+    out = build(text_len(res))
+    for _ in range(3):
+        size = text_len(out)
+        out = build(size)
+        if text_len(out) == size:
+            break
+    return out
+
+
 def full_text_sized(tool: str, fn):
     """Service tools with offset/max_chars paging: a whole-text answer over the soft limit keeps
-    everything and gains a ``size_note`` (after ``statement``) naming the paging arguments."""
+    everything and gains a ``size_note`` (after ``statement``) naming the paging arguments.
+    law_service/eflaw_service calls that name jo or offset/max_chars (#127) keep their content too and
+    gain a ``size_note`` when over the limit (explicit_law_note)."""
     sig = inspect.signature(fn)
 
     def finish(res, a, kw):
@@ -468,7 +504,18 @@ def full_text_sized(tool: str, fn):
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        if args.get("offset") is not None or args.get("max_chars") is not None:
+        explicit = args.get("offset") is not None or args.get("max_chars") is not None
+        if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
+            if "size_note" in res:
+                return res
+            try:
+                if text_len(res) <= limit:
+                    return res
+                return _noted(res, lambda size: explicit_law_note(limit, size, args))
+            except Exception:
+                logger.warning("size note skipped for %s", tool, exc_info=True)
+                return res
+        if explicit:
             return res
         # sections="summary" whose 판시사항·판결요지 are empty falls back to the whole text (summary_fallback)
         fallback = args.get("sections") == "summary" and res.get("sections") == "summary_fallback"
@@ -480,20 +527,7 @@ def full_text_sized(tool: str, fn):
             if text_len(res) <= limit:
                 return res
             rec = recommend_max_chars(limit, _chars_per_text_char(res))
-
-            def build(size):
-                note = full_text_note(limit, size, rec, tool, fallback)
-                if "statement" in res:
-                    return {"statement": res["statement"], "size_note": note,
-                            **{k: v for k, v in res.items() if k != "statement"}}
-                return {"size_note": note, **res}
-            out = build(text_len(res))
-            for _ in range(3):  # the note names the final size, the note included
-                size = text_len(out)
-                out = build(size)
-                if text_len(out) == size:
-                    break
-            return out
+            return _noted(res, lambda size: full_text_note(limit, size, rec, tool, fallback))
         except Exception:
             logger.warning("size note skipped for %s", tool, exc_info=True)
             return res

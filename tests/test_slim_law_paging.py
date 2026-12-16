@@ -223,8 +223,9 @@ def golden_outputs(call) -> dict:
     out = {}
 
     def rec(name, res):
-        # `law` is the additive #93 object of article responses; it is not part of main's bytes
-        rest = {k: v for k, v in res.items() if k not in ("statement", "law")}
+        # `law` is the additive #93 object of article responses; it is not part of main's bytes.
+        # `size_note` is additive too (#127: explicit pages over 22K; checked by the #127 tests below)
+        rest = {k: v for k, v in res.items() if k not in ("statement", "law", "size_note")}
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
         out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 
@@ -321,12 +322,66 @@ def test_toc_answers_within_the_limit_are_unchanged(call, monkeypatch, n):
 
 @pytest.mark.parametrize("max_chars", [5000, 20000, 24000])
 def test_explicit_max_chars_is_not_refitted(call, monkeypatch, max_chars):
+    """An explicit max_chars page is never cut; #127: over 22K it only gains a leading size_note."""
+    from lexlink.search_budget import text_len
     StubClient.payload["law"] = toc_law(1300)
     on = call("law_service", mst="1", sections="brief", max_chars=max_chars)
     get_cache().invalidate()
     monkeypatch.setenv("LEXLINK_SEARCH_MAX_CHARS", "off")
     off = call("law_service", mst="1", sections="brief", max_chars=max_chars)
-    assert on == off and "size_note" not in on
+    assert {k: v for k, v in on.items() if k != "size_note"} == off
+    if text_len(off) <= 22_000:
+        assert json.dumps(on, ensure_ascii=False) == json.dumps(off, ensure_ascii=False)
+    else:
+        assert list(on)[:2] == ["statement", "size_note"] and f"{text_len(on):,}자" in on["size_note"]
+        rec = int(on["size_note"].split("max_chars=")[1].split("로")[0])
+        assert rec < max_chars and "offset=0부터" in on["size_note"]
+
+
+# ---------------------------------------------------------------- #127: explicit pages and jo over 22K
+
+@pytest.mark.parametrize("tool", ["law_service", "eflaw_service"])
+def test_explicit_page_over_the_limit_names_a_smaller_max_chars(call, tool):
+    """sections="full" + offset/max_chars: content as asked, a size_note naming a smaller max_chars that fits."""
+    from lexlink.search_budget import text_len
+    extra = {"ef_yd": "20200101"} if tool == "eflaw_service" else {}
+    StubClient.payload["law"] = StubClient.payload["eflaw"] = big_law(per=3000)
+    pages = {}
+    for mc in (1000, 5000, 8000, 20000, 24000):
+        get_cache().invalidate()
+        pages[mc] = call(tool, mst="1", sections="full", offset=2, max_chars=mc, **extra)
+    for mc, page in pages.items():
+        if "size_note" not in page:
+            assert text_len(page) <= 22_000
+            continue
+        assert text_len(page) > 22_000 and f"{text_len(page):,}자" in page["size_note"]
+        assert "그대로 실음" in page["size_note"] and "offset=2부터" in page["size_note"]
+        rec = int(page["size_note"].split("max_chars=")[1].split("로")[0])
+        assert rec < mc
+        get_cache().invalidate()
+        smaller = call(tool, mst="1", sections="full", offset=2, max_chars=rec, **extra)
+        assert text_len(smaller) <= 22_000 and "size_note" not in smaller
+    assert any("size_note" in p for p in pages.values())
+
+
+def test_jo_with_brief_over_the_limit_points_at_jo_alone(call):
+    from lexlink.search_budget import text_len
+    StubClient.payload["law"] = toc_law(1300)
+    StubClient.payload["jo"] = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성민법"},
+                                                 "조문": {"조문단위": {"조문번호": "3", "조문내용": "제3조 본문"}}}},
+                                        ensure_ascii=False)
+    out = call("law_service", mst="1", jo="000300", sections="brief")
+    assert text_len(out) > 22_000 and "lexlink_toc" in out
+    assert "sections를 빼고 jo만" in out["size_note"] and f"{text_len(out):,}자" in out["size_note"]
+    alone = call("law_service", mst="1", jo="000300")
+    assert "size_note" not in alone and text_len(alone) <= 22_000
+
+
+def test_explicit_page_at_the_floor_says_it_cannot_shrink():
+    from lexlink.search_budget import explicit_law_note
+    note = explicit_law_note(22_000, 30_000, {"offset": 5, "max_chars": 1000})
+    assert "max_chars=" not in note and "더 줄일 수 없습니다" in note
+    assert "max_chars=12000로 줄여 offset=0부터" in explicit_law_note(22_000, 30_000, {"offset": 0})
 
 
 def test_limit_off_keeps_the_old_toc_page(call, monkeypatch):
