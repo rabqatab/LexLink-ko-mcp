@@ -28,7 +28,7 @@ ALLOWED_DIFFS = {("initialize", "capabilities", "experimental")}
 # Tools added after the reference ref (append the new names here, e.g. #65's citation_verdicts).
 # They must be exactly the tools the working tree has beyond the reference; everything else
 # is compared in full. initialize.instructions lists them, so that one text may differ.
-EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties"]
+EXPECTED_NEW_TOOLS = ["law_info", "upcoming_changes", "law_hierarchy", "article_penalties", "annex_as_of"]
 ALLOWED_DIFFS = ALLOWED_DIFFS | {("initialize", "instructions")}
 
 # #102: the four article tools gained the optional `include_raw` parameter (and its description line).
@@ -50,6 +50,22 @@ ALLOWED_DIFFS |= {("tools/list", "tools", "article_amendment_diff", "inputSchema
                    "description")}
 # #107: law_constitutional_check describes the new 한정위헌 / 한정합헌 outcomes.
 ALLOWED_DIFFS |= {("tools/list", "tools", "law_constitutional_check", "description")}
+# #132: prec_status names dataset_check's new status dataset_needs_check, grade and statement (2 bytes shorter).
+ALLOWED_DIFFS |= {("tools/list", "tools", "prec_status", "description")}
+# #118: lstrm_rlt_jo_search pages its nested 연계법령 list (new optional offset/limit, description, policy notes).
+# #121: aiSearch says it cannot page and that rows over the size limit become compact (description only).
+ALLOWED_DIFFS |= {("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", "properties", "offset"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "inputSchema", "properties", "limit"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "description"),
+                  ("tools/list", "tools", "lstrm_rlt_jo_search", "_meta", "lexlink/policy", "notes"),
+                  ("tools/list", "tools", "aiSearch", "description")}
+# tools/list size ceiling (room for #124's annex_as_of): the three sibling linkage tools drop the Args line for
+# `ctx`, which is injected by the server and is not in their input schema (description only).
+ALLOWED_DIFFS |= {("tools/list", "tools", t, "description")
+                  for t in ("lstrm_rlt_search", "dlytrm_rlt_search", "jo_rlt_lstrm_search")}
+# #124: article_penalties gained the optional `as_of` parameter (and its description line); annex_as_of is new.
+ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "inputSchema", "properties", "as_of"),
+                  ("tools/list", "tools", "article_penalties", "_meta", "lexlink/policy", "notes")}
 
 
 def _diff(a, b, path=()):

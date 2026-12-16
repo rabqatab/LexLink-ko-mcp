@@ -353,7 +353,9 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
     if result.get("toc_total") is not None and isinstance(result.get("lexlink_toc"), list) and result.get("next_offset") is not None:
         start = int((args or {}).get("offset") or 0)
         end = start + len(result["lexlink_toc"])
-        return (f"목차만(조문 {_n(result['toc_total'])}개 중 {start + 1}~{end}번째, 다음 offset={result['next_offset']}; "
+        from .sizing import toc_next
+        nxt = toc_next(result["next_offset"], (args or {}).get("sections") is None)
+        return (f"목차만(조문 {_n(result['toc_total'])}개 중 {start + 1}~{end}번째, 다음 {nxt}; "
                 f"조문 본문{full_txt} 제외)")
     if result.get("next_offset") is not None:
         return f"{body_name}{full_txt} 중 일부 쪽(다음 offset={result['next_offset']})"
