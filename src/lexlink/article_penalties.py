@@ -573,7 +573,8 @@ CLAUSE_TEXT_MAX = 800
 _ROLE_ORDER = {"direct": 0, "applied_mutatis_mutandis": 1, "descriptor": 2, "exception": 3}
 
 
-def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, arts: list[dict], via: Optional[str] = None) -> dict:
+def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, arts: list[dict], via: Optional[str] = None,
+         target: Optional[tuple] = None) -> dict:
     best_ref = min(refs, key=lambda r: _ROLE_ORDER[r["role"]])
     role = best_ref["role"]
     tiers = parse_penalty_tiers(src)
@@ -609,7 +610,74 @@ def _hit(art: dict, cl: dict, refs: list[dict], kinds: list[dict], src: str, art
         hit["via_paragraph"] = True    # the 항 names the article, the sanction is in this 호
     if not is_fine:
         hit["joint_liability"] = joint_liability(arts, art["number"], art["branch"])
+    if target is not None:      # #139: every 항·호 the clause names, not only the first ("제60조제1항ㆍ제2항ㆍ제4항 및 제5항")
+        labels, scope, ref_text = ref_coverage(via or text, *target)
+        if labels:
+            hit["reference"] = ref_text
+        if scope:
+            hit["article_scope"] = scope
     return hit
+
+
+# "제53조제4항 본문ㆍ제7항": 본문/단서/전단/후단 after a 항·호 does not end the reference list
+_PART_TAIL_RE = re.compile(r"(?<=[항호])(\s*(?:본문|단서|전단|후단))")
+
+
+def ref_coverage(text: Any, article: int, branch: int = 0) -> tuple[list[str], Optional[list[str]], str]:
+    """(labels, scope, text) of the references to 제``article``조[의``branch``] in a penal clause, read with list carry-over
+    (parse_ref_list): ``labels`` every one of them ("제60조제1항", "제60조제2항", …), ``scope`` the ones outside
+    parentheses when each names a 항 or 호 (the clause covers only that part of the article), else None (the whole
+    article, or nothing read); ``text`` the labels joined, each list of the clause compacted on its own
+    ("제60조제1항ㆍ제2항", never a parenthesis merged into the list after it)."""
+    if not isinstance(text, str) or not text:
+        return [], None, ""
+    masked = _PART_TAIL_RE.sub(lambda m: " " * len(m.group(1)), _prep(text))
+    refs = [r for r in parse_ref_list(masked) if _covers_article(r, article, branch)]
+    direct = [r for r in refs if _role(masked, r["start"]) == "direct"]
+    scope = list(dict.fromkeys(_ref_label(r) for r in direct)) if direct and all(r["항"] or r["호"] for r in direct) else None
+    groups: dict = {}
+    for r in refs:
+        groups.setdefault((r["group"], _role(masked, r["start"])), []).append(_ref_label(r))
+    text_ = ", ".join(dict.fromkeys(scope_text(list(dict.fromkeys(g))) for g in groups.values()))
+    return list(dict.fromkeys(_ref_label(r) for r in refs)), scope, text_
+
+
+def scope_text(labels: list[str]) -> str:
+    """"제60조제1항ㆍ제2항ㆍ제4항ㆍ제5항", "제10조제1항제2호ㆍ제3호" for consecutive labels of one article (of one 항);
+    other articles after ", "."""
+    out: list[str] = []
+    prev = prev2 = None
+    for lab in labels:
+        m = re.match(r"(제\d+조(?:의\d+)?)(제\d+항(?:의\d+)?)?(?=제\d+호)?", lab)
+        head = m.group(1) if m else None
+        head2 = m.group(0) if m and m.group(2) and re.fullmatch(re.escape(m.group(0)) + r"제\d+호(?:의\d+)?(?:부터 제\d+호(?:의\d+)?까지)?", lab) else None
+        if out and head2 and head2 == prev2:
+            out[-1] += "ㆍ" + lab[len(head2):]
+        elif out and head and head == prev and lab != head and out[-1] != head:
+            out[-1] += "ㆍ" + lab[len(head):]
+        else:
+            out.append(lab)
+        prev, prev2 = head, head2
+    return ", ".join(out)
+
+
+def _labels_cover(labels: list[str], para: tuple) -> bool:
+    for lab in labels:
+        for r in parse_ref_list(lab):
+            if r["항"] is None or r["항"][0] <= para <= r["항"][1]:
+                return True
+    return False
+
+
+def covers_paragraph(hit: dict, para: tuple) -> bool:
+    """Does a penalty hit name 항 ``para`` = (number, 가지) of the article directly (outside parentheses)? A hit without
+    article_scope covers it all."""
+    return not hit.get("article_scope") or _labels_cover(hit["article_scope"], para)
+
+
+def mentions_paragraph(hit: dict, para: tuple) -> bool:
+    """Does a penalty hit name 항 ``para`` anywhere, a parenthesis (준용 등) included (its ``reference``)?"""
+    return _labels_cover([hit.get("reference") or ""], para)
 
 
 def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
@@ -634,7 +702,7 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
                 key = (cl["paragraph"], cl["item"])
                 if key not in seen:
                     seen.add(key)
-                    penalties.append(_hit(art, cl, refs, kinds, src, arts))
+                    penalties.append(_hit(art, cl, refs, kinds, src, arts, target=(article, branch)))
             elif not cl.get("is_item"):
                 for it in art["units"]:
                     if it.get("is_item") and it["paragraph"] == cl["paragraph"] and it.get("header") == cl["text"]:
@@ -642,7 +710,7 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
                         key = (it["paragraph"], it["item"])
                         if ik and key not in seen:
                             seen.add(key)
-                            penalties.append(_hit(art, it, refs, ik, it["text"], arts, via=cl["text"]))
+                            penalties.append(_hit(art, it, refs, ik, it["text"], arts, via=cl["text"], target=(article, branch)))
     chapter_found = any(a["scope"] == "chapter" for a in arts)
     if not chapter_found:
         warnings.append("제목에 '벌칙'이 든 장·절을 찾지 못해 제목에 벌칙·과태료 등이 든 조문만 살폈습니다.")
@@ -664,7 +732,52 @@ def find_penalties(data: dict, article: int, branch: int = 0) -> dict:
                                              next((a for a in all_arts if (a["number"], a["branch"]) == (article, branch)), None))
     return {"penalties": penalties, "prosecution_conditions": conditions, "scanned": [a["label"] for a in arts],
             "chapter_found": chapter_found, "warnings": warnings,
-            "own_penal": [_hit_label(h) for h in own if not h["is_fine"]]}
+            "own_penal": [_hit_label(h) for h in own if not h["is_fine"]],
+            **paragraph_coverage(all_arts, arts, penalties, article, branch)}
+
+
+def paragraph_coverage(all_arts: list[dict], arts: list[dict], penalties: list[dict], article: int, branch: int) -> dict:
+    """#139: {paragraphs, uncovered_paragraphs, mentions, scanned_span}. ``paragraphs`` the numbered 항 of the article
+    (삭제 left out); ``mentions`` the clauses of the 벌칙 provisions that name the article but are no penalty hit (a
+    sanction the parser does not read, "제1항과 같은 형", 과태료의 부과ㆍ징수, 공무원 의제, 가중 ...): {clause,
+    article_title, reference, labels}; ``uncovered_paragraphs`` the 항 that no clause of the 벌칙 provisions names at all,
+    only when every direct hit names some 항·호 of it (article_scope) and some are left; ``scanned_span`` "제107조~제116조"
+    (the 벌칙 chapter) plus the titled articles."""
+    q = next((a for a in all_arts if (a["number"], a["branch"]) == (article, branch)), None)
+    paras = list(dict.fromkeys(u["paragraph"] for u in (q or {}).get("units", [])
+                               if u["paragraph"] and not u.get("is_item")))
+    hit_keys = {(h["article"], h["paragraph"], h["item"]) for h in penalties}
+    via = {(h["article"], h["paragraph"]) for h in penalties if h.get("via_paragraph")}
+    mentions, named = [], []
+    for a in arts:
+        if "양벌" in a["title"] or (a["number"], a["branch"]) == (article, branch):
+            continue
+        for u in a["units"]:
+            labels = ref_coverage(u["text"], article, branch)[0]
+            if not labels:
+                continue
+            named.append(labels)
+            key = (a["label"], u["paragraph"], u["item"])
+            if key in hit_keys or (u["item"] is None and (a["label"], u["paragraph"]) in via):
+                continue
+            mentions.append({"clause": a["label"] + (u["paragraph"] or "") + (u["item"] or ""), "article_title": a["title"],
+                             "reference": scope_text(labels), "labels": labels})
+    direct = [h for h in penalties if h["reference_role"] == "direct"]
+    unc = []
+    if paras and direct and all(h.get("article_scope") for h in direct):
+        # a 항 named anywhere in the 벌칙 provisions (a "(제33조제2항에서 준용하는 경우를 포함한다)", a 과태료 clause under a
+        # 부과ㆍ징수 title, "…제74조제1항을 위반하여 … 제1항과 같은 형에 처한다") is not listed
+        unc = [p for p in paras if _num(p, "항") and not any(covers_paragraph(h, _num(p, "항")) for h in direct)
+               and not any(mentions_paragraph(h, _num(p, "항")) for h in penalties)
+               and not any(_labels_cover(lb, _num(p, "항")) for lb in named)]
+    ch = [a["label"] for a in arts if a["scope"] == "chapter"]
+    span = ([ch[0] if len(ch) == 1 else f"{ch[0]}~{ch[-1]}"] if ch else []) + [a["label"] for a in arts if a["scope"] != "chapter"]
+    return {"paragraphs": paras, "uncovered_paragraphs": unc, "mentions": mentions, "scanned_span": ", ".join(span)}
+
+
+def mention_covers(m: dict, para: Optional[tuple]) -> bool:
+    """Does a non-hit mention (paragraph_coverage) name 항 ``para`` (any 항 when None)?"""
+    return para is None or _labels_cover(m["labels"], para)
 
 
 # ---------------------------------------------------------------------------
