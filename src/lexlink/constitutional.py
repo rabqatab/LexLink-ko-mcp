@@ -799,11 +799,14 @@ _HOLDING_POSITIVE_RE = re.compile(
 _HOLDING_COMPARE_RE = re.compile(r"[^,.]{0,12}?(?:와|과|에)\s*(?:비교하여|비교할\s*때|비하여|달리|견주어)")
 _HOLDING_ADVERSE_RE = re.compile(
     r"헌법에\s*위반된다(?!고)|헌법에\s*(?:위반|위배)된다고\s*할\s*것이(?:다|므로)|헌법에\s*위반됨|헌법에\s*위배된다(?!고)|헌법에\s*위배됨|헌법에\s*합치(?:되|하)지\s*아니"
-    r"|헌법불합치|한정위헌|위헌(?:이다|임을|이므로|으로\s*(?:결정|선언))|위헌[^.。]{0,20}결정|효력을\s*상실"
-    r"|침해한다(?!고)|침해하므로|침해하여\s*(?:헌법|위헌)")
-# where the majority part of 결정요지 ends: an individual opinion ("재판관 갑, 을의 반대의견", "[반대의견]"), not
-# "재판관 전원의 일치된 의견으로" (the majority itself)
-_OPINION_START_RE = re.compile(r"재판관\s(?![^.]{0,10}전원)[^.]{0,80}?의\s*[가-힣\s‘’']{0,30}?의견|[\[【(]?\s*(?:반대|별개|보충)의견")
+    r"|헌법불합치|한정위헌|위헌(?:이다|임을|이므로|으로\s*(?:결정|선언))|위헌\s*결정을\s*(?:한다|선고한다)|효력을\s*상실"
+    r"|침해한다(?![고는거며면])|침해하므로|침해하여\s*(?:헌법|위헌)(?![^.]{0,20}(?:볼\s*수\s*없|아니))")
+# where the majority part of 결정요지 ends: the heading of a dissent, concurrence or minority opinion ("재판관 갑, 을의
+# 반대의견", "[보충의견]"; a "위헌의견" heading after the holding is a dissent too, 2016헌바361). "재판관 전원의 일치된
+# 의견으로", "재판관 N인의 합헌의견" and "법정의견" are not cut (2021헌바329)
+_OPINION_START_RE = re.compile(
+    r"재판관\s(?![^.]{0,10}전원)[^.]{0,80}?의\s*[가-힣\s‘’']{0,30}?(?:반대|별개|보충|소수|위헌)\s*의견"
+    r"|[\[【(]\s*(?:반대|별개|보충|소수)\s*의견|(?<![가-힣])(?:반대|별개|보충|소수)의견(?![이은을는과와의에도가로])")
 
 
 def classify_holding(fields: dict, article: int, branch: int, law_name: str, case_number: Any) -> tuple[str, Optional[dict]]:
@@ -835,7 +838,10 @@ def classify_holding(fields: dict, article: int, branch: int, law_name: str, cas
             return "none", None     # polarity of (소극) flipped or unclear: never 합헌 (review follow-up)
         q_refs = [r for r in _ANY_ARTICLE_RE.finditer(held, last, m.start())
                   if (int(r.group(1)), int(r.group(2) or 0)) == me] if named else []
-        own = [r for r in q_refs if not _HOLDING_COMPARE_RE.match(held, r.end())]
+        # a comparison mention only when another article is the subject of the question (named before it):
+        # "형법 제311조가 갑법 제5조와 비교하여 …" still asks about 제311조
+        first = _ANY_ARTICLE_RE.search(held, last, m.start())
+        own = [r for r in q_refs if not (_HOLDING_COMPARE_RE.match(held, r.end()) and first and first.start() < r.start())]
         compared += len(q_refs) - len(own)
         if own and not _HOLDING_MERITS_RE.search(question):
             return "none", None     # e.g. "…제311조에 대한 심판청구가 적법한지 여부(소극)": possibly 각하
@@ -1072,9 +1078,15 @@ def check_article(*, law_name: str, article: int, branch: int, search: SearchFn,
         u["case_number"] for u in unscannable if u.get("low_weight")]
 
     def tier_key(r: dict, t: int) -> str:
-        return ("article_in_title" if t == 1 else "law_in_title" if t == 2
-                else "no_review_title" if id(r) in low else "other_review_title")
-    by_tier = {k: 0 for k in ("article_in_title", "law_in_title", "other_review_title", "no_review_title")}
+        if t != 3:
+            return "article_in_title" if t == 1 else "law_in_title"
+        if id(r) in low:
+            return "no_review_title"
+        if _other_title_rank(r.get("사건명", ""), article, branch) == 3:
+            return "no_review_title_etc"      # no statute-review mark, but the 사건명 ends in "등": counted
+        return "other_review_title"
+    by_tier = {k: 0 for k in ("article_in_title", "law_in_title", "other_review_title", "no_review_title",
+                              "no_review_title_etc")}
     for r, t in rest:
         by_tier[tier_key(r, t)] += 1
     # every unread candidate is a row titled for another law (or no law): the app may show this apart (#110 review)
@@ -1152,7 +1164,8 @@ def read_summary(out: dict) -> str:
     if other:
         hit = sum(1 for d in recs if d["outcome"] == "other_provision"
                   and set(str(d.get("decided_provision_outcome") or "").split("/")) & set(ADVERSE))
-        text += (f" 다른 조항 결정 {other}건(그중 다른 조항 위헌·헌법불합치·한정위헌 {hit}건)은 주문이 다른 조항(이 조문을 "
+        text += (f" 다른 조항 결정 {other}건" + (f"(그중 다른 조항 위헌·헌법불합치·한정위헌 {hit}건)" if hit else "")
+                 + "은 주문이 다른 조항(이 조문을 "
                  "'중 … 부분'으로 언급)을 판단한 것이며 이 조문 자체에 대한 결정이 아닙니다(decided_provision).")
     held = sum(1 for d in recs if d.get("outcome_source") == "판시사항")
     if held:
@@ -1161,7 +1174,9 @@ def read_summary(out: dict) -> str:
 
 
 _TITLE_TIERS = (("article_in_title", "사건명에 이 조문"), ("law_in_title", "사건명에 이 법률만"),
-                ("other_review_title", "사건명에 다른 법령의 위헌심사"), ("no_review_title", "사건명에 위헌심사 표시 없음"))
+                ("other_review_title", "사건명에 다른 법령의 위헌심사"),
+                ("no_review_title_etc", "사건명에 위헌심사 표시 없이 '등'으로 끝남"),
+                ("no_review_title", "사건명에 위헌심사 표시 없음"))
 
 
 def scope_summary(scope: dict) -> str:

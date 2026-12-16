@@ -300,7 +300,7 @@ def test_budget_unread_candidates_make_it_incomplete(check):
     assert out["decision_status"] in ("adverse_decision_found", "incomplete_search")
     assert any(c.startswith("읽지 않은 후보 6건은 searched_scope.not_scanned에 있습니다") for c in out["caveats"])
     assert sc["not_scanned_by_title"] == {"article_in_title": 4, "law_in_title": 0, "other_review_title": 2,
-                                          "no_review_title": 0}
+                                          "no_review_title": 0, "no_review_title_etc": 0}
     LISTS["형법 제999조"] = [row(n) for n in ("2015헌바67", "2014헌마276")]
     ORDERS_TITLE = {"형법 제999조": "형법 제999조 위헌소원"}
     try:
@@ -1609,11 +1609,12 @@ def test_low_weight_candidates_never_make_it_incomplete_on_their_own():
     sc = out["searched_scope"]
     assert out["decision_status"] == "incomplete_search" and sc["incomplete_only_other_titles"] is True
     assert sc["not_scanned_by_title"] == {"article_in_title": 0, "law_in_title": 0, "other_review_title": 1,
-                                          "no_review_title": 1}
+                                          "no_review_title": 1, "no_review_title_etc": 0}
     # a 사건명 ending in "등" may hide a statute review (2016헌마33 "…취소 등"): it counts
     etc = dict(low2, 사건명="기소유예처분취소 등")
     out = run([t1, etc], 1, {"1": body1})
     assert out["decision_status"] == "incomplete_search" and out["searched_scope"]["low_weight_unread"] == []
+    assert out["searched_scope"]["not_scanned_by_title"]["no_review_title_etc"] == 1
     # an adverse low-weight row that is read is never hidden
     adverse = {"사건번호": "2099헌마2", "사건명": "기소유예처분취소",
                "전문": "【주　　문】1. 갑법 제7조는 헌법에 위반된다. 2. 기소유예처분을 취소한다.【이　　유】"}
@@ -1699,3 +1700,29 @@ def test_decided_provision_drops_the_claimant_lead():
 def test_statement_counts_other_provision_adverse(check):
     out = check(law_name=GACHUK, article=50)
     assert "다른 조항 결정 1건(그중 다른 조항 위헌·헌법불합치·한정위헌 1건)" in out["statement"]
+
+
+# ---- #138 second review ----
+
+@pytest.mark.parametrize("held,gist,how", [
+    # "침해한다거나 / 침해한다는 / 침해한다고" is a claim, not a holding (2003헌마601 결정요지)
+    (HELD_2017HB456, "청구인은 형법 제311조가 표현의 자유를 침해한다거나 평등권을 침해한다고 주장한다. 그러나 이유 없다.", "ok"),
+    (HELD_2017HB456, "형법 제311조가 표현의 자유를 침해한다는 주장은 이유 없다.", "ok"),
+    (HELD_2017HB456, "선례는 위헌이라는 취지의 결정이 아니다.", "ok"),
+    # comparison only when another article is the subject
+    ("형법 제311조가 갑법 제5조와 비교하여 평등원칙에 위반되는지 여부(소극)", "", "ok"),
+    # the majority part is not cut at "재판관 N인의 합헌의견" / "법정의견"
+    (HELD_2017HB456, "재판관 4인의 합헌의견 형법 제311조는 헌법에 위반된다.", "adverse"),
+    (HELD_2017HB456, "법정의견 형법 제311조는 헌법에 위배된다.", "adverse"),
+    (HELD_2017HB456, "형법 제311조는 위헌이 아니다. 재판관 갑의 보충의견 형법 제311조는 헌법에 위반된다.", "ok"),
+])
+def test_holding_second_review(held, gist, how):
+    got, _ = cn.classify_holding({"판시사항": held, "결정요지": gist}, 311, 0, "형법", "2017헌바456")
+    assert got == how
+
+
+def test_statement_other_provision_without_adverse_has_no_count():
+    out = {"decisions": [{"outcome": "other_provision", "needs_review": False, "decided_provision_outcome": "합헌"}],
+           "adverse_decisions": []}
+    text = cn.read_summary(out)
+    assert "다른 조항 결정 1건은" in text and "그중" not in text
