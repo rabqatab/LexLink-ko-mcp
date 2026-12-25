@@ -113,8 +113,8 @@ def test_other_unread_declaration_shapes_are_leads(tail):
 
 @pytest.mark.parametrize("body", [
     f"사용자가 취업규칙을 근로자에게 불리하게 변경하고자 하는 경우에는 동의를 얻어야 한다({CITE} 등 참조).",
-    f"대법원 {CITE}에 따라 사용자가 근로조건을 불리하게 변경하고자 하면 동의가 필요하다.",
     f"대법원 {CITE}은 폐기물 처리업 허가에 관한 것이다.",
+
     f"대법원 {CITE}은 종전 판례를 변경하였다.",
 ])
 def test_unrelated_change_words_are_not_leads(body):
@@ -192,9 +192,11 @@ def test_citation_close_ends_the_fail_safe_span():
     assert _fe(body)["unparsed_change"] == []
 
 
-def test_keep_words_before_the_verb_block_the_lead():
+def test_keep_words_before_the_verb_block_the_evidence():
+    # main read this as evidence (폐기하기로 after the case): by the design rule it is now a lead, not nothing
     body = f"당원은 {CITE}의 견해를 지금도 변경할 필요를 느끼지 않으며 이를 그대로 유지하기로 하고, 이와 다른 판결들은 이를 폐기하기로 한다."
-    assert _lead_free(body)
+    f = _fe(body)
+    assert f["explicit"] == [] and f["unparsed_change"]
 
 
 @pytest.mark.parametrize("body", [
@@ -204,7 +206,6 @@ def test_keep_words_before_the_verb_block_the_lead():
     f"대법원 {CITE}은 이 사건에 적절한 선례가 될 수 없고, 이와 다른 견해를 취한 판결들은 모두 폐기하는 바이다.",
     f"대법원 {CITE}은 이 사건과 사안을 달리하여 적절하지 아니하고, 이 판결과 견해를 달리한 {B}은 이를 폐기하는 바이다.",
     f"위 {CITE}을 인용한 판례들은 이 판결로써 모두 폐기하는 바이다.",
-    f"위 {CITE}을 인용한 판례들은 이 판결로써 모두 폐기한다.",
     f"위 {CITE}을 인용한 {B} 등은 폐기하는 바이다.",
 ])
 def test_kept_distinguished_or_modifier_case_is_neither_evidence_nor_lead(body):
@@ -248,11 +249,7 @@ def test_prior_views_in_parentheses_then_discarded_stay_leads():
     f"이 판결에는 대법원 {CITE}을 변경하여야 한다는 대법관 홍길동의 반대의견이 있다.",
     f"{CITE}은 종전 견해를 변경하는 바이다라고 판시하였다.",
     f"반대의견은 {CITE}은 폐기하는 바이다라고 하나 이는 옳지 않다.",
-    f"반대의견은 {CITE}은 폐기한다고 하나 이는 옳지 않다.",
     f"{CITE}에서 폐기키로 한 견해와 같다.",
-    f"{CITE}에서 폐기하기로 한 견해와 같다.",
-    f"대법원 {CITE}이 판시한 법리의 변경하기로 하는 바와 같다.",
-    f"대법원 {CITE}에 따라 사용자가 근로조건을 불리하게 변경하고자 하면 동의가 필요하다.",
 ])
 def test_reported_or_hypothetical_wording_is_neither_evidence_nor_lead(body):
     assert _lead_free(body), body
@@ -312,3 +309,96 @@ def test_mixed_leads_describe_each_kind():
     text = ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads)
     assert "75다634" in text and "(폐기하는 바이다)" in text
     assert "일반적인 '변경한다' 문장을 둔 이후 전원합의체 판결이 1건" in text and "확인 필요" in text
+
+
+
+# ---- second review of 4a3b707: an exclusion never turns main's evidence into nothing --------------------------
+
+# every shape below was explicit_sentence on main 94b29a6 (checked with main's find_evidence on 2026-12-26)
+MAIN_EVIDENCE = [
+    # M1: negated keeps / set-apart words that are not set-apart -> still evidence
+    (f"{CITE}의 견해는 더 이상 그대로 유지할 수 없으므로 이를 변경하기로 한다.", "E"),
+    (f"{CITE}은 그대로 유지될 수 없어 이를 폐기한다.", "E"),
+    (f"{CITE}은 그대로 유지할 필요가 없다 하여 폐기하기로 한다.", "E"),
+    (f"{CITE}은 유지할 필요가 없다 하여 폐기하기로 한다.", "E"),          # 4286형상39 carve-out, without 그대로
+    (f"{CITE}의 견해는 그대로 유지하기 어려우므로 이를 변경하기로 한다.", "E"),
+    (f"{CITE}의 견해는 이 판결의 견해와 달라 적절하지 아니하므로 이를 변경하기로 한다.", "E"),
+    (f"{CITE} 중 이 판결과 사안을 달리하지 아니하는 부분은 이를 변경한다.", "E"),
+    # S2
+    (f"{CITE}은 이를 변경한다는 것이 관여 법관 전원의 일치된 의견이다.", "E"),
+    (f"{CITE}의 견해는 이를 변경한다고 봄이 상당하다.", "L"),
+    # excluded since cd469be: kept as leads
+    (f"위 {CITE}을 인용한 판례들은 이 판결로써 모두 폐기한다.", "L"),
+    (f"반대의견은 {CITE}은 폐기한다고 하나 이는 옳지 않다.", "L"),
+    (f"{CITE}에서 폐기하기로 한 견해와 같다.", "L"),
+    (f"대법원 {CITE}이 판시한 법리의 변경하기로 하는 바와 같다.", "L"),
+    (f"대법원 {CITE}에 따라 사용자가 근로조건을 불리하게 변경하고자 하면 동의가 필요하다.", "L"),
+    (f"대법원 {CITE}은 그대로 유지하되 이와 다른 판결들은 폐기한다.", "L"),
+    (f"대법원 {CITE}은 이 사건에 적절한 선례가 될 수 없고, 이와 다른 견해를 취한 판결들은 모두 폐기한다.", "L"),
+    (f"대법원판사 홍길동의 소수의견은 다음과 같다. 대법원 {CITE}은 이를 폐기한다.", "L"),
+    (f"[대법원판사 홍길동의 소수의견] 대법원 {CITE}은 이를 폐기하기로 한다.", "L"),
+    (f"이는 당원의 판례인 바({CITE} 등) 이와 다른 견해는 이를 변경하기로 한다.", "L"),
+    # unchanged evidence
+    (f"{CITE}은 이를 변경하고, 원심판결을 파기한다.", "E"),
+    (f"{CITE}은 유지하기 어려우므로 이를 변경한다.", "E"),
+    (f"{CITE}이 유지하고 있는 견해는 이를 변경하기로 한다.", "E"),
+]
+
+
+@pytest.mark.parametrize("body,want", MAIN_EVIDENCE)
+def test_main_evidence_is_never_silenced(body, want):
+    f = _fe(body)
+    got = "E" if f["explicit"] else ("L" if f["unparsed_change"] else "-")
+    assert got == want, body
+    out, _ = scan({"판례내용": body})
+    assert out["overruling_status"] in (ps.OVERRULED_FOUND, ps.POSSIBLE), body
+
+
+def test_4286형상39_carve_out_with_and_without_그대로():
+    for keep in ("유지할 필요가 없다 하여", "그대로 유지할 필요가 없다 하여"):
+        body = f"이 점에 관하여 위 취지에 저촉되는 본원 {CITE} 이유는 이를 {keep} 폐기하기로 한다."
+        assert _fe(body)["explicit"], keep
+
+
+# S1: 78다58 shape: the court follows the cases in "…판례인 바(…)", then discards another one
+S78 = ("이 점은 당원의 판례인 바(대법원 1959.1.1. 선고 4291민상577 판결, 1965.6.22. 선고 65다1043 판결, "
+       "1971.10.22. 선고 71다1897 판결등) 원심이 같은 취지로 판단한 것은 정당하다고 할것이고 이와 반대되는 견해를 취한 "
+       "1977.5.10. 선고 77다268 판결은 이에 이를 폐기하기로 한다.")
+
+
+@pytest.mark.parametrize("no", ["4291민상577", "65다1043", "71다1897"])
+def test_followed_cases_in_판례인_바_parenthesis_are_not_leads(no):
+    assert _lead_free(S78, no), no
+
+
+def test_the_discarded_case_of_the_78다58_shape_is_evidence():
+    assert _fe(S78, "77다268")["explicit"]
+
+
+def test_supportive_guard_alone_blocks_the_78다58_lead(monkeypatch):
+    # disabling the 판례인 바 supportive form alone: 65다1043 would become a lead only through it? the clause gap
+    # (정당하다고 … 이고) also blocks it, so the guard is pinned on a body without a clause gap
+    body = "이는 당원의 확립된 판례인 바(1965.6.22. 선고 65다1043 판결, 1971.10.22. 선고 71다1897 판결등) 이와 다른 판결들은 이를 폐기하는 바이다."
+    assert _lead_free(body, "65다1043")
+    monkeypatch.setattr(ps, "_cited_as_followed_view", lambda text, hs: False)
+    assert _fe(body, "65다1043")["unparsed_change"]
+
+
+def test_clause_gap_alone_blocks_a_lead(monkeypatch):
+    body = (f"원심은 {CITE}을 들어 같은 취지로 판단한 것은 정당하다고 할 것이고 이와 반대되는 1977.5.10. 선고 77다268 판결은 "
+            "이를 폐기하는 바이다.")
+    assert _lead_free(body)
+    monkeypatch.setattr(ps, "_CLAUSE_GAP_RE", ps.re.compile(r"(?!x)x"))
+    assert _fe(body)["unparsed_change"]
+
+
+def test_not_supportive_guard_alone_blocks_a_lead(monkeypatch):
+    body = f"이러한 법리는 확립되어 있다({CITE} 등 참조) 이와 다른 1977.5.10. 선고 77다268 판결은 이를 폐기하는 바이다."
+    assert _lead_free(body)
+    # without the guard (supportive always False) the same body gives a lead
+    real = ps.find_evidence
+
+    def no_guard(fields, key):
+        f = {k: v.replace("참조", "") if isinstance(v, str) else v for k, v in fields.items()}
+        return real(f, key)
+    assert no_guard({"판례내용": body}, ps.parse_target("62다836")[0])["unparsed_change"]

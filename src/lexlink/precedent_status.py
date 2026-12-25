@@ -200,6 +200,7 @@ _SENT_END_RE = re.compile(r"다\.(?=\s|$)")
 _BAIDA_END = r"(?=\s*[.。]|\s*$)"
 _BAIDA = (rf"하는\s*바(?:이다|입니다)?{_BAIDA_END}|하는\s*바(?:이다|입니다)(?=\s*[,，])|키로\s*한다")
 _CHANGE_RE = re.compile(rf"(?:변경|폐기)\s*(?:하기로|한다|하고(?!자)|하고자\s*한다|하며|{_BAIDA})")
+_CHANGE_MAIN_RE = re.compile(r"(?:변경|폐기)\s*(?:하기로|한다|하고|하며)")      # main 94b29a6's wording
 # softer wording ("변경함이 상당하다", "변경하는 것이 타당하다", "폐기된다"): zero occurrences in those 180
 # decisions, so its precision is unmeasured; a sentence naming the case with it is a lead, not evidence
 _SOFT_CHANGE_RE = re.compile(
@@ -244,10 +245,17 @@ def describes_prior_view(text: str, s: int, he: int, e: int) -> bool:
     return bool(_REJECT_NEXT_RE.search(text[he:nxt.end() if nxt else len(text)]))
 
 
-def opinion_role(text: str, pos: int) -> str:
+# the headings main recognised (no 대법원판사 / 소수의견): only used to keep main's evidence as a lead (#151 review)
+_OPINION_HEAD_MAIN_RE = re.compile(
+    r"[\[【]\s*(?P<b>[^\]】]{0,60}?(?:다수|반대|별개|보충)\s*의견[^\]】]{0,30}?)\s*[\]】]"
+    r"|(?P<n>(?:다수\s*의견에\s*대한\s*)?대법관\s*[가-힣]{2,4}(?:\s*(?:[,，ㆍ·]|와|과|및)\s*[가-힣]{2,4})*의\s*(?:반대|별개|보충)\s*의견)"
+    r"|(?P<s>다수\s*의견에\s*대한\s*보충\s*의견)")
+
+
+def opinion_role(text: str, pos: int, heads: "re.Pattern" = None) -> str:
     """'majority' or 'minority' for the text at ``pos`` (default majority when no heading precedes)."""
     role = "majority"
-    for m in _OPINION_HEAD_RE.finditer(text, 0, pos):
+    for m in (heads or _OPINION_HEAD_RE).finditer(text, 0, pos):
         b = m.group("b")
         if b is not None:
             role = "majority" if ("다수" in b and not re.search(r"반대|별개|보충|소수", b)) else "minority"
@@ -269,7 +277,8 @@ _LIST_FILLER_RE = re.compile(
 
 _BY_THIS_DECISION_RE = re.compile(r"(?:본|이)\s*판결\s*로[서써]")
 # the case is set apart, not changed: "A 판결은 이 사건에 적절한 선례가 될 수 없고, …" (85도1367 on 68도754)
-_DISTINGUISH_RE = re.compile(r"적절한\s*선례가\s*될\s*수\s*없|사안을\s*달리|사안이\s*달라|적절하지\s*아니")
+_DISTINGUISH_RE = re.compile(r"적절한\s*선례가\s*될\s*수\s*없|사안을\s*달리(?!\s*하지\s*아니)|사안이\s*달라"
+                             r"|적절하지\s*아니하고")
 
 
 def change_ties_to_case(text: str, hs: int, he: int, change_start: int) -> bool:
@@ -313,12 +322,15 @@ _BROAD_CHANGE_RE = re.compile(
     r"|한다|합니다|하며|함(?!으로써|에|이\s*없)|하여야|되어야|하여\s*(?:변경|폐기))")
 _PREC_OBJECT_RE = re.compile(r"판결|판례|견해|의견|결정|입장|법리|판시|선례|이를|이것을")
 # the case is kept, or the court says it need not be changed, between the case and the verb
-_KEEP_GAP_RE = re.compile(r"유지하기로|유지하되|유지하고(?!\s*있)|유지한다|그대로\s*유지|(?:변경|폐기)할\s*필요를\s*느끼지\s*않|"
+_NOT_KEPT = r"(?!\s*(?:할|될)\s*수\s*없|\s*하기\s*어려|\s*되기\s*어려|\s*할\s*필요가?\s*없|\s*될\s*필요가?\s*없)"
+_KEEP_GAP_RE = re.compile(r"유지하기로|유지하되|유지하고(?!\s*있)|유지한다|그대로\s*유지" + _NOT_KEPT
+                          + r"|(?:변경|폐기)할\s*필요를\s*느끼지\s*않|"
                           + _DISTINGUISH_RE.pattern)
 # a clause ends or a modifier starts between this case and the next case number before the verb, so the verb belongs
 # to the later case ("A 판결은 … 적절한 선례가 될 수 없고, B 판결은 폐기한다"); list filler ("판결 및", "판결을 비롯하여,")
 # does not end a clause
-_CLAUSE_GAP_RE = re.compile(r"(?:하|되|있|없|않|아니하)고\s*[,，]?\s|[가-힣]며\s*[,，]|하되|으나|수\s*없고|이므로|하므로"
+_CLAUSE_GAP_RE = re.compile(r"(?:하|되|있|없|않|아니하|이)고\s*[,，]?\s|[가-힣]며\s*[,，]|하되|으나|수\s*없고|이므로|하므로"
+                            r"|정당하다고"
                             r"|(?:인용|원용)한|한\s*바\s*있는|들고\s*있는")
 # the case only qualifies the subject: "위 A 판결을 인용한 판례들은 모두 폐기한다" (the citing decisions are changed)
 _MODIFIER_AFTER_RE = re.compile(r"\s*호?\s*(?:판결|결정)?\s*(?:을|를|에서)?\s*(?:인용|원용)(?:한|하는|하여)")
@@ -327,6 +339,23 @@ _MODIFIER_AFTER_RE = re.compile(r"\s*호?\s*(?:판결|결정)?\s*(?:을|를|에�
 _REPORTED_AFTER_RE = re.compile(
     r"\s*(?:한다|이다|이)?\s*(?:라고|라는|다고|다는)|\s*한다\s*(?:고|는)|(?:고|는)\s|이라|\s*할\s*(?:것인지|지\s)"
     r"|\s*한\s+(?!다)|\s*하는\s*바와")
+_UNANIMOUS_RE = re.compile(r"\s*(?:한다)?는\s*것이\s*[^.]{0,40}?일치된\s*의견")
+# a citation that the court follows: "…당원의 판례인 바(… 판결등) 원심이 …", "…견해이다(… 판결 등)."
+_FOLLOWED_VIEW_BEFORE_RE = re.compile(r"(?:판례|견해|입장|법리)(?:인\s*바|이다|이며)\s*$")
+
+
+def _reported(text: str, end: int) -> bool:
+    return bool(_REPORTED_AFTER_RE.match(text, end)) and not _UNANIMOUS_RE.match(text, end)
+
+
+def _cited_as_followed_view(text: str, hs: int) -> bool:
+    """Is the case inside a parenthesis opened right after "…판례인 바" / "…판례이다" / "…견해이다"?"""
+    op = text.rfind("(", max(0, hs - 300), hs)
+    if op < 0 or text.rfind(")", op, hs) >= 0:
+        return False
+    return bool(_FOLLOWED_VIEW_BEFORE_RE.search(text, max(0, op - 20), op))
+
+
 _CITATION_CLOSE_RE = re.compile(r"\)\s*[.。](?=\s|$)")
 _VIEW_SUBJECT_RE = re.compile(r"(?:이러한|이와\s*같은|위와\s*같은|그러한)\s*(?:견해|입장|판단|법리|해석|판시)")
 
@@ -340,7 +369,7 @@ def unparsed_change_verb(text: str, hs: int, he: int, e: int) -> Optional["re.Ma
     if _MODIFIER_AFTER_RE.match(text, he):
         return None
     for m in _BROAD_CHANGE_RE.finditer(text, he, e):
-        if _NEGATED_RE.match(text, m.start()) or _REPORTED_AFTER_RE.match(text, m.end()):
+        if _NEGATED_RE.match(text, m.start()) or _reported(text, m.end()):
             continue
         if not _PREC_OBJECT_RE.search(text, max(he, m.start() - 20), m.start()):
             continue
@@ -498,17 +527,25 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
             # 왔다" cites the position being departed from
             tail = text[he:he + 300]
             close = tail.find(")")
-            supportive = "참조" in (tail[:close + 1] if close >= 0 else tail[:60])
+            supportive_main = "참조" in (tail[:close + 1] if close >= 0 else tail[:60])
+            supportive = supportive_main or _cited_as_followed_view(text, hs)
             # the change wording must come after the case number in the same sentence and be about
             # this case, not a later one in the same sentence
             change_after = next((c for c in _CHANGE_RE.finditer(text, he, e)
                                  if change_ties_to_case(text, hs, he, c.start())), None)
-            if change_after and (_MODIFIER_AFTER_RE.match(text, he) or _REPORTED_AFTER_RE.match(text, change_after.end())
+            # main's own wording (no 바이다 forms): what main could have read as evidence
+            raw_change = next((c for c in _CHANGE_MAIN_RE.finditer(text, he, e)
+                               if change_ties_to_case(text, hs, he, c.start())), None)
+            if change_after and (_MODIFIER_AFTER_RE.match(text, he) or _reported(text, change_after.end())
                                  or _KEEP_GAP_RE.search(text, he, change_after.start())):
                 # "위 A 판결을 인용한 판례들은 모두 폐기하는 바이다" (A is not the target), "…변경한다고 판시하였다",
                 # "…폐기하기로 한 견해" (reported, not declared), "A 판결은 적절한 선례가 될 수 없고, …" (set apart)
                 change_after = None
             role = opinion_role(text, hs)
+            # what main read as evidence (#151 review design rule): an exclusion added here (above, the 판례인 바
+            # supportive form, the 대법원판사/소수의견 headings) may turn it into a lead, never into nothing
+            main_evidence = bool(raw_change and not supportive_main and not _NEGATED_RE.search(sent)
+                                 and opinion_role(text, hs, _OPINION_HEAD_MAIN_RE) == "majority")
             soft_after = next((c for c in _SOFT_CHANGE_RE.finditer(text, he, e)
                                if change_ties_to_case(text, hs, he, c.start())), None)
             # "(… 1982. 12. 28. 선고 81다카545 판결 … 각 참조), 이러한 견해는 폐기한다": the parenthesis lists the
@@ -542,6 +579,8 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
                               "opinion": role, "change_wording_in_minority_opinion": bool(change_after and role == "minority"),
                               "prior_view": describes_prior_view(text, s, he, e)})
                 verb = unparsed_change_verb(text, hs, he, e) if role == "majority" and not supportive else None
+                if not verb and main_evidence:
+                    verb = raw_change
                 if verb:
                     unparsed.append({"field": field, "quote": _quote_with_verb(text, s, e, hs, verb.end()),
                                      "verb_text": verb.group(0)})
