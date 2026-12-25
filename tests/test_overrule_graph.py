@@ -291,6 +291,37 @@ def _e2e(rows_pid="1", case="92다17754", fail=False):
     return out["citations"][0]
 
 
+def test_generic_declaration_adds_a_reason_not_a_verdict(monkeypatch):
+    # #146: a read decision's undirected "…판결들은 … 변경하기로 한다" -> reason only, verdict as before
+    def run(live, cited):
+        out = cv.run_citation_verdicts(
+            citations=CIT, text=None, as_of=None, today=TODAY, law_as_of=lambda *a: None,
+            fetch_article_body=lambda *a: None, prec_lookup=lambda f: {"status": "ok", "rows": ROWS},
+            prec_body=lambda pid: {"status": "error", "error_code": "NOT_FOUND"},
+            prec_status=lambda pid: {"status": "ok", "overruling_status": live, "statement": "s", "evidence": [],
+                                     "leads": [], "cited_without_change_marker": cited},
+            constitutional_check=lambda *a: None, resolve_alias=lambda n: n)
+        return out["citations"][0]
+    gen = [{"source": {"case_number": "2013므2250"}, "cited_as": None, "generic_change": {"quote": "변경하기로 한다"},
+            "generic_change_cited_as_support": False}]
+    plain = [{"source": {"case_number": "2013므2250"}, "cited_as": {"quote": "q"}, "generic_change": None,
+              "generic_change_cited_as_support": False}]
+    for live in (ps.NONE_FOUND, ps.INCOMPLETE):
+        base, hinted = run(live, plain), run(live, gen)
+        assert "overruling_generic_declaration" not in base["reasons"]
+        assert "overruling_generic_declaration" in hinted["reasons"]
+        assert hinted["verdict"] == base["verdict"]
+        assert [r for r in hinted["reasons"] if r != "overruling_generic_declaration"] == base["reasons"]
+
+
+def test_generic_declaration_reason_end_to_end(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", tsvc.Fake)
+    ts.FakeClient.calls = []
+    c = _e2e()            # 92다17754: 2013므2250 declares an undirected 변경 and cites it as support
+    assert c["overruled"]["status"] == ps.NONE_FOUND and "확인 필요" in c["overruled"]["statement"]
+    assert c["verdict"] == "verified" and "overruling_generic_declaration" in c["reasons"]
+
+
 @pytest.fixture
 def fake_upstream(monkeypatch):
     monkeypatch.setattr(server_mod, "LawAPIClient", tsvc.Fake)
@@ -575,8 +606,44 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     get_cache().invalidate()
     out = st(case_number="92다17754")
     ds = out.pop("dataset_check")
-    assert out == base and out["overruling_status"] != ps.OVERRULED_FOUND
+    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence
+    assert out["statement"] == base["statement"] + ps.dataset_note(base["overruling_status"], ds)
+    assert {**out, "statement": base["statement"]} == base and out["overruling_status"] != ps.OVERRULED_FOUND
     assert ds["status"] == "dataset_needs_check" and ds["edges"][0]["manual"]["by"] == "user"
+
+
+@pytest.mark.parametrize("edge_status,ds_status,what", [
+    ("verified", "dataset_only", "검증된 변경 기록이 있습니다"),
+    ("manual", "dataset_needs_check", "확인 전 변경 기록(등급 needs_check)이 있습니다"),
+    ("single_source", "dataset_needs_check", "확인 전 변경 기록(등급 needs_check)이 있습니다"),
+    ("conflict", "conflict_in_dataset", "서로 다른 기록이 있습니다")])
+def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tmp_path, status, edge_status, ds_status,
+                                                                 what):
+    # #146 review S1: the clean statement carries no 확인 필요 of its own; a disagreeing dataset_check adds one
+    st, svc = status
+    base = st(case_number="92다17754")
+    assert base["overruling_status"] == ps.NONE_FOUND and "로컬 데이터셋" not in base["statement"]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02(edge_status, overruled="92다17754"))))
+    get_cache().invalidate()
+    out = st(case_number="92다17754")
+    assert out["dataset_check"]["status"] == ds_status
+    assert out["statement"] == base["statement"] + (
+        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요).")
+    assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
+    get_cache().invalidate()
+    chk = svc(id="1", check_overruled=True)["overruled_check"]   # prec_service(check_overruled) carries it too
+    assert chk["verdict"] == "not_found_in_scan" and chk["statement"] == out["statement"]
+
+
+def test_dataset_note_only_for_clean_or_unfinished_and_disagreeing():
+    for ds_status in ("dataset_only", "dataset_needs_check", "conflict_in_dataset"):
+        for live in (ps.NONE_FOUND, ps.INCOMPLETE):
+            assert "확인 필요" in ps.dataset_note(live, {"status": ds_status, "grade": "needs_check"})
+        for live in (ps.OVERRULED_FOUND, ps.POSSIBLE, ps.CASE_NOT_FOUND):
+            assert ps.dataset_note(live, {"status": ds_status, "grade": "needs_check"}) == ""
+    for ds_status in ("agrees", "not_in_dataset", "live_only"):
+        assert ps.dataset_note(ps.NONE_FOUND, {"status": ds_status}) == ""
+    assert ps.dataset_note(ps.NONE_FOUND, None) == ""
 
 
 # ---- #132 follow-up: block list, single_source split by path -----------------------------------------------
@@ -753,7 +820,9 @@ def test_m2_mixed_table(monkeypatch, tmp_path, fake_upstream, statuses, live, st
     assert (ds["status"], ds["grade"], ds["needs_check_edges"], ds["statement"] is not None) == (
         st, grade, n_check, has_stmt)
     assert ds["dataset_has_conflict"] is ("conflict" in statuses)
-    assert c["verdict"] == verdict and c["reasons"] == reasons
+    # #146: the 92다17754 fixture's scan reads 2013므2250's undirected 변경 declaration -> one more reason, same verdict
+    extra = ["overruling_generic_declaration"] if live == "none" else []
+    assert c["verdict"] == verdict and c["reasons"] == extra + reasons
 
 
 def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_path):
