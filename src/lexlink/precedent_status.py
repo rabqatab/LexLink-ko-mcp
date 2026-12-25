@@ -19,7 +19,8 @@ Evidence levels (never a bare "overruled"):
 * ``explicit_marker``: 참조판례 entry for the case followed by ``(변경)``/``(폐기)``.
 * ``explicit_sentence``: one sentence names the case number and says it is changed (변경/폐기).
 * lead only (``possible_overruling_needs_review``): the later 전원합의체 decision cites the case and
-  contains a generic "... 변경한다" sentence without naming it. Not a finding.
+  contains a generic "... 변경한다" sentence without naming it. Not a finding. Also (fail-safe, #151) a sentence
+  that names the case and has a change/폐기 declaration verb the explicit rules could not tie to it.
 
 Absence of evidence is reported as ``no_overruling_found_in_searched_set`` together with the
 scope; it never means "not overruled".
@@ -191,7 +192,11 @@ _ENTRY_START_RE = re.compile(r"\s*(?:(?:대법원|헌법재판소|[가-힣]{2,10
 _SENT_END_RE = re.compile(r"다\.(?=\s|$)")
 # explicit wording: measured on 180 en banc decisions, 135 of 137 case-naming sentences that match it sit
 # next to a (변경) marker for the same case (the 2 others look like genuine omissions of the marker)
-_CHANGE_RE = re.compile(r"(?:변경|폐기)\s*(?:하기로|한다|하고|하며)")
+# The "…하는 바이다" family (#151) is the same declaration in older decisions: "…판결 등은 본 판결로서 모두 폐기하는
+# 바이다" (75다634 of 62다836), "이를 변경 하는 바이다", "변경하기로 하는바" (하기로 already), "폐기키로 한다"; legal-db's
+# extraction rules call it D4_하는바. Not "하는 바와 같이" or "하는 바 있다".
+_BAIDA = r"하는\s*바(?:이다|입니다|이며|이고|(?=\s*[,，.]|\s*$))|키로"
+_CHANGE_RE = re.compile(rf"(?:변경|폐기)\s*(?:하기로|한다|하고(?!자)|하며|{_BAIDA})")
 # softer wording ("변경함이 상당하다", "변경하는 것이 타당하다", "폐기된다"): zero occurrences in those 180
 # decisions, so its precision is unmeasured; a sentence naming the case with it is a lead, not evidence
 _SOFT_CHANGE_RE = re.compile(
@@ -200,7 +205,7 @@ _SOFT_CHANGE_RE = re.compile(
 # the deciding court's own declaration ("... 변경한다", "... 변경하기로 한다"), not a narrative about another
 # decision ("위 전원합의체 판결은 ... 변경하였다", "... 폐기함으로써")
 _DECLARE_RE = re.compile(
-    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다)"
+    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다|하기로\s*하는\s*바|하는\s*바(?:이다|입니다)|키로\s*한다)"
     # an implicit change: 2018다248909 never says "88다카16867을 변경한다" but "위와 같은 견해는 더 이상 유지하기 어렵다"
     r"|더\s*이상\s*(?:유지하기\s*어렵|유지할\s*수\s*없|유지될\s*수\s*없)")
 
@@ -248,7 +253,9 @@ def opinion_role(text: str, pos: int) -> str:
 
 
 _LIST_FILLER_RE = re.compile(
-    r"대법원|헌법재판소|\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.|선고|자|판결|결정|전원합의체|등|및|와|과|또는|각|[,，·ㆍ()\s]"
+    # "… 판결 등은 본 판결로서 모두 폐기하는 바이다", "… 판결 ; 1976.5.11. 선고 75도823 판결 등의 판례는" (#151; first, so that
+    # "등" alone does not win)
+    r"(?:본|이)\s*판결\s*로[서써]|등의\s*판례|대법원|헌법재판소|\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?|선고|고지|자|판결|결정|전원합의체|등|및|와|과|또는|각|[,，;·ㆍ()\s]"
     r"|공\d{2,4}[상하]?[,\s\d]*|집\d[\d\-①②]*"
     # the closing clause of a declaration that lists the cases first: "… 판결 등을 비롯한 같은 취지의 판결들은 이 판결의
     # 견해에 배치되는 범위 내에서 이를 모두 변경하기로 한다", "… 판결과 그 밖에 이 판결의 견해와 다른 대법원 판결들은 모두
@@ -275,11 +282,32 @@ def change_ties_to_case(text: str, hs: int, he: int, change_start: int) -> bool:
 # right after the closing parenthesis of a citation list: ", 이러한 견해는 폐기한다" / "위와 같은 견해는 이로써 변경한다"
 _PAREN_VIEW_RE = re.compile(
     r"\s*[,，]?\s*(?:이러한|이와\s*같은|위와\s*같은|그러한)\s*(?:견해|입장|판단|법리|해석|판시)(?:는|은|를|을)?\s*(?:이로써\s*)?"
-    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다)")
+    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다|하기로\s*하는\s*바|하는\s*바(?:이다|입니다)|키로\s*한다)")
 # "… 판결 중 이 부분은 폐기하기로 한다" / "일부 변경한다": only part of the decision is changed
 _PARTIAL_BEFORE_RE = re.compile(r"(?:(?:이|그|위)\s*부분(?:은|에\s*한(?:하여|해))?|일부(?:를|는|은)?)\s*(?:이를\s*)?$")
 _NEGATED_RE = re.compile(r"(변경|폐기)\s*(?:할\s*필요가?\s*없|하지\s*(?:아니|않)|할\s*수\s*없|할\s*이유가?\s*없|(?:하고\s*있는|한|하는)\s*것(?:이|은)\s*아니)")
 _GENERIC_RE = re.compile(r"(?:대법원|판결|판례|견해|결정|선례|법리)")
+
+
+# fail-safe (#151): a declaration verb the explicit rules did not read. Broader than _CHANGE_RE (any present-tense
+# declaration form, no tie to this case required), but it must follow the case number in its sentence, be the
+# majority's, not be negated itself, and have a precedent word (판결/판례/견해/…/이를) shortly before it, so that
+# "취업규칙을 변경하고" or "폐기물" does not count. A hit is only a lead (possible_overruling_needs_review), never evidence.
+_BROAD_CHANGE_RE = re.compile(
+    r"(?:변경|폐기)(?![물금등절신허])\s*(?:하기로|키로|하고(?!자)|하는\s*바(?!와|가|를|에|로|\s*(?:있|없))|한다|합니다|하며|함(?!으로써|에)|하여야|되어야"
+    r"|하여\s*(?:변경|폐기))")
+_PREC_OBJECT_RE = re.compile(r"판결|판례|견해|의견|결정|입장|법리|판시|선례|이를|이것을")
+
+
+def unparsed_change_verb(text: str, he: int, e: int) -> Optional["re.Match"]:
+    """First non-negated declaration verb in ``text[he:e]`` (after the case number, same sentence) with a precedent
+    word in the 20 characters before it."""
+    for m in _BROAD_CHANGE_RE.finditer(text, he, e):
+        if _NEGATED_RE.match(text, m.start()):
+            continue
+        if _PREC_OBJECT_RE.search(text, max(he, m.start() - 20), m.start()):
+            return m
+    return None
 
 
 def reference_entries(ref: str) -> list[tuple[int, int]]:
@@ -366,6 +394,7 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
     explicit: list[dict] = []
     cited: list[dict] = []
     soft: list[dict] = []
+    unparsed: list[dict] = []
     seen: set = set()
 
     raw_ref = fields.get("참조판례")
@@ -449,6 +478,9 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
                 cited.append({"field": field, "quote": _quote(text, s, e, (hs, he)), "supporting": supportive,
                               "opinion": role, "change_wording_in_minority_opinion": bool(change_after and role == "minority"),
                               "prior_view": describes_prior_view(text, s, he, e)})
+                verb = unparsed_change_verb(text, he, e) if role == "majority" else None
+                if verb:
+                    unparsed.append({"field": field, "quote": _quote(text, s, e, (hs, he)), "verb_text": verb.group(0)})
         if not generic:
             for m in _DECLARE_RE.finditer(text):
                 s, e = _sentence_around(text, m.start(), m.end())
@@ -458,7 +490,7 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
                     continue
                 generic.append({"field": field, "quote": _quote(text, s, e, (m.start(), m.end()))})
                 break
-    return {"explicit": explicit, "cited": cited, "generic_change": generic, "soft": soft}
+    return {"explicit": explicit, "cited": cited, "generic_change": generic, "soft": soft, "unparsed_change": unparsed}
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +625,13 @@ def check_status(
             departed = [c for c in found["cited"] if c["field"] != "참조판례" and not c.get("supporting")]
             if found["generic_change"] and departed:
                 leads.append({"source": info, "cited_as": departed[0], "generic_change": found["generic_change"][0]})
+            elif found["unparsed_change"]:
+                # fail-safe (#151): a sentence names this case and has a change/폐기 declaration verb the explicit
+                # rules could not tie to it ("…판결 및 … 판결 등과 … 취지의 … 판결 등은 본 판결로서 모두 폐기하는 바이다").
+                # A lead, not a hint on a clean result: the sentence is about this case, so the status must say 확인 필요.
+                leads.append({"source": info, "cited_as": found["unparsed_change"][0],
+                              "wording": "unparsed_change_declaration",
+                              "generic_change": found["generic_change"][0] if found["generic_change"] else None})
             else:
                 # generic_change (#146): a "…판결들은 … 변경하기로 한다" declaration naming no case may cover this
                 # case, so it is always kept and the statement always asks to check it (fail-safe: opinion headings
@@ -712,7 +751,7 @@ def _read_details(scope: dict, cited: list) -> str:
     return out
 
 
-def statement(status: str, label: str, scope: dict, n_decisions: int, cited: list = ()) -> str:
+def statement(status: str, label: str, scope: dict, n_decisions: int, cited: list = (), leads: list = ()) -> str:
     """``n_decisions`` = number of distinct decisions behind the evidence (not evidence items);
     ``cited`` = the ``cited_without_change_marker`` items. The clean result (NONE_FOUND) leads with what was read and
     carries no 확인 필요 unless a read decision has an undirected change declaration (#146); INCOMPLETE, POSSIBLE and
@@ -724,6 +763,13 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
         return (f"{label}: 이후 전원합의체 판결 {n_decisions}건이 이 판례를 변경한다고 표시한 근거가 있습니다(evidence 참조). "
                 "인용된 원문을 확인하세요." + tail)
     if status == POSSIBLE:
+        unparsed = [ld for ld in leads if ld.get("wording") == "unparsed_change_declaration"]
+        if unparsed and len(unparsed) == len(leads):
+            # fail-safe leads only (#151): the declaration names this case but its form was not read as evidence
+            names = ", ".join((ld.get("source") or {}).get("case_number", "") for ld in unparsed[:3])
+            return (f"{label}: 이후 전원합의체 판결 {len(unparsed)}건({names})에 이 사건번호와 변경·폐기 선언(예: …폐기하는 바이다)이 "
+                    "한 문장에 있지만, 이 판례를 대상으로 한 선언인지 확정하지 못했습니다(leads[].cited_as). "
+                    "그 문장을 읽고 변경 여부를 확인 필요." + tail)
         return (f"{label}: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했지만, 이를 인용하면서 일반적인 '변경한다' 문장을 둔 "
                 "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다." + tail)
     if status == CASE_NOT_FOUND:
@@ -924,7 +970,8 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     result = {
         "status": "ok",
         "overruling_status": out["overruling_status"],
-        "statement": statement(out["overruling_status"], label, scope, n_decisions, out["cited_without_change_marker"]),
+        "statement": statement(out["overruling_status"], label, scope, n_decisions, out["cited_without_change_marker"],
+                               out["leads"]),
         "target": target,
         "evidence": out["evidence"],
         "leads": out["leads"],
