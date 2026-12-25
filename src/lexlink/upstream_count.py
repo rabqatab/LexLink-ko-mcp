@@ -152,18 +152,103 @@ def set_retry_ceiling(ceiling: Optional[int]) -> None:
         counter[2] = ceiling
 
 
-def try_count_retry() -> bool:
-    """Count one transient-failure retry (#141) as a logical request when the call's cap (``set_call_cap``, else
-    ``set_retry_ceiling``) leaves room for it; False (nothing counted) when it does not. Outside
-    ``with_logical_counter`` there is no cap and the retry is allowed."""
-    counter = _logical.get()
-    if counter is None:
-        return True
-    limit = counter[1] if counter[1] is not None else counter[2]
-    if limit is not None and counter[0] + 1 > limit:
+_NO_ROOM = float("inf")
+
+
+class retry_reserve:
+    """Context manager (#141): within it, a transient-failure retry must leave ``n`` logical requests of the cap
+    (or retry ceiling) for what the caller still has to send after the current request. ``None`` = unknown: no
+    retry under a hard cap. Outside it the reserve is unknown under a hard ``set_call_cap`` (no retry: a retry
+    could take a slot a later step needs and turn a good answer into CALL_BUDGET) and 0 under a ceiling only."""
+
+    def __init__(self, n: Optional[int]):
+        self.n = _NO_ROOM if n is None else n
+        self.prev = None
+
+    def __enter__(self):
+        counter = _logical.get()
+        if counter is not None:
+            self.prev = counter[3]
+            counter[3] = self.n
+        return self
+
+    def __exit__(self, *exc):
+        counter = _logical.get()
+        if counter is not None:
+            counter[3] = self.prev
         return False
-    counter[0] += 1
+
+
+# At most one transient-failure retry per tool call (#141), and within the cap or ceiling: a tool with neither stays
+# at its declared upstream_calls + 1. The holder is installed by the outermost tool (``begin_retry_scope``, from
+# handle_tool_error) and shared by reference with the threads that copy the context.
+_retry_scope: ContextVar[Optional[list]] = ContextVar("lexlink_retry_scope", default=None)
+# retries actually sent, for tools that count their own requests (prec_status, law_constitutional_check)
+_retry_tally: ContextVar[Optional[list]] = ContextVar("lexlink_retry_tally", default=None)
+
+
+def begin_retry_scope() -> Any:
+    """Install a per-tool-call retry allowance unless an outer tool already did; the token for ``end_retry_scope``."""
+    if _retry_scope.get() is not None:
+        return None
+    return _retry_scope.set([0])
+
+
+def end_retry_scope(token: Any) -> None:
+    if token is not None:
+        _retry_scope.reset(token)
+
+
+def retry_allowed() -> bool:
+    """Whether one transient-failure retry may be sent now (nothing is counted; see ``count_retry``)."""
+    scope = _retry_scope.get()
+    if scope is not None and scope[0] >= 1:
+        return False      # one retry per tool call
+    counter = _logical.get()
+    limit = None
+    if counter is not None:
+        limit = counter[1] if counter[1] is not None else counter[2]
+    if limit is None:
+        return True       # no cap: the declared upstream_calls + 1 at worst
+    reserve = counter[3]
+    if reserve is None:
+        reserve = _NO_ROOM if counter[1] is not None else 0
+    return counter[0] + 1 + reserve <= limit
+
+
+def count_retry() -> None:
+    """Count a retry that is being sent: one logical request, the per-call allowance and the retry tallies."""
+    counter = _logical.get()
+    if counter is not None:
+        counter[0] += 1
+    scope = _retry_scope.get()
+    if scope is not None:
+        scope[0] += 1
+    tally = _retry_tally.get()
+    if tally is not None:
+        tally[0] += 1
+
+
+def try_count_retry() -> bool:
+    """``retry_allowed`` and, when it is, ``count_retry``."""
+    if not retry_allowed():
+        return False
+    count_retry()
     return True
+
+
+def retries_during(fn):
+    """Run ``fn()`` and return ``(result, transient-failure retries sent during it)``; added to an outer tally."""
+    outer = _retry_tally.get()
+    token = _retry_tally.set([0])
+    try:
+        result = fn()
+    finally:
+        n = _retry_tally.get()[0]
+        _retry_tally.reset(token)
+        if outer is not None:
+            outer[0] += n
+    return result, n
 
 
 def logical_calls() -> Optional[int]:
@@ -178,7 +263,7 @@ def with_logical_counter(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        token = _logical.set([0, None, None])   # [count, hard cap, retry ceiling]
+        token = _logical.set([0, None, None, None])   # [count, hard cap, retry ceiling, retry reserve]
         try:
             return fn(*args, **kwargs)
         finally:

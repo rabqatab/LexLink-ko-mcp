@@ -694,6 +694,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     from .cache import get_cache
     from .errors import ErrorCode
     from .params import map_params_to_upstream
+    from .upstream_count import retries_during
 
     if not case_number and not prec_id:
         raise ToolValidationError("case_number (사건번호) 또는 id (판례일련번호) 중 하나가 필요합니다.",
@@ -717,8 +718,8 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
         up = map_params_to_upstream(snake)
         resp = cache.get("prec", up)
         if resp is None:
-            calls["n"] += 1
-            resp = client().get("/DRF/lawSearch.do", up, "JSON")
+            resp, retried = retries_during(lambda: client().get("/DRF/lawSearch.do", up, "JSON"))
+            calls["n"] += 1 + retried   # #141: a transient-failure retry is a request too
             cache.put("prec", up, resp)
         if resp.get("status") != "ok":
             raise UpstreamFailure(resp)
@@ -734,8 +735,9 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     def service(prec_id_: str) -> Optional[dict]:
         check_deadline()
         snake = {"oc": oc, "target": "prec", "id": str(prec_id_), "type": "JSON"}
-        res = run_service(get_client=client, target="prec", snake_params=snake, response_type="JSON", sections="full")
-        calls["n"] += 1
+        res, retried = retries_during(lambda: run_service(get_client=client, target="prec", snake_params=snake,
+                                                          response_type="JSON", sections="full"))
+        calls["n"] += 1 + retried
         if res.get("status") != "ok":
             if res.get("error_code") == ErrorCode.NOT_FOUND:
                 return None

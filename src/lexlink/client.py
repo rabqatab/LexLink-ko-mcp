@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .upstream_count import count_upstream_call, current_deadline, try_count_retry
+from .upstream_count import count_upstream_call, count_retry, current_deadline, retry_allowed
 from .oc_context import oc_source, secret_ocs
 from .errors import ErrorCode, create_error_response, get_http_error_hints
 
@@ -822,18 +822,24 @@ class LawAPIClient:
         gives back the first answer, so the caller sees the error it saw before."""
         if not _is_transient_failure(response):
             return response
+
+        def time_left() -> bool:
+            ctx_deadline = current_deadline()
+            return ctx_deadline is None or ctx_deadline - time.monotonic() >= 1.0
+
+        extra = {"request_id": request_id, "status_code": response.status_code}
+        if not retry_allowed():
+            logger.info("API transient error not retried (no room in the tool's upstream call cap)", extra=extra)
+            return response
         ctx_deadline = current_deadline()
         if ctx_deadline is not None and ctx_deadline - time.monotonic() < TRANSIENT_RETRY_BACKOFF_S + 1.0:
             return response
-        if not try_count_retry():
-            logger.info("API transient error not retried: the tool's upstream call cap is reached",
-                        extra={"request_id": request_id, "status_code": response.status_code})
-            return response
-        logger.warning(
-            f"API HTTP Error: {response.status_code} (transient, retrying once)",
-            extra={"request_id": request_id, "status_code": response.status_code},
-        )
+        # info, not error: the failure itself is logged once, by the caller, if the retry does not mend it
+        logger.info(f"API transient HTTP {response.status_code}, retrying once", extra=extra)
         time.sleep(TRANSIENT_RETRY_BACKOFF_S)
+        if not time_left():
+            return response   # the deadline came during the pause: nothing sent, nothing counted
+        count_retry()
         try:
             return self._get(url)
         except httpx.HTTPError:   # timeout / connection failure on the retry: keep the first answer

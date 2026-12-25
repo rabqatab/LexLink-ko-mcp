@@ -1260,6 +1260,7 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
     from .errors import ErrorCode
     from .params import map_params_to_upstream
     from .precedent_status import UpstreamFailure
+    from .upstream_count import retries_during
     from .resolver import get_resolver
 
     name = (law_name or "").strip()
@@ -1281,8 +1282,8 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
         up = map_params_to_upstream({"oc": oc, "target": target, "type": "JSON", **params})
         resp = cache.get(target, up)
         if resp is None:
-            calls["n"] += 1
-            resp = client().get("/DRF/lawSearch.do", up, "JSON")
+            resp, retried = retries_during(lambda: client().get("/DRF/lawSearch.do", up, "JSON"))
+            calls["n"] += 1 + retried   # #141: a transient-failure retry is a request too
             cache.put(target, up, resp)
         if resp.get("status") != "ok":
             raise UpstreamFailure(resp)
@@ -1301,9 +1302,10 @@ def run_constitutional_check(*, get_client, oc: str, law_name: str, article, art
         return {"total": root.get("totalCnt") or 0, "rows": [r for r in rows if isinstance(r, dict)]}
 
     def service(detc_id: str) -> Optional[dict]:
-        res = run_service(get_client=client, target="detc", response_type="JSON",
-                          snake_params={"oc": oc, "target": "detc", "id": detc_id, "type": "JSON"}, sections="full")
-        calls["n"] += 1
+        res, retried = retries_during(lambda: run_service(
+            get_client=client, target="detc", response_type="JSON",
+            snake_params={"oc": oc, "target": "detc", "id": detc_id, "type": "JSON"}, sections="full"))
+        calls["n"] += 1 + retried   # #141: a transient-failure retry is a request too
         if res.get("status") != "ok":
             if res.get("error_code") == ErrorCode.NOT_FOUND:
                 return None

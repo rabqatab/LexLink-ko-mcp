@@ -79,6 +79,7 @@ def handle_tool_error(func):
     if inspect.iscoroutinefunction(func):
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
+            scope = upstream_count.begin_retry_scope()   # #141: one transient retry per uncapped call
             try:
                 return await func(*args, **kwargs)
             except ToolValidationError as e:
@@ -107,10 +108,13 @@ def handle_tool_error(func):
                     error_code=ErrorCode.INTERNAL_ERROR,
                     message=f"Unexpected error: {msg}",
                 )
+            finally:
+                upstream_count.end_retry_scope(scope)
         return async_wrapper
     else:
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
+            scope = upstream_count.begin_retry_scope()   # #141: one transient retry per uncapped call
             try:
                 return func(*args, **kwargs)
             except ToolValidationError as e:
@@ -139,6 +143,8 @@ def handle_tool_error(func):
                     error_code=ErrorCode.INTERNAL_ERROR,
                     message=f"Unexpected error: {msg}",
                 )
+            finally:
+                upstream_count.end_retry_scope(scope)
         return sync_wrapper
 
 
