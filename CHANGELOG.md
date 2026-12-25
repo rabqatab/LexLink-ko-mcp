@@ -8,6 +8,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### Paged `law_service`/`eflaw_service`: the note for left-out 별표 points to `annex_as_of` (issue #155)
+- Why: a page (`offset`/`max_chars`) leaves the parts outside 조문단위 (부칙, 별표 ...) out of the first page, and the note said only that `sections="full"` returns them. For a 시행령 with large 별표 that is hundreds of thousands of characters, which clients with an output-size limit cannot take, so the model never saw the 별표. Since 5a61418 `annex_as_of` returns one 별표 as in force on a date (about 22,000 chars).
+- Now: when the left-out parts include 별표, the note (`truncated_detail[].note` and `truncated_note`) also names `annex_as_of(law_name="<this law>", annex_no="<n>", as_of="YYYY-MM-DD")`, with the law's name and the shown version's own 시행일자 (else the requested `ef_yd`) filled in: `annex_as_of` reads the version in force on that date, so the hint names the version shown. A new field `dropped_annexes` lists `{annex_no, title}` of the left-out 별표 (at most 10; when there are more, `dropped_annexes_total` gives the count and `dropped_annex_nos_more` the remaining numbers, at most 60); `annex_no` is in the form `annex_as_of` takes ("7", "7의2"). Deleted 별표, 서식 and 별표 without a number are not listed. The `sections="full"` alternative stays in the note.
+- Unchanged: when 별표 is not among the left-out parts (none in the law, or it fits the first page) the note is as before; paging, statuses, tool descriptions, parameters and policies.
+
 #### A broken connection to law.go.kr is an upstream failure, retried once (issue #150)
 - Why: a `prec_status` call ended in `INTERNAL_ERROR` ("This is an internal server error … Report this issue"); the log showed law.go.kr had closed the connection without sending a response, and the same call worked right after. `LawAPIClient.get` classified only HTTP status errors as upstream failures, so a dropped connection looked like a LexLink bug and was not covered by the #141 retry.
 - Now: when the connection breaks before a complete answer (the server disconnects, refuses or resets the connection, a read or write fails, a proxy fails), the result is `UPSTREAM_ERROR` with retry hints, and a new field `transport_error` naming the kind of failure (e.g. `"RemoteProtocolError"`, `"ConnectError"`). There is no `upstream_status`, since no HTTP answer came back. Timeouts stay `TIMEOUT`. Errors in a request LexLink itself built (and any other code error) stay `INTERNAL_ERROR`.
@@ -1154,6 +1159,11 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 쪽 나눈 `law_service`/`eflaw_service`: 생략된 별표 안내가 `annex_as_of`를 가리킴(이슈 #155)
+- 배경: 쪽 나누기(`offset`/`max_chars`)는 조문단위 밖의 부분(부칙, 별표 등)을 첫 쪽에서 뺐고, 안내는 `sections="full"`로만 받을 수 있다고만 했다. 별표가 큰 시행령은 수십만 자라 출력 크기 제한이 있는 클라이언트는 받지 못했고, 모델이 별표를 보지 못했다. 5a61418부터 `annex_as_of`가 기준일에 시행 중인 별표 하나(약 22,000자)를 돌려준다.
+- 이제: 생략된 부분에 별표가 있으면 안내(`truncated_detail[].note`, `truncated_note`)에 `annex_as_of(law_name="<이 법령명>", annex_no="<번호>", as_of="YYYY-MM-DD")`도 적는다. 법령명과 보여 준 판의 시행일자(없으면 요청한 `ef_yd`)를 채운다. `annex_as_of`는 그날 시행 중인 판을 읽으므로, 안내가 보여 준 판을 가리킨다. 새 필드 `dropped_annexes`가 생략된 별표의 `{annex_no, title}`을 담고(최대 10개, 더 있으면 `dropped_annexes_total`에 개수, `dropped_annex_nos_more`에 나머지 번호 최대 60개), `annex_no`는 `annex_as_of`가 받는 꼴("7", "7의2")이다. 삭제된 별표, 서식, 번호 없는 별표는 싣지 않는다. 안내에 `sections="full"` 대안은 그대로 둔다.
+- 그대로: 생략된 부분에 별표가 없으면(법령에 없거나 첫 쪽에 담긴 경우) 안내는 이전과 같다. 쪽 나누기, 상태, 도구 설명·매개변수·정책도 그대로다.
 
 #### law.go.kr 연결 끊김은 업스트림 오류로 보고, 한 번 재시도(이슈 #150)
 - 이유: `prec_status` 호출 하나가 `INTERNAL_ERROR`("This is an internal server error … Report this issue")로 끝났다. 로그를 보면 law.go.kr이 응답 없이 연결을 끊었고, 같은 호출은 직후 정상이었다. `LawAPIClient.get`은 HTTP 상태 오류만 업스트림 실패로 분류해서, 연결 끊김이 LexLink 내부 오류로 보였고 #141 재시도 대상에도 들지 않았다.

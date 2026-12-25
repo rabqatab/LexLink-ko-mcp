@@ -1252,8 +1252,8 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
                                 final=_toc_final(target, slim_finish, sections, offset, max_chars))
     if paging:
         _leave_page_rebuild(lambda mc: _toc_final(target, slim_finish, sections, offset, mc)(
-            sizing.page_law(response, offset, mc, finish=slim_finish)))
-        return sizing.page_law(response, offset, max_chars, finish=slim_finish)
+            sizing.page_law(response, offset, mc, finish=slim_finish, ef_yd=snake_params.get("ef_yd"))))
+        return sizing.page_law(response, offset, max_chars, finish=slim_finish, ef_yd=snake_params.get("ef_yd"))
     if sections is None and not has_jo:
         chars = sizing.law_article_chars(raw)
         if chars is not None and chars > sizing.AUTO_BRIEF_THRESHOLD:

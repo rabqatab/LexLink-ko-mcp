@@ -819,7 +819,54 @@ def _raw_units(result: dict) -> Optional[list]:
     return _units(holder) if holder is not None else None
 
 
-def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None) -> dict:
+DROPPED_ANNEX_CAP = 10
+DROPPED_ANNEX_MORE_CAP = 60  # numbers only past DROPPED_ANNEX_CAP (#155 review)
+
+
+def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
+    """Where a 별표 left out of a law page can be had one at a time: ``annex_as_of`` (#155).
+
+    ``{"note", "annexes": [{"annex_no", "title"}] (capped), "total"}`` or None when no numbered 별표
+    is among the dropped parts. ``annex_no`` is in the form annex_as_of parses ("7", "7의2"); the
+    date is the shown version's own 시행일자, else the requested ef_yd (omitted when neither is known).
+    Past the cap, ``more`` lists the remaining annex numbers only (capped at DROPPED_ANNEX_MORE_CAP)."""
+    import re
+    from . import article_penalties as ap
+    if not isinstance(data, dict):
+        return None
+    annexes = []
+    for u in ap.byeolpyo_units(data):
+        if str(u.get("별표구분") or "별표") != "별표" or ap.annex_deleted(u):
+            continue
+        no, br = ap._int(u.get("별표번호")), ap._int(u.get("별표가지번호"))
+        if not no:
+            continue
+        title = ap.annex_title(u)
+        annexes.append({"annex_no": f"{no}의{br}" if br else str(no),
+                        "title": title if len(title) <= 40 else title[:39] + "…"})
+    if not annexes:
+        return None
+    parent = data.get("법령") if isinstance(data.get("법령"), dict) else data
+    info = parent.get("기본정보") if isinstance(parent.get("기본정보"), dict) else {}
+    name = str(info.get("법령명_한글") or info.get("법령명한글") or "").strip() or str(info.get("법령ID") or "").strip()
+    date = None
+    # The shown body's own 시행일자 first: annex_as_of reads the version in force on that date, so the
+    # hint names the version actually shown; the requested ef_yd only when the body has no date.
+    for cand in (info.get("시행일자"), ef_yd):
+        m = re.fullmatch(r"\s*(\d{4})-?(\d{2})-?(\d{2})\s*", str(cand)) if cand not in (None, "") else None
+        if m:
+            date = "-".join(m.groups())
+            break
+    call = f'annex_as_of(law_name="{name or "<법령명>"}", annex_no="{annexes[0]["annex_no"]}"'
+    call += f', as_of="{date}")' if date else ")"
+    note = (f"생략된 별표는 {call}처럼 하나씩 받을 수 있음(annex_no는 dropped_annexes의 번호"
+            f"{', as_of는 이 판의 시행일' if date else ''})")
+    more = [a["annex_no"] for a in annexes[DROPPED_ANNEX_CAP:DROPPED_ANNEX_CAP + DROPPED_ANNEX_MORE_CAP]]
+    return {"note": note, "annexes": annexes[:DROPPED_ANNEX_CAP], "more": more, "total": len(annexes)}
+
+
+def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None,
+             ef_yd: Any = None) -> dict:
     """One page of 조문단위 (whole units that fit in ``max_chars``), upstream structure kept.
 
     The non-article keys (부칙, 별표 ...) go on the first page only, and only when they fit the
@@ -860,6 +907,7 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
     src = _parse_json(response["raw_content"])
     full_chars = count_text_chars(src)
     dropped_first = bool(extra_keys) and start == 0 and not include_extra
+    annex_hint = _dropped_annex_hint(src, ef_yd) if dropped_first and "별표" in extra_keys else None
 
     def build(end: int) -> dict:
         holder["조문단위"] = units[start:end]
@@ -880,9 +928,17 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
             )
             out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
             if dropped_first:
+                note = '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'
+                if annex_hint:
+                    note += ". " + annex_hint["note"]
+                    out["dropped_annexes"] = annex_hint["annexes"]
+                    if annex_hint["total"] > len(annex_hint["annexes"]):
+                        out["dropped_annexes_total"] = annex_hint["total"]
+                        out["dropped_annex_nos_more"] = annex_hint["more"]
+                    out["truncated_note"] += " " + annex_hint["note"]
                 out["truncated_detail"].append({
                     "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,
-                    "note": '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'})
+                    "note": note})
                 out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
         return out
 
