@@ -694,3 +694,57 @@ def test_huge_jumun_is_cut_with_marker_and_accurate_banner(call):
     assert "[…주문 중략 " in shown and "주문 일부 생략" in shown.split("\n")[0]
     kept = out["truncated_detail"][0]["shown_chars"]
     assert f"전문 {len(body)}자 중 {kept}자" in shown.split("\n")[0]
+
+
+def _annex_law(annexes, 시행일자="20250101"):
+    raw = json.loads(law_json(n_units=10, per=500, chapters=False))
+    raw["법령"]["기본정보"]["시행일자"] = 시행일자
+    raw["법령"]["별표"] = {"별표단위": annexes}
+    return raw
+
+
+def _annex(no, br=0, title="합성 부과기준", kind="별표"):
+    return {"별표번호": f"{no:04d}", "별표가지번호": f"{br:02d}", "별표구분": kind,
+            "별표제목": title, "별표내용": [["가" * 3000]]}
+
+
+def test_paged_law_names_annex_as_of_when_annexes_dropped(call):
+    """#155: the dropped-별표 note points at annex_as_of with this law's name and 시행일."""
+    raw = _annex_law([_annex(1), _annex(7, 2, "별표 7의2 제목"), _annex(3, kind="서식")])
+    StubClient.payload["law"] = json.dumps(raw, ensure_ascii=False)
+    out = call("law_service", mst="1", sections="full", max_chars=5000)
+    law = json.loads(out["raw_content"])["법령"]
+    assert "별표" not in law
+    note = out["truncated_detail"][1]["note"]
+    assert 'sections="full"' in note
+    assert 'annex_as_of(law_name="합성법", annex_no="1", as_of="2025-01-01")' in note
+    assert out["dropped_annexes"] == [{"annex_no": "1", "title": "합성 부과기준"},
+                                      {"annex_no": "7의2", "title": "별표 7의2 제목"}]
+    assert "dropped_annexes_total" not in out
+    assert "annex_as_of" in out["truncated_note"]
+    from lexlink import article_penalties as ap
+    assert ap.parse_annex_no("7의2") == (7, 2)
+
+
+def test_paged_eflaw_uses_requested_ef_yd_and_caps_list(call):
+    raw = _annex_law([_annex(n) for n in range(1, 16)], 시행일자="20250101")
+    StubClient.payload["eflaw"] = json.dumps(raw, ensure_ascii=False)
+    out = call("eflaw_service", mst="1", ef_yd="20240301", sections="full", max_chars=5000)
+    note = out["truncated_detail"][1]["note"]
+    assert 'as_of="2024-03-01"' in note and "2025-01-01" not in note
+    assert len(out["dropped_annexes"]) == 10 and out["dropped_annexes_total"] == 15
+
+
+def test_paged_law_without_annex_keeps_old_note(call):
+    raw = json.loads(law_json(n_units=10, per=500, chapters=False))
+    raw["법령"]["부칙"] = {"부칙단위": [{"부칙내용": "부" * 9000}]}
+    StubClient.payload["law"] = json.dumps(raw, ensure_ascii=False)
+    out = call("law_service", mst="1", sections="full", max_chars=5000)
+    assert out["truncated_detail"][1]["note"] == '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'
+    assert "dropped_annexes" not in out and "annex_as_of" not in out["truncated_note"]
+    # a 별표 that fits the first page is not dropped: no hint
+    raw = _annex_law([dict(_annex(1), 별표내용=[["가" * 10]])])
+    StubClient.payload["law"] = json.dumps(raw, ensure_ascii=False)
+    get_cache().invalidate()
+    out = call("law_service", mst="1", sections="full", max_chars=5000)
+    assert "dropped_annexes" not in out and len(out["truncated_detail"]) == 1
