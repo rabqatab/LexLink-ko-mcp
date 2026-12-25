@@ -1794,7 +1794,7 @@ article_citation(
 |------------|------|------|
 | `VALIDATION_ERROR` | 인자 형식·범위·조합 오류 (잘못된 `jo`, `ordinLsCon_search` 모드 인자 0/2개 이상, 목록 전용 부처의 `cgm_expc_service` 등) | 힌트의 유효값 확인 |
 | `TIMEOUT` | law.go.kr 요청 시간 초과 | 재시도 |
-| `UPSTREAM_ERROR` | law.go.kr가 오류 응답 반환 | 메시지 확인 |
+| `UPSTREAM_ERROR` | law.go.kr가 오류 응답 반환(HTTP 상태면 `upstream_status`). 완전한 응답을 받기 전에 연결이 깨진 경우(서버가 응답 없이 끊음, 연결 거부·재설정, 읽기·쓰기 실패, 중간 프록시 실패)와 응답을 읽을 수 없는 경우(본문 디코딩 실패, 리다이렉트 반복)도 이 코드이며, 이때는 `upstream_status` 없이 `transport_error`(httpx 예외 이름, 예: `"RemoteProtocolError"`, `"ConnectError"`, `"DecodingError"`)가 붙음(#150, 이전에는 `INTERNAL_ERROR`). 5xx·본문 없는 404·연결 오류는 도구 호출당 한 번 재시도함(#141 규칙). 디코딩 실패·리다이렉트 반복과 안티봇 리다이렉트 홉의 연결 오류는 재시도하지 않음 | 메시지 확인, 일시 장애면 잠시 뒤 재시도 |
 | `OC_AUTH_FAILED` | law.go.kr가 "사용자 정보 검증에 실패"로 답함: OC가 틀렸거나 서버 공인 IP가 그 OC에 등록되지 않음. `oc_source`(`"header"`=`X-LexLink-OC`, `"server"`=서버 `OC`) 필드가 있음. 오류는 캐시되지 않음 (이전에는 `UPSTREAM_ERROR`) | open.law.go.kr에서 IP 등록 확인 (docs/OPERATIONS.md 7·7-1장) |
 | `INTERNAL_ERROR` | 예상치 못한 서버 오류 | 정상 운영에서는 발생하지 않아야 함 |
 | `ARTICLE_NOT_FOUND` | 요청한 조문(`jo`)이 응답에 없음 | 조문 번호·법령 버전 확인 |
