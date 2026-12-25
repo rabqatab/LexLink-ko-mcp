@@ -158,7 +158,7 @@ def test_cited_without_marker_is_not_overruled(status):
         "이 판례를 지목한 변경 표시((변경)/(폐기) 또는 같은 문장의 변경한다)는 0건입니다. "
         "그중 1건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker). "
         "읽은 판결 중 1건(2013므2250)은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. "
-        "이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
+        "이 판례는 그 판결에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
         "(cited_without_change_marker[].generic_change). " + ps.NONE_FOUND_SCOPE)
     # #146 third review: 2013므2250 declares "…대법원판결들은 … 변경한다" without naming a case (it is about the
     # 퇴직급여 cases such as 94므1713) and cites 92다17754 as support: the hint is kept, in the soft wording
@@ -285,7 +285,7 @@ def test_majority_describing_the_prior_view_keeps_the_declaration_hint():
     assert out2["cited_without_change_marker"][0]["generic_change"] and _HINT in text2
 
 
-_SOFT = ("사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. 이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 "
+_SOFT = ("사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. 이 판례는 그 판결에서 근거로 인용된 것으로 "
          "보이나, 변경 대상인지 확인 필요(cited_without_change_marker[].generic_change).")
 
 

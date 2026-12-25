@@ -702,7 +702,7 @@ def _read_details(scope: dict, cited: list) -> str:
                 "이 판례가 대상인지 확인 필요(cited_without_change_marker[].generic_change).")
     if soft:
         out += (f" 읽은 판결 중 {len(soft)}건({names(soft)})은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. "
-                "이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
+                "이 판례는 그 판결에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
                 "(cited_without_change_marker[].generic_change).")
     other = scope.get("later_non_en_banc_citing_count") or 0
     if other:
