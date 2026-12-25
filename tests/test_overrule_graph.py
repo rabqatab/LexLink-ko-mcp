@@ -291,6 +291,37 @@ def _e2e(rows_pid="1", case="92다17754", fail=False):
     return out["citations"][0]
 
 
+def test_generic_declaration_adds_a_reason_not_a_verdict(monkeypatch):
+    # #146: a read decision's undirected "…판결들은 … 변경하기로 한다" -> reason only, verdict as before
+    def run(live, cited):
+        out = cv.run_citation_verdicts(
+            citations=CIT, text=None, as_of=None, today=TODAY, law_as_of=lambda *a: None,
+            fetch_article_body=lambda *a: None, prec_lookup=lambda f: {"status": "ok", "rows": ROWS},
+            prec_body=lambda pid: {"status": "error", "error_code": "NOT_FOUND"},
+            prec_status=lambda pid: {"status": "ok", "overruling_status": live, "statement": "s", "evidence": [],
+                                     "leads": [], "cited_without_change_marker": cited},
+            constitutional_check=lambda *a: None, resolve_alias=lambda n: n)
+        return out["citations"][0]
+    gen = [{"source": {"case_number": "2013므2250"}, "cited_as": None, "generic_change": {"quote": "변경하기로 한다"},
+            "generic_change_cited_as_support": False}]
+    plain = [{"source": {"case_number": "2013므2250"}, "cited_as": {"quote": "q"}, "generic_change": None,
+              "generic_change_cited_as_support": False}]
+    for live in (ps.NONE_FOUND, ps.INCOMPLETE):
+        base, hinted = run(live, plain), run(live, gen)
+        assert "overruling_generic_declaration" not in base["reasons"]
+        assert "overruling_generic_declaration" in hinted["reasons"]
+        assert hinted["verdict"] == base["verdict"]
+        assert [r for r in hinted["reasons"] if r != "overruling_generic_declaration"] == base["reasons"]
+
+
+def test_generic_declaration_reason_end_to_end(monkeypatch):
+    monkeypatch.setattr(server_mod, "LawAPIClient", tsvc.Fake)
+    ts.FakeClient.calls = []
+    c = _e2e()            # 92다17754: 2013므2250 declares an undirected 변경 and cites it as support
+    assert c["overruled"]["status"] == ps.NONE_FOUND and "확인 필요" in c["overruled"]["statement"]
+    assert c["verdict"] == "verified" and "overruling_generic_declaration" in c["reasons"]
+
+
 @pytest.fixture
 def fake_upstream(monkeypatch):
     monkeypatch.setattr(server_mod, "LawAPIClient", tsvc.Fake)
@@ -789,7 +820,9 @@ def test_m2_mixed_table(monkeypatch, tmp_path, fake_upstream, statuses, live, st
     assert (ds["status"], ds["grade"], ds["needs_check_edges"], ds["statement"] is not None) == (
         st, grade, n_check, has_stmt)
     assert ds["dataset_has_conflict"] is ("conflict" in statuses)
-    assert c["verdict"] == verdict and c["reasons"] == reasons
+    # #146: the 92다17754 fixture's scan reads 2013므2250's undirected 변경 declaration -> one more reason, same verdict
+    extra = ["overruling_generic_declaration"] if live == "none" else []
+    assert c["verdict"] == verdict and c["reasons"] == extra + reasons
 
 
 def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_path):

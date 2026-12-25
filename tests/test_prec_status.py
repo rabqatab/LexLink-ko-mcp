@@ -351,6 +351,16 @@ def test_prior_view_words_are_pinned(word, after):
     assert ps.describes_prior_view(plain, 0, plain.index("90다1234") + 7, len(plain)) is False
 
 
+def test_soft_wording_says_each_decision_for_two_or_more():
+    sc = _scope(scanned=[{"case_number": "a"}, {"case_number": "b"}], later_en_banc_candidates=2)
+    soft = [{"source": {"case_number": f"201{i}다1"}, "cited_as": {"quote": "q"}, "generic_change": {"quote": "x"},
+             "generic_change_cited_as_support": True} for i in range(2)]
+    two = ps.statement(ps.NONE_FOUND, "90다1234", sc, 0, soft)
+    assert "읽은 판결 중 2건(2010다1, 2011다1)은" in two and "이 판례는 각 판결에서 근거로 인용된 것으로 보이나" in two
+    one = ps.statement(ps.NONE_FOUND, "90다1234", sc, 0, soft[:1])
+    assert "이 판례는 그 판결에서 근거로 인용된 것으로 보이나" in one
+
+
 def test_clean_scan_with_no_en_banc_candidate_says_so_plainly():
     text = ps.statement(ps.NONE_FOUND, "72누207", _scope(scanned=[], later_en_banc_candidates=0, search_rows_total=3,
                                                          later_non_en_banc_citing_count=2), 0, [])

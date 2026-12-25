@@ -1385,6 +1385,11 @@ def _judge_precedent(pi, ctx) -> dict:
                 elif s == "error":
                     _add(reasons, "overruling_unchecked")
                     failed_check = overruled.get("unverifiable_reason") or "upstream_error"
+                if s != "error" and any((c or {}).get("generic_change")
+                                        for c in st.get("cited_without_change_marker") or ()):
+                    # #146: a read 전원합의체 decision declares "…판결들은 … 변경하기로 한다" without naming a case;
+                    # the prec_status statement asks to check it. Reason only: the verdict is unchanged.
+                    _add(reasons, "overruling_generic_declaration")
                 ds_status = (overruled.get("dataset_check") or {}).get("status")
                 if ds_status == "dataset_only" and s != "overruled_found":
                     # the dataset alone never concludes "overruled": it only turns a clean/unfinished scan into 확인 필요
