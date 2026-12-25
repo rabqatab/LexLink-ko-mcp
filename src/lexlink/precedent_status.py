@@ -214,6 +214,23 @@ _OPINION_HEAD_RE = re.compile(
     r"|(?P<s>다수\s*의견에\s*대한\s*보충\s*의견)")
 
 
+# a citing sentence that describes the prior case law (the view a later declaration may overrule), or a next
+# sentence that rejects it (#146 re-review S1'): such a "… 등 참조" is not a plain supporting citation
+_PRIOR_VIEW_RE = re.compile(r"(?:판시|견지|판단|해석|설시)하여\s*왔|종래|기존|그동안|이와\s*달리")
+_REJECT_NEXT_RE = re.compile(r"(?:그러나|하지만)[^.]{0,120}?"
+                             r"(?:유지하기\s*어렵|따르기\s*어렵|유지할\s*수\s*없|따를\s*수\s*없|타당하지\s*않)")
+
+
+def describes_prior_view(text: str, s: int, he: int, e: int) -> bool:
+    """Does the sentence ``text[s:e]`` (the case number ends at ``he``) describe prior case law, or is the cited
+    view rejected after it, in the same span or the next sentence? ``_SENT_END_RE`` does not end a sentence at
+    "…왔다(… 등 참조).", so the rejection is often inside ``text[he:e]``."""
+    if _PRIOR_VIEW_RE.search(text, s, e):
+        return True
+    nxt = _SENT_END_RE.search(text, e)
+    return bool(_REJECT_NEXT_RE.search(text[he:nxt.end() if nxt else len(text)]))
+
+
 def opinion_role(text: str, pos: int) -> str:
     """'majority' or 'minority' for the text at ``pos`` (default majority when no heading precedes)."""
     role = "majority"
@@ -426,7 +443,8 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
                 soft.append({"field": field, "quote": _quote(text, s, e, (hs, he))})
             else:
                 cited.append({"field": field, "quote": _quote(text, s, e, (hs, he)), "supporting": supportive,
-                              "opinion": role, "change_wording_in_minority_opinion": bool(change_after and role == "minority")})
+                              "opinion": role, "change_wording_in_minority_opinion": bool(change_after and role == "minority"),
+                              "prior_view": describes_prior_view(text, s, he, e)})
         if not generic:
             for m in _DECLARE_RE.finditer(text):
                 s, e = _sentence_around(text, m.start(), m.end())
@@ -574,10 +592,12 @@ def check_status(
             else:
                 # generic_change (#146 review M1): a "…판결들은 … 변경하기로 한다" declaration naming no case, in a
                 # decision that does not cite this case in its reasoning (only in 참조판례, or not at all), so the
-                # declaration may cover it. A supporting citation in the reasoning ("… 등 참조") ties the
-                # declaration to other cases (as for leads): None then. The status is unchanged; the statement
-                # asks to check it.
-                supported = any(c["field"] != "참조판례" and c.get("supporting") for c in found["cited"])
+                # declaration may cover it. A plain supporting citation by the majority ("… 등 참조", not in a
+                # sentence that describes prior case law or is rejected next: #146 re-review M1'/S1') ties the
+                # declaration to other cases (as for leads): None then. A dissent's citation never does.
+                # The status is unchanged; the statement asks to check it.
+                supported = any(c["field"] != "참조판례" and c.get("supporting") and c.get("opinion") == "majority"
+                                and not c.get("prior_view") for c in found["cited"])
                 cited_only.append({"source": info, "cited_as": found["cited"][0] if found["cited"] else None,
                                    "generic_change": found["generic_change"][0]
                                    if found["generic_change"] and not supported else None})
@@ -650,7 +670,10 @@ def dataset_note(status: str, ds: Optional[dict]) -> str:
     """The 확인 필요 sentence appended to a clean/unfinished statement when the local dataset says otherwise."""
     if not ds or status not in (NONE_FOUND, INCOMPLETE) or ds.get("status") not in _DATASET_DISAGREES:
         return ""
-    return (f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 변경 기록이 있습니다(status {ds['status']}) — "
+    what = {"dataset_only": "검증된 변경 기록이 있습니다",
+            "dataset_needs_check": f"확인 전 변경 기록(등급 {ds.get('grade')})이 있습니다",
+            "conflict_in_dataset": "서로 다른 기록이 있습니다"}[ds["status"]]
+    return (f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds['status']}) — "
             "원문을 확인하세요(확인 필요).")
 
 

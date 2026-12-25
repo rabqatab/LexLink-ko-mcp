@@ -230,6 +230,68 @@ def test_undirected_change_declaration_is_not_a_clean_result():
         assert ("본문에서 이 사건번호 인용을 확인하지 못했습니다" in text) is (not cites)
 
 
+_TGT = {"사건번호": "90다1234", "선고일자": "1991.01.01", "판례일련번호": "1", "판결유형": "판결", "법원명": "대법원"}
+_EB = {"사건번호": "2008다1", "선고일자": "2010.01.01", "판례일련번호": "10", "판결유형": "전원합의체 판결", "법원명": "대법원"}
+_DECL = "이와 달리 위 법리와 배치되는 취지로 판시한 대법원 판결들은 이 판결의 견해에 배치되는 범위 내에서 모두 변경하기로 한다."
+_HINT = "사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다 — 이 판례가 대상인지 확인 필요"
+
+
+def _one_body(body):
+    out = ps.check_status(key=(1990, "다", 1234), co_keys=[], case_text="90다1234", target_row=_TGT,
+                          search=lambda p: {"rows": [_TGT] if "nb" in p else [_EB], "total": 1},
+                          service=lambda pid: body)
+    assert out["overruling_status"] == ps.NONE_FOUND          # status logic unchanged
+    return out, ps.statement(out["overruling_status"], "90다1234", out["searched_scope"], 0,
+                             out["cited_without_change_marker"])
+
+
+def test_dissent_supporting_citation_does_not_hide_the_declaration_hint():
+    # #146 re-review M1' (P2): only the majority's own supporting citation ties the declaration to other cases
+    ref = "대법원 1991. 1. 1. 선고 90다1234 판결(공1991, 1)"
+    # the reviewer's body as written (a one-syllable name is not read as an opinion heading; 종래 keeps the hint)
+    out, text = _one_body({"참조판례": ref, "판례내용": "【이유】 " + _DECL + " 대법관 갑의 반대의견은 다음과 같다. "
+                           "종래 판례(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조)는 타당하다."})
+    assert out["cited_without_change_marker"][0]["generic_change"] and _HINT in text
+    # a dissent's plain supporting citation (no past-view word): the opinion alone keeps the hint
+    body = {"참조판례": ref, "판례내용": "【이유】 " + _DECL + " 대법관 홍길동의 반대의견은 다음과 같다. "
+                                    "이 법리(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조)는 타당하다."}
+    body_cites = [c for c in ps.find_evidence(body, (1990, "다", 1234))["cited"] if c["field"] == "판례내용"]
+    assert body_cites and all(c["opinion"] == "minority" and c["supporting"] and not c["prior_view"]
+                              for c in body_cites)
+    out, text = _one_body(body)
+    assert out["cited_without_change_marker"][0]["generic_change"] and _HINT in text
+
+
+def test_majority_describing_the_prior_view_keeps_the_declaration_hint():
+    # #146 re-review S1' (P1): "종래 대법원은 … 판시하여 왔다(… 등 참조). 그러나 … 유지하기 어렵다. … 변경하기로 한다"
+    body = {"참조판례": "대법원 1991. 1. 1. 선고 90다1234 판결(공1991, 1)",
+            "판례내용": "【이유】 가. 종래 대법원은 이러한 경우 손해배상책임을 부정하는 취지로 판시하여 왔다"
+                        "(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조). 나. 그러나 이러한 견해는 더 이상 유지하기 어렵다. "
+                        "다. " + _DECL}
+    out, text = _one_body(body)
+    c = [c for c in ps.find_evidence(body, (1990, "다", 1234))["cited"] if c["field"] == "판례내용"][0]
+    assert c["supporting"] and c["opinion"] == "majority" and c["prior_view"] is True
+    assert out["cited_without_change_marker"][0]["generic_change"] and _HINT in text
+    # the rejection in the next sentence alone (no past-view word in the citing sentence) also keeps it
+    body2 = {"판례내용": "【이유】 가. 이러한 경우 손해배상책임은 부정된다(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조). "
+                         "나. 그러나 이러한 견해는 더 이상 따르기 어렵다. 다. " + _DECL}
+    out2, text2 = _one_body(body2)
+    assert out2["cited_without_change_marker"][0]["generic_change"] and _HINT in text2
+
+
+def test_plain_majority_supporting_citation_still_hides_the_hint():
+    # the 2013므2250 shape: a genuine "… 등 참조" for another point next to a declaration about other cases
+    body = {"참조판례": "대법원 1991. 1. 1. 선고 90다1234 판결(공1991, 1)",
+            "판례내용": "【이유】 가. 물론 퇴직급여채권은 퇴직으로 현실화되는 것이므로(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조), "
+                        "이혼 시점에서는 어느 정도의 불확실성을 지닐 수밖에 없다. 나. " + _DECL}
+    out, text = _one_body(body)
+    assert out["cited_without_change_marker"][0]["generic_change"] is None and _HINT not in text
+    # and the real fixture: 2013므2250 cites 92다17754 as support
+    real = ps.find_evidence(DECISION, (1992, "다", 17754))
+    assert real["generic_change"]
+    assert any(c.get("supporting") and c["opinion"] == "majority" and not c["prior_view"] for c in real["cited"])
+
+
 def test_clean_scan_with_no_en_banc_candidate_says_so_plainly():
     text = ps.statement(ps.NONE_FOUND, "72누207", _scope(scanned=[], later_en_banc_candidates=0, search_rows_total=3,
                                                          later_non_en_banc_citing_count=2), 0, [])
