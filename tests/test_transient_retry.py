@@ -269,12 +269,22 @@ def test_deadline_during_the_pause_sends_and_counts_nothing(monkeypatch):
     def run():
         uc.set_retry_ceiling(5)
         uc.count_logical_call()
-        return c.get(SERVICE, dict(PARAMS), "JSON"), uc.logical_calls()
+        with uc.retry_reserve(0):         # the retry is allowed: only the deadline after the pause stops it
+            return c.get(SERVICE, dict(PARAMS), "JSON"), uc.logical_calls()
     try:
         out, logical = run()
     finally:
         uc.reset_deadline(token)
     assert len(calls) == 1 and logical == 1 and out["upstream_status"] == 503
+    # control: the same retry with time left after the pause is sent
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    c, calls = make_client([resp(503, "x"), ok])
+    token = uc.set_deadline(time.monotonic() + 10)
+    try:
+        out, logical = run()
+    finally:
+        uc.reset_deadline(token)
+    assert len(calls) == 2 and logical == 2 and out["status"] == "ok"
 
 
 @pytest.mark.unit

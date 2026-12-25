@@ -309,6 +309,31 @@ def test_law_as_of_point_mode_never_passes_its_ceiling(monkeypatch):
     assert any(e["date"] == staged_t.LATER720[0] for e in diff["errors"])
 
 
+def test_law_as_of_reserve_counts_the_current_version_comparison(monkeypatch):
+    # 오단계법: MST 750 in force from 2020 with 4 later 시행일s and a later current MST 751, so the current-version
+    # comparison is due after the loop: search + history + body (3) + 4 later bodies + comparison = 8, full.
+    # A failure on the first later body: its retry would be the 5th request with 3 bodies and the comparison still to
+    # come (9). Without the comparison's slot in the reserve the retry would be sent and the call would reach 9.
+    later = ("20210101", "20220101", "20230101", "20240101")
+    rows = [staged_t._row("750", ef, lid="007005", name="오단계법") for ef in ("20200101",) + later]
+    rows.append(staged_t._row("751", "20250101", status="현행", pub="20241201", pubno="300", lid="007005", name="오단계법"))
+    bodies = {("750", ef): {1: "제1조 a"} for ef in ("20200101",) + later}
+    bodies[("751", "20250101")] = {1: "제1조 b <개정 2024.12.1>"}
+    monkeypatch.setattr(staged_t, "ROWS", staged_t.ROWS + rows)
+    monkeypatch.setattr(staged_t, "BODIES", {**staged_t.BODIES, **bodies})
+    budget = TOOL_POLICIES["law_as_of"]["upstream_calls"]
+    fake_get = _staged_setup(monkeypatch)
+    w0 = Wire(monkeypatch, fake_get)
+    out = tool_of("law_as_of")(law_name="오단계법", as_of="20200601", article=1)
+    assert out["comparison"]["is_current_version"] is False and len(w0.sent) == budget        # full without faults
+    assert out["partial_effect"]["effective_date_diff"]["compared_dates"] == list(later)
+    w = Wire(monkeypatch, fake_get, [{"match": later_body(later[0]), "code": 503}])
+    peak = _logical_peak(monkeypatch)
+    out = tool_of("law_as_of")(law_name="오단계법", as_of="20200601", article=1)
+    assert out["status"] == "ok" and w.count(later_body(later[0])) == 1
+    assert len(w.sent) <= budget and peak[0] <= budget
+
+
 def test_law_as_of_later_body_retry_fits_when_there_is_room(monkeypatch):
     # 한단계법: search + history + body + one later body = 4; that body's retry (the 5th) is within the ceiling
     w = Wire(monkeypatch, _staged_setup(monkeypatch), [{"match": later_body(staged_t.D1), "code": 404}])
