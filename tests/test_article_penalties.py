@@ -1108,10 +1108,20 @@ def test_decree_is_searched_while_three_calls_or_fewer_were_used_and_never_above
     monkeypatch.setattr(uc, "run_counted", with_extra(3))     # 3 calls used before the decree: it is still searched
     out = tool(law_name="시험법", article=14)
     assert out["fine_schedule"] and out["upstream_calls"] <= 5
-    monkeypatch.setattr(uc, "run_counted", with_extra(4))     # 4 used: the decree would be the fifth and its body the sixth; skipped, said so
+    monkeypatch.setattr(uc, "run_counted", with_extra(4))     # 4 used: no room for a decree search (#141) ...
+    FakeClient.calls = []
+    out = tool(law_name="시험법", article=14)
+    # ... so its 현행 row comes from the law's own name search page and only its body is read (the fifth call)
+    assert out["fine_schedule"] and out["fine_schedule_source"]["decree"] == "시험법 시행령"
+    assert [p["query"] for e, p in FakeClient.calls if e == "/DRF/lawSearch.do"] == ["시험법"]
+    assert [p["MST"] for p in service_calls()] == ["5001", "5002"]
+    # without a 현행 row of the 시행령 on that page the search would be the fifth and the body the sixth: skipped, said so
+    FakeClient.rows = [LAW_ROW, {**DECREE_ROW, "현행연혁코드": "연혁"}, NO_DECREE_LAW_ROW]
+    monkeypatch.setattr(uc, "run_counted", with_extra(4))
     out = tool(law_name="시험법", article=14)
     assert out["fine_schedule"] == [] and any("호출 상한" in w for w in out["warnings"]) and out["upstream_calls"] <= 5
     assert not any("찾지 못해" in w for w in out["warnings"])
+    FakeClient.rows = [LAW_ROW, DECREE_ROW, NO_DECREE_LAW_ROW]
     monkeypatch.setattr(uc, "run_counted", with_extra(5))     # 5 used by the name step: the body would be the sixth call
     out = tool(law_name="시험법", article=14)
     assert out["status"] == "error" and out["reason"] == "CALL_BUDGET"
@@ -2347,3 +2357,62 @@ def test_attempt_statement_names_the_scope_of_the_mutatis(tool):
     st = tool(law_name="시험법", article=342)["statement"]
     assert "제344조(제329조부터 제332조까지의 미수범에 준용; 고소 관련 문구;" in st
     assert "고소 필요" not in st and "처벌 조건 조항" not in st
+
+
+def _abbreviation_client(monkeypatch, fail_law_body_once=False):
+    """FakeClient that counts its requests like LawAPIClient._get and answers the 약칭 lookup (target=law)."""
+    from lexlink import upstream_count as uc
+    from lexlink import resolver as resolver_mod
+    monkeypatch.setattr(resolver_mod, "_resolver", resolver_mod.LawNameResolver())   # cold: no learned 약칭
+    plain_get = FakeClient.get
+    failed = []
+
+    def counting_get(self, endpoint, params, response_type="JSON"):
+        uc.count_upstream_call()
+        if endpoint == "/DRF/lawSearch.do" and params.get("target") == "law":
+            FakeClient.calls.append((endpoint, dict(params)))
+            hit = [{**LAW_ROW, "법령약칭명": "시험약칭법"}] if params.get("query") == "시험약칭법" else []
+            return {"status": "ok", "request_id": "f", "upstream_type": "JSON", "raw_content": json.dumps(
+                {"LawSearch": {"target": "law", "totalCnt": str(len(hit)), "page": 1, "law": hit}}, ensure_ascii=False)}
+        if fail_law_body_once and endpoint == "/DRF/lawService.do" and str(params.get("MST")) == "5001" and not failed:
+            failed.append(1)
+            if uc.try_count_retry():      # what LawAPIClient._retry_transient does after an empty-body 404
+                uc.count_upstream_call()
+        return plain_get(self, endpoint, params, response_type)
+
+    monkeypatch.setattr(FakeClient, "get", counting_get)
+    FakeClient.rows = [{**LAW_ROW, "법령약칭명": "시험약칭법"}, DECREE_ROW, NO_DECREE_LAW_ROW]   # eflaw rows carry it too
+
+
+def _searches():
+    return [(p.get("target"), p.get("query")) for e, p in FakeClient.calls if e == "/DRF/lawSearch.do"]
+
+
+def test_abbreviation_still_reaches_the_decree_table_within_five_calls(tool, monkeypatch):
+    # #141 (정보통신망법 제44조의7): a 약칭 costs 3 name searches cold (eflaw search: 0 rows -> 약칭 lookup on target=law
+    # -> eflaw search by the official name). The 시행령's 현행 row is on that last page, so only its body is read:
+    # 3 + law body + decree body = 5, the fine table is reached and there is no "호출 상한" warning.
+    _abbreviation_client(monkeypatch)
+    out = tool(law_name="시험약칭법", article=14)
+    assert out["status"] == "ok" and out["law"]["law_name"] == "시험법"
+    assert _searches() == [("eflaw", "시험약칭법"), ("law", "시험약칭법"), ("eflaw", "시험법")]   # no 시행령 search
+    assert [p["MST"] for p in service_calls()] == ["5001", "5002"]
+    assert out["fine_schedule"] and out["fine_schedule_source"]["decree"] == "시험법 시행령"
+    assert out["fine_schedule_source"]["mst"] == "5002"
+    assert not any("호출 상한" in w for w in out["warnings"])
+    assert any("법령약칭명" in w for w in out["warnings"])
+    assert out["upstream_calls"] == 5 == TOOL_POLICIES["article_penalties"]["upstream_calls"]
+    # an official name keeps its usual path: name search, law body, 시행령 search, 시행령 body (4)
+    FakeClient.calls = []
+    out = tool(law_name="시험법", article=14)
+    assert _searches() == [("eflaw", "시험법"), ("eflaw", "시험법 시행령")] and out["upstream_calls"] == 4
+    assert out["fine_schedule"]
+
+
+def test_abbreviation_with_a_retried_law_body_stays_within_five(tool, monkeypatch):
+    # #141: the 법률 body is retried once (the 5th call), so the 시행령 body would be the 6th: not read, said so
+    _abbreviation_client(monkeypatch, fail_law_body_once=True)
+    out = tool(law_name="시험약칭법", article=14)
+    assert out["status"] == "ok" and out["upstream_calls"] == 5
+    assert [p["MST"] for p in service_calls()] == ["5001"]
+    assert out["fine_schedule"] == [] and any("호출 상한" in w for w in out["warnings"])

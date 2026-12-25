@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .upstream_count import count_upstream_call, current_deadline
+from .upstream_count import count_upstream_call, current_deadline, try_count_retry
 from .oc_context import oc_source, secret_ocs
 from .errors import ErrorCode, create_error_response, get_http_error_hints
 
@@ -567,6 +567,18 @@ class DeadlineTimeout(httpx.TimeoutException):
 WORKER_READ_TIMEOUT_S = 30.0
 _REQUEST_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="lexlink-http")
 
+# #141: law.go.kr now and then answers a valid request with an empty-body 404 or a 5xx (seen on lawService, the same
+# URL answering 200 right after). LawAPIClient.get sends such a request once more after this pause, within the
+# calling tool's logical request cap (upstream_count.try_count_retry); no retry when the cap or the time budget has
+# no room for it.
+TRANSIENT_RETRY_BACKOFF_S = 0.7
+
+
+def _is_transient_failure(response: httpx.Response) -> bool:
+    """A 5xx, or a 404 with an empty body (an unknown path has an error page): worth one retry."""
+    code = response.status_code
+    return 500 <= code < 600 or (code == 404 and not response.content.strip())
+
 
 class LawAPIClient:
     """HTTP client for law.go.kr API with error handling and logging."""
@@ -723,6 +735,7 @@ class LawAPIClient:
 
         try:
             response = self._get(url)
+            response = self._retry_transient(response, url, request_id)
             response.raise_for_status()
             response = self._follow_antibot(response)
 
@@ -800,6 +813,31 @@ class LawAPIClient:
                 ],
                 request_id=request_id,
             )
+
+    def _retry_transient(self, response: httpx.Response, url: str, request_id: str) -> httpx.Response:
+        """One more try of ``url`` after a transient failure (#141: empty-body 404, 5xx), else ``response`` as is.
+
+        The retry is a counted request (request log and the tool's logical count). It is not sent when the tool's
+        cap leaves no room for it or the context deadline is too close; a retry that times out or fails to connect
+        gives back the first answer, so the caller sees the error it saw before."""
+        if not _is_transient_failure(response):
+            return response
+        ctx_deadline = current_deadline()
+        if ctx_deadline is not None and ctx_deadline - time.monotonic() < TRANSIENT_RETRY_BACKOFF_S + 1.0:
+            return response
+        if not try_count_retry():
+            logger.info("API transient error not retried: the tool's upstream call cap is reached",
+                        extra={"request_id": request_id, "status_code": response.status_code})
+            return response
+        logger.warning(
+            f"API HTTP Error: {response.status_code} (transient, retrying once)",
+            extra={"request_id": request_id, "status_code": response.status_code},
+        )
+        time.sleep(TRANSIENT_RETRY_BACKOFF_S)
+        try:
+            return self._get(url)
+        except httpx.HTTPError:   # timeout / connection failure on the retry: keep the first answer
+            return response
 
     def _follow_antibot(self, response: httpx.Response, max_hops: int = 3) -> httpx.Response:
         """

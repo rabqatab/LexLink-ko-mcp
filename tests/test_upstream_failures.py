@@ -60,10 +60,14 @@ def timeout(req):
     raise httpx.ReadTimeout("slow", request=req)
 
 
+_S500, _S503 = status(500), status(503)
+RETRIED = (_S500, _S503)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("bad, code", [
-    (status(500), "UPSTREAM_ERROR"),
-    (status(503), "UPSTREAM_ERROR"),
+    (_S500, "UPSTREAM_ERROR"),
+    (_S503, "UPSTREAM_ERROR"),
     (timeout, "TIMEOUT"),
     (ok(GOOD[:80]), "UPSTREAM_ERROR"),              # JSON cut off in the middle
     (ok('{"LawSearch":{"law":[{"a":'), "UPSTREAM_ERROR"),
@@ -71,16 +75,19 @@ def timeout(req):
     (ok(""), "EMPTY_RESPONSE"),
 ])
 def test_failure_is_structured_and_not_cached(monkeypatch, bad, code):
-    tool, calls = make_tool(monkeypatch, [bad, bad, ok(GOOD)])
+    monkeypatch.setattr("lexlink.client.TRANSIENT_RETRY_BACKOFF_S", 0)
+    sends = 2 if bad in RETRIED else 1                # #141: a 5xx is sent once more (and fails again here)
+    tool, calls = make_tool(monkeypatch, [bad] * (2 * sends) + [ok(GOOD)])
     first = tool(query="민법")
     assert first["status"] == "error" and first["error_code"] == code and first["message"]
     assert FAKE_OC not in json.dumps(first, ensure_ascii=False)
+    assert len(calls) == sends
     tool(query="민법")
-    assert len(calls) == 2                            # the failure was not served from the cache
+    assert len(calls) == 2 * sends                    # the failure was not served from the cache
     good = tool(query="민법")
-    assert good["status"] == "ok" and len(calls) == 3
+    assert good["status"] == "ok" and len(calls) == 2 * sends + 1
     tool(query="민법")
-    assert len(calls) == 3                            # a good response is cached
+    assert len(calls) == 2 * sends + 1                # a good response is cached
 
 
 @pytest.mark.unit

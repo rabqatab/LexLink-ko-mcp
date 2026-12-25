@@ -125,7 +125,7 @@ def count_logical_call() -> None:
     counter = _logical.get()
     if counter is not None:
         counter[0] += 1
-        if len(counter) > 1 and counter[1] is not None and counter[0] > counter[1]:
+        if counter[1] is not None and counter[0] > counter[1]:
             raise CallCapExceeded(counter[1])
 
 
@@ -140,8 +140,30 @@ def set_call_cap(cap: Optional[int]) -> None:
     """Cap (or, with None, uncap) the logical requests of the innermost ``with_logical_counter`` call."""
     counter = _logical.get()
     if counter is not None:
-        del counter[1:]
-        counter.append(cap)
+        counter[1] = cap
+
+
+def set_retry_ceiling(ceiling: Optional[int]) -> None:
+    """Most logical requests a retry may bring the innermost ``with_logical_counter`` call to (#141), for a tool
+    that keeps its declared upstream_calls by counting itself instead of a hard ``set_call_cap``. Unlike the cap
+    it never raises: a retry past it is simply not sent."""
+    counter = _logical.get()
+    if counter is not None:
+        counter[2] = ceiling
+
+
+def try_count_retry() -> bool:
+    """Count one transient-failure retry (#141) as a logical request when the call's cap (``set_call_cap``, else
+    ``set_retry_ceiling``) leaves room for it; False (nothing counted) when it does not. Outside
+    ``with_logical_counter`` there is no cap and the retry is allowed."""
+    counter = _logical.get()
+    if counter is None:
+        return True
+    limit = counter[1] if counter[1] is not None else counter[2]
+    if limit is not None and counter[0] + 1 > limit:
+        return False
+    counter[0] += 1
+    return True
 
 
 def logical_calls() -> Optional[int]:
@@ -156,7 +178,7 @@ def with_logical_counter(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        token = _logical.set([0])
+        token = _logical.set([0, None, None])   # [count, hard cap, retry ceiling]
         try:
             return fn(*args, **kwargs)
         finally:
