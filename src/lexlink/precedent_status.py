@@ -216,15 +216,19 @@ _OPINION_HEAD_RE = re.compile(
 
 # a citing sentence that describes the prior case law (the view a later declaration may overrule), or a next
 # sentence that rejects it (#146 re-review S1'): such a "… 등 참조" is not a plain supporting citation
-_PRIOR_VIEW_RE = re.compile(r"(?:판시|견지|판단|해석|설시)하여\s*왔|종래|기존|그동안|이와\s*달리")
+# (#146 third review: used only to choose the wording of the generic_change hint, never to drop it)
+_PRIOR_VIEW_RE = re.compile(r"(?:판시|견지|판단|해석|설시)하여\s*왔|보아\s*왔|판시한\s*바|판시하였|취지로\s*판시"
+                            r"|종래|기존|그동안|이와\s*달리")
 _REJECT_NEXT_RE = re.compile(r"(?:그러나|하지만)[^.]{0,120}?"
-                             r"(?:유지하기\s*어렵|따르기\s*어렵|유지할\s*수\s*없|따를\s*수\s*없|타당하지\s*않)")
+                             r"(?:유지하기\s*어렵|따르기\s*어렵|유지할\s*수\s*없|따를\s*수\s*없|타당하지\s*않)"
+                             r"|유지될\s*수\s*없|찬성할\s*수\s*없|재검토|변경되어야")
 
 
 def describes_prior_view(text: str, s: int, he: int, e: int) -> bool:
     """Does the sentence ``text[s:e]`` (the case number ends at ``he``) describe prior case law, or is the cited
     view rejected after it, in the same span or the next sentence? ``_SENT_END_RE`` does not end a sentence at
-    "…왔다(… 등 참조).", so the rejection is often inside ``text[he:e]``."""
+    "…왔다(… 등 참조).", so the rejection is often inside ``text[he:e]``. The span can run on into the
+    declaration itself; that only gives the stronger wording (over-hints), never a dropped hint."""
     if _PRIOR_VIEW_RE.search(text, s, e):
         return True
     nxt = _SENT_END_RE.search(text, e)
@@ -590,17 +594,17 @@ def check_status(
             if found["generic_change"] and departed:
                 leads.append({"source": info, "cited_as": departed[0], "generic_change": found["generic_change"][0]})
             else:
-                # generic_change (#146 review M1): a "…판결들은 … 변경하기로 한다" declaration naming no case, in a
-                # decision that does not cite this case in its reasoning (only in 참조판례, or not at all), so the
-                # declaration may cover it. A plain supporting citation by the majority ("… 등 참조", not in a
-                # sentence that describes prior case law or is rejected next: #146 re-review M1'/S1') ties the
-                # declaration to other cases (as for leads): None then. A dissent's citation never does.
-                # The status is unchanged; the statement asks to check it.
+                # generic_change (#146): a "…판결들은 … 변경하기로 한다" declaration naming no case may cover this
+                # case, so it is always kept and the statement always asks to check it (fail-safe: opinion headings
+                # and past-view wording cannot be read reliably enough to drop it). generic_change_cited_as_support:
+                # the majority cites this case as plain support ("… 등 참조", prior_view false), which only softens
+                # the wording. The status is unchanged.
                 supported = any(c["field"] != "참조판례" and c.get("supporting") and c.get("opinion") == "majority"
                                 and not c.get("prior_view") for c in found["cited"])
+                generic = found["generic_change"][0] if found["generic_change"] else None
                 cited_only.append({"source": info, "cited_as": found["cited"][0] if found["cited"] else None,
-                                   "generic_change": found["generic_change"][0]
-                                   if found["generic_change"] and not supported else None})
+                                   "generic_change": generic,
+                                   "generic_change_cited_as_support": bool(generic and supported)})
 
     target_unresolved = target_row is None
     incomplete = bool(truncated_list or not_scanned or unscannable or unreadable)
@@ -688,10 +692,18 @@ def _read_details(scope: dict, cited: list) -> str:
         out += f" 그중 {citing}건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker)."
     if rest > 0:
         out += f" {'나머지' if citing else '그중'} {rest}건은 본문에서 이 사건번호 인용을 확인하지 못했습니다."
-    if generic:
-        names = ", ".join((c.get("source") or {}).get("case_number", "") for c in generic[:3])
-        out += (f" 읽은 판결 중 {len(generic)}건({names})은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다 — "
+    strong = [c for c in generic if not c.get("generic_change_cited_as_support")]
+    soft = [c for c in generic if c.get("generic_change_cited_as_support")]
+
+    def names(items):
+        return ", ".join((c.get("source") or {}).get("case_number", "") for c in items[:3])
+    if strong:
+        out += (f" 읽은 판결 중 {len(strong)}건({names(strong)})은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다 — "
                 "이 판례가 대상인지 확인 필요(cited_without_change_marker[].generic_change).")
+    if soft:
+        out += (f" 읽은 판결 중 {len(soft)}건({names(soft)})은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. "
+                "이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
+                "(cited_without_change_marker[].generic_change).")
     other = scope.get("later_non_en_banc_citing_count") or 0
     if other:
         out += f" 전원합의체가 아닌 이후 인용 판결 {other}건은 읽지 않았습니다(later_non_en_banc_citing_count)."

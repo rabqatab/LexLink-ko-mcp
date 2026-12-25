@@ -591,7 +591,7 @@ def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tm
     # #146 review S1: the clean statement carries no 확인 필요 of its own; a disagreeing dataset_check adds one
     st, svc = status
     base = st(case_number="92다17754")
-    assert base["overruling_status"] == ps.NONE_FOUND and "확인 필요" not in base["statement"]
+    assert base["overruling_status"] == ps.NONE_FOUND and "로컬 데이터셋" not in base["statement"]
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02(edge_status, overruled="92다17754"))))
     get_cache().invalidate()
     out = st(case_number="92다17754")

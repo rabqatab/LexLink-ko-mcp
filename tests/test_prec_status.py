@@ -156,9 +156,15 @@ def test_cited_without_marker_is_not_overruled(status):
     assert out["statement"] == (
         "92다17754: 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결 1건(후보 1건 전부)을 읽었고, "
         "이 판례를 지목한 변경 표시((변경)/(폐기) 또는 같은 문장의 변경한다)는 0건입니다. "
-        "그중 1건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker). " + ps.NONE_FOUND_SCOPE)
-    assert out["cited_without_change_marker"][0]["generic_change"] is None
-    assert "확인 필요" not in out["statement"] and "뜻이 아닙니다" not in out["statement"]
+        "그중 1건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker). "
+        "읽은 판결 중 1건(2013므2250)은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. "
+        "이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 보이나, 변경 대상인지 확인 필요"
+        "(cited_without_change_marker[].generic_change). " + ps.NONE_FOUND_SCOPE)
+    # #146 third review: 2013므2250 declares "…대법원판결들은 … 변경한다" without naming a case (it is about the
+    # 퇴직급여 cases such as 94므1713) and cites 92다17754 as support: the hint is kept, in the soft wording
+    item = out["cited_without_change_marker"][0]
+    assert item["generic_change"] and item["generic_change_cited_as_support"] is True
+    assert "뜻이 아닙니다" not in out["statement"]
     assert not any("뜻이 아닙니다" in c for c in out["caveats"])
     assert out["caveats"][-1].startswith("no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다")
     assert out["overruling_status"] != "not_overruled"
@@ -279,17 +285,70 @@ def test_majority_describing_the_prior_view_keeps_the_declaration_hint():
     assert out2["cited_without_change_marker"][0]["generic_change"] and _HINT in text2
 
 
-def test_plain_majority_supporting_citation_still_hides_the_hint():
-    # the 2013므2250 shape: a genuine "… 등 참조" for another point next to a declaration about other cases
+_SOFT = ("사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다. 이 판례는 그 판결 다수의견에서 근거로 인용된 것으로 "
+         "보이나, 변경 대상인지 확인 필요(cited_without_change_marker[].generic_change).")
+
+
+def test_plain_majority_supporting_citation_softens_but_keeps_the_hint():
+    # the 2013므2250 shape: a genuine "… 등 참조" for another point next to a declaration about other cases.
+    # #146 third review: fail-safe, the hint is never dropped; a plain majority support only softens it
     body = {"참조판례": "대법원 1991. 1. 1. 선고 90다1234 판결(공1991, 1)",
             "판례내용": "【이유】 가. 물론 퇴직급여채권은 퇴직으로 현실화되는 것이므로(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조), "
                         "이혼 시점에서는 어느 정도의 불확실성을 지닐 수밖에 없다. 나. " + _DECL}
     out, text = _one_body(body)
-    assert out["cited_without_change_marker"][0]["generic_change"] is None and _HINT not in text
+    item = out["cited_without_change_marker"][0]
+    assert item["generic_change"] and item["generic_change_cited_as_support"] is True
+    assert _SOFT in text and _HINT not in text
     # and the real fixture: 2013므2250 cites 92다17754 as support
     real = ps.find_evidence(DECISION, (1992, "다", 17754))
     assert real["generic_change"]
     assert any(c.get("supporting") and c["opinion"] == "majority" and not c["prior_view"] for c in real["cited"])
+
+
+_C = "(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조)"
+
+
+@pytest.mark.parametrize("heading", ["대법원판사 이일규의 반대의견은 다음과 같다.", "4. 반대의견은 다음과 같다.",
+                                     "대법관 남궁가나다의 반대의견은 다음과 같다.", "대법관 김갑동의 반대의견은 다음과 같다."])
+def test_every_dissent_form_carries_a_hint(heading):
+    # #146 third review: an opinion heading the parser does not read (old title, no name, a long name) counts
+    # as the majority, so it gets the soft wording; a recognised dissent gets the strong one. Never no hint.
+    body = {"판례내용": "【이유】 가. 원심 판단은 정당하다. 다. " + _DECL + " " + heading
+                        + " 채권자는 손해배상을 청구할 수 없다" + _C + "."}
+    out, text = _one_body(body)
+    item = out["cited_without_change_marker"][0]
+    assert item["generic_change"]
+    recognised = ps.find_evidence(body, (1990, "다", 1234))["cited"][0]["opinion"] == "minority"
+    assert (_HINT in text) is recognised and (_SOFT in text) is (not recognised)
+    assert "확인 필요" in text
+
+
+@pytest.mark.parametrize("view", [
+    "대법원은 이러한 경우 손해배상을 청구할 수 없다고 보아 왔다" + _C + ". 나. 그러나 이러한 견해는 더 이상 유지될 수 없다.",
+    "대법원은 이러한 경우 손해배상을 청구할 수 없다는 취지로 판시하였다" + _C + ". 나. 이러한 판례의 태도는 재검토되어야 한다.",
+    "대법원은 이러한 경우 손해배상을 청구할 수 없다고 판시한 바 있다" + _C + ". 나. 그러나 위 견해에는 찬성할 수 없다.",
+])
+def test_past_view_phrasings_get_the_strong_hint(view):
+    out, text = _one_body({"판례내용": "【이유】 가. " + view + " 다. " + _DECL})
+    c = [c for c in ps.find_evidence({"판례내용": "【이유】 가. " + view}, (1990, "다", 1234))["cited"]][0]
+    assert c["prior_view"] is True
+    assert out["cited_without_change_marker"][0]["generic_change_cited_as_support"] is False and _HINT in text
+
+
+@pytest.mark.parametrize("word,after", [
+    ("보아 왔다", False), ("판시한 바 있다", False), ("판시하였다", False), ("취지로 판시", False), ("판시하여 왔다", False),
+    ("견지하여 왔다", False), ("종래", False), ("기존", False), ("그동안", False), ("이와 달리", False),
+    # rejections count after the citation (same span or next sentence)
+    ("유지될 수 없다", True), ("찬성할 수 없다", True), ("재검토되어야 한다", True), ("변경되어야 한다", True),
+    ("그러나 유지하기 어렵다", True), ("그러나 따르기 어렵다", True)])
+def test_prior_view_words_are_pinned(word, after):
+    cite = "(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조)"
+    text = (f"가. 손해배상을 청구할 수 없다{cite}. 나. 이 견해는 {word}." if after
+            else f"가. 손해배상을 청구할 수 없다 {word}{cite} 끝이다.")
+    hs = text.index("90다1234")
+    assert ps.describes_prior_view(text, 0, hs + 7, text.index("끝이다.") + 4 if not after else text.index("나.")) is True
+    plain = "가. 손해배상을 청구할 수 있다(대법원 1991. 1. 1. 선고 90다1234 판결 등 참조) 끝이다."
+    assert ps.describes_prior_view(plain, 0, plain.index("90다1234") + 7, len(plain)) is False
 
 
 def test_clean_scan_with_no_en_banc_candidate_says_so_plainly():
