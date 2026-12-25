@@ -174,7 +174,7 @@ def _under_cap(fn, *, cap=None, ceiling=None, used=0, reserve=_UNSET):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kw", [{"cap": 5, "reserve": 0}, {"ceiling": 5}, {"ceiling": 5, "reserve": 0}])
+@pytest.mark.parametrize("kw", [{"cap": 5, "reserve": 0}, {"ceiling": 5, "reserve": 0}, {"cap": 5, "ceiling": 8, "reserve": 0}])
 def test_retry_counts_toward_the_logical_cap(kw):
     c, calls = make_client([resp(404), ok])
     out, logical = _under_cap(lambda: c.get(SERVICE, dict(PARAMS), "JSON"), used=4, **kw)
@@ -188,6 +188,8 @@ def test_retry_counts_toward_the_logical_cap(kw):
     {"cap": 5, "used": 1, "reserve": None},
     {"cap": 5, "used": 3, "reserve": 2},     # 3 sent + this retry + 2 promised > 5
     {"ceiling": 5, "used": 3, "reserve": 2},
+    {"ceiling": 5, "used": 1},               # ceiling, reserve unknown: no retry either (#141 review M1)
+    {"ceiling": 5, "used": 1, "reserve": None},
 ])
 def test_no_retry_without_room_and_the_original_error_comes_back(kw):
     used = kw["used"]

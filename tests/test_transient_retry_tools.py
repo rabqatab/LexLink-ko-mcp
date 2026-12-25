@@ -19,6 +19,7 @@ import test_annex_as_of as annex_t
 import test_article_diff_by_date as diff_t
 import test_article_penalties as pen_t
 import test_law_as_of as asof_t
+import test_as_of_effective_date_diff as staged_t
 import test_law_hierarchy as hier_t
 
 pytestmark = pytest.mark.unit
@@ -193,6 +194,35 @@ def test_penalties_decree_body_retry_fits_for_an_official_name(monkeypatch):
     assert out["upstream_calls"] == 5        # name 1 + body 1 + 시행령 search 1 + body 1 + retry 1
 
 
+def is_decree_search(e, p):
+    return e == "/DRF/lawSearch.do" and (p.get("query") or "").endswith("시행령")
+
+
+def test_penalties_decree_search_retry_keeps_one_slot_for_the_body(monkeypatch):
+    # name 1 + law body 1 + 시행령 search (3rd) fails once: its retry (4th) leaves the 5th for the 시행령 body
+    fake_get = _pen_setup(monkeypatch)
+    w = Wire(monkeypatch, fake_get, [{"match": is_decree_search, "code": 503}])
+    out = tool_of("article_penalties")(law_name="시험법", article=14)
+    assert out["status"] == "ok" and out["fine_schedule"] and w.count(is_decree_search) == 2
+    assert out["upstream_calls"] == 5
+
+
+def test_penalties_decree_search_retry_refused_when_the_body_would_not_fit(monkeypatch):
+    # the law body is retried (4 logical before the 시행령 search); a 시행령 search retry would be the 5th and leave
+    # no room for the body. The per-call allowance is widened to two retries here so that only the reserve decides.
+    from lexlink import upstream_count as uc
+    fake_get = _pen_setup(monkeypatch)
+    w = Wire(monkeypatch, fake_get, [{"match": is_service("5001"), "code": 503},
+                                     {"match": is_decree_search, "code": 503}])
+    token = uc._retry_scope.set([-1])        # an outer scope with two retries left: the tool keeps it
+    try:
+        out = tool_of("article_penalties")(law_name="시험법", article=14)
+    finally:
+        uc._retry_scope.reset(token)
+    assert w.count(is_service("5001")) == 2 and w.count(is_decree_search) == 1
+    assert out["status"] == "ok" and out["fine_schedule"] == [] and len(w.sent) <= 5
+
+
 def test_penalties_name_search_retry_is_not_sent(monkeypatch):
     # how many name searches follow is unknown: a retry there could cost the body (manual CALL_BUDGET)
     fake_get = _pen_setup(monkeypatch, abbreviation=True)
@@ -242,14 +272,66 @@ def _asof_setup(monkeypatch):
     return lambda e, p: fake.get(e, p)
 
 
-@pytest.mark.parametrize("ceiling, retried", [(3, True), (2, False)])
+def _staged_setup(monkeypatch):
+    monkeypatch.setattr(server_mod, "_today", lambda: staged_t.TODAY)
+    staged_t.FakeClient.calls, staged_t.FakeClient.fail_full = [], {}
+    fake = staged_t.FakeClient()
+    return lambda e, p: fake.get(e, p)
+
+
+def _logical_peak(monkeypatch):
+    """Highest logical request count seen at any HTTP request of the call."""
+    from lexlink import upstream_count as uc
+    peak = [0]
+    real = LawAPIClient._get
+
+    def spy(self, url, **kw):
+        peak[0] = max(peak[0], uc.logical_calls() or 0)
+        return real(self, url, **kw)
+    monkeypatch.setattr(LawAPIClient, "_get", spy)
+    return peak
+
+
+def later_body(ef):
+    return lambda e, p: e == "/DRF/lawService.do" and not p.get("JO") and p.get("efYd") == ef
+
+
+def test_law_as_of_point_mode_never_passes_its_ceiling(monkeypatch):
+    # review M1: 다단계법 plans every body the ceiling leaves (search + history + body + 5 later bodies = 8); a
+    # transient failure on the first later body is not retried, since the bodies after it fill the ceiling
+    budget = TOOL_POLICIES["law_as_of"]["upstream_calls"]
+    w = Wire(monkeypatch, _staged_setup(monkeypatch), [{"match": later_body(staged_t.LATER720[0]), "code": 503}])
+    peak = _logical_peak(monkeypatch)
+    out = tool_of("law_as_of")(law_name="다단계법", as_of=staged_t.TODAY, article=1)
+    assert out["status"] == "ok" and len(w.sent) == budget and peak[0] <= budget
+    assert w.count(later_body(staged_t.LATER720[0])) == 1
+    diff = out["partial_effect"]["effective_date_diff"]
+    assert any(e["date"] == staged_t.LATER720[0] for e in diff["errors"])
+
+
+def test_law_as_of_later_body_retry_fits_when_there_is_room(monkeypatch):
+    # 한단계법: search + history + body + one later body = 4; that body's retry (the 5th) is within the ceiling
+    w = Wire(monkeypatch, _staged_setup(monkeypatch), [{"match": later_body(staged_t.D1), "code": 404}])
+    out = tool_of("law_as_of")(law_name="한단계법", as_of=staged_t.TODAY, article=1)
+    assert out["status"] == "ok" and w.count(later_body(staged_t.D1)) == 2
+    assert out["partial_effect"]["effective_date_diff"]["compared_dates"] == [staged_t.D1]
+
+
+@pytest.mark.parametrize("ceiling, retried", [(5, True), (4, False)])
 def test_law_as_of_retry_within_its_ceiling(monkeypatch, ceiling, retried):
-    # header only: name search 1 + history 1; the history retry is the 3rd logical request
+    # 한단계법 with the declared calls set to 5 / 4: the later body's retry would be the 5th logical request
     monkeypatch.setitem(TOOL_POLICIES["law_as_of"], "upstream_calls", ceiling)   # read when the server is built
+    w = Wire(monkeypatch, _staged_setup(monkeypatch), [{"match": later_body(staged_t.D1), "code": 503}])
+    out = tool_of("law_as_of")(law_name="한단계법", as_of=staged_t.TODAY, article=1)
+    assert out["status"] == "ok" and w.count(later_body(staged_t.D1)) == (2 if retried else 1)
+    assert (out["partial_effect"]["effective_date_diff"]["compared_dates"] == [staged_t.D1]) is retried
+
+
+def test_law_as_of_history_retry_is_not_sent(monkeypatch):
+    # what follows the history is not counted in advance: no retry there, the history failure stands
     w = Wire(monkeypatch, _asof_setup(monkeypatch), [{"match": is_lid, "code": 503}])
     out = tool_of("law_as_of")(law_name=asof_t.T, as_of="20160101")
-    assert w.count(is_lid) == (2 if retried else 1)
-    assert (out["status"] == "ok") is retried
+    assert out["status"] == "error" and w.count(is_lid) == 1
 
 
 def test_law_as_of_period_mode_gets_one_retry_per_call(monkeypatch):

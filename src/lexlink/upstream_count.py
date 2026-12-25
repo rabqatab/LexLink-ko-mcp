@@ -158,8 +158,9 @@ _NO_ROOM = float("inf")
 class retry_reserve:
     """Context manager (#141): within it, a transient-failure retry must leave ``n`` logical requests of the cap
     (or retry ceiling) for what the caller still has to send after the current request. ``None`` = unknown: no
-    retry under a hard cap. Outside it the reserve is unknown under a hard ``set_call_cap`` (no retry: a retry
-    could take a slot a later step needs and turn a good answer into CALL_BUDGET) and 0 under a ceiling only."""
+    retry at all under a cap or a ceiling. Outside it the reserve is unknown too (a retry could take a slot a later
+    step needs: CALL_BUDGET under a hard ``set_call_cap``, a request past the ceiling otherwise), so a capped tool
+    retries only where it opts in with the count it knows."""
 
     def __init__(self, n: Optional[int]):
         self.n = _NO_ROOM if n is None else n
@@ -210,9 +211,7 @@ def retry_allowed() -> bool:
         limit = counter[1] if counter[1] is not None else counter[2]
     if limit is None:
         return True       # no cap: the declared upstream_calls + 1 at worst
-    reserve = counter[3]
-    if reserve is None:
-        reserve = _NO_ROOM if counter[1] is not None else 0
+    reserve = _NO_ROOM if counter[3] is None else counter[3]
     return counter[0] + 1 + reserve <= limit
 
 

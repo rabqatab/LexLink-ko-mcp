@@ -6717,8 +6717,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
                     f"{s['law_id']}({s['law_type']}{', 현행 행 없음(검색 첫 쪽 기준)' if s['law_id'] in resolved.get('same_name_no_current_row', ()) else ''})"
                     for s in resolved["same_name_laws"]))
-        result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
-                             response_type="JSON", sections="full")
+        with retry_reserve(0):   # #141: lsStmd is the last request
+            result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
+                                 response_type="JSON", sections="full")
         if result.get("status") != "ok":
             return result
         try:
@@ -7263,6 +7264,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             want_dec = normalize_law_name(f"{law_label} 시행령")
             dec_rows = [r for r in (info.get("page_rows") or []) if r.get("현행연혁코드") == "현행"
                         and normalize_law_name(r.get("법령명한글")) == want_dec and r.get("법령일련번호")]
+            # (#141 review N1) the page may be full (정보통신망법: 100 of 171 rows), so a second 현행 법령ID of the very
+            # same "<law> 시행령" name could in principle sit beyond it; current law names are unique, and requiring a
+            # non-full page would switch this off for the very case it is for
             if len({str(r.get("법령ID") or "") for r in dec_rows}) == 1:
                 drow = pick_current_version(dec_rows)
                 page_decree = {"status": "ok", "current": drow, "law_id": str(drow.get("법령ID") or ""),
@@ -9437,10 +9441,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 paid = [x for x in own_later_dates if x not in free]   # earliest first: nearest to D
                 todo = sorted(free + paid[:budget])
                 diff["not_compared"] = paid[budget:]
+                paid_todo = [x for x in todo if x not in free]
                 for x in todo:
                     # the whole body only: the JO lookup ignores efYd for a later 시행일 (see _fetch_uncached)
+                    # #141: a retry must leave room for the planned bodies after this one and the comparison
+                    left_after = len(paid_todo) - (paid_todo.index(x) + 1 if x in paid_todo else 0)
                     try:
-                        res_ = full_body(mst, x)
+                        with retry_reserve(left_after + (1 if comparison_needed else 0)):
+                            res_ = full_body(mst, x)
                         state, later_art = article_from_full(res_, x)
                     except Exception:   # never fail the lookup because of the comparison
                         diff["errors"].append({"date": x, "reason": ErrorCode.UPSTREAM_ERROR})
