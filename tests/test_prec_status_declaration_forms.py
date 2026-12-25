@@ -157,3 +157,158 @@ def test_generic_declaration_in_baida_form_is_a_generic_change():
     out, text = scan({"판례내용": body})
     assert out["cited_without_change_marker"][0]["generic_change"]
     assert "확인 필요" in text
+
+
+# ---- review of cd469be ------------------------------------------------------------------------------------------
+
+B = "1976.5.11. 선고 75도823 판결"
+
+
+def _fe(body, no="62다836"):
+    return ps.find_evidence({"판례내용": body}, ps.parse_target(no)[0])
+
+
+def _lead_free(body, no="62다836"):
+    f = _fe(body, no)
+    return f["explicit"] == [] and f["unparsed_change"] == []
+
+
+@pytest.mark.parametrize("body", [
+    # M1: a supporting citation whose "…참조)." does not end the sentence for _SENT_END_RE
+    f"이러한 법리는 확립되어 있다({CITE} 등 참조). 이와 달리 {B}은 이 판결의 견해에 배치되는 범위에서 이를 변경하기로 한다.",
+    f"이러한 법리는 확립되어 있다({CITE} 등 참조). 이와 달리 {B}은 이를 폐기하는 바이다.",
+    f"당원의 견해는 이와 같으며({CITE} 각 참조) 지금도 이를 변경할 필요를 느끼지 않으며, 위 견해와 배치되는 {B}은 이를 폐기하기로 한다.",
+    f"이러한 법리는 확립되어 있다({CITE} 등 참조). 이와 달리 판단한 종전 판결들은 이 판결의 견해에 배치되는 범위에서 이를 변경하기로 한다.",
+    f"이는 확립된 법리이다(대법원 {CITE} 등 참조). 이와 다른 {B}은 변경한다.",
+])
+def test_supporting_citation_is_never_a_lead(body):
+    assert _lead_free(body)
+    assert scan({"판례내용": body})[0]["overruling_status"] == ps.NONE_FOUND
+
+
+def test_citation_close_ends_the_fail_safe_span():
+    # not marked 참조, but the parenthesis closes the sentence: the next sentence's verb is not this case's
+    body = f"이러한 법리는 확립되어 있다({CITE} 등). 이와 달리 {B}은 이를 폐기하는 바이다."
+    assert _fe(body)["unparsed_change"] == []
+
+
+def test_keep_words_before_the_verb_block_the_lead():
+    body = f"당원은 {CITE}의 견해를 지금도 변경할 필요를 느끼지 않으며 이를 그대로 유지하기로 하고, 이와 다른 판결들은 이를 폐기하기로 한다."
+    assert _lead_free(body)
+
+
+@pytest.mark.parametrize("body", [
+    f"대법원 {CITE}은 그대로 유지하되 {B}은 폐기하는 바이다.",
+    f"대법원 {CITE}은 정당하므로 유지하기로 하고 {B}은 이를 폐기하기로 한다.",
+    f"대법원 {CITE}은 이 사건에 적절한 선례가 될 수 없고, 이와 다른 견해인 {B}은 폐기하는 바이다.",
+    f"대법원 {CITE}은 이 사건에 적절한 선례가 될 수 없고, 이와 다른 견해를 취한 판결들은 모두 폐기하는 바이다.",
+    f"대법원 {CITE}은 이 사건과 사안을 달리하여 적절하지 아니하고, 이 판결과 견해를 달리한 {B}은 이를 폐기하는 바이다.",
+    f"위 {CITE}을 인용한 판례들은 이 판결로써 모두 폐기하는 바이다.",
+    f"위 {CITE}을 인용한 판례들은 이 판결로써 모두 폐기한다.",
+    f"위 {CITE}을 인용한 {B} 등은 폐기하는 바이다.",
+])
+def test_kept_distinguished_or_modifier_case_is_neither_evidence_nor_lead(body):
+    assert _lead_free(body), body
+
+
+def test_by_this_decision_between_two_cases_is_not_list_filler():
+    assert _fe(f"대법원 {CITE}과 본 판결로서 {B}은 폐기하는 바이다.")["explicit"] == []
+
+
+def test_the_later_case_of_a_kept_and_changed_pair_is_still_found():
+    assert _fe(f"대법원 {CITE}은 그대로 유지하되 {B}은 폐기하는 바이다.", "75도823")["explicit"]
+    assert _fe(f"대법원 {CITE}은 이 사건에 적절한 선례가 될 수 없고, 이와 다른 견해인 {B}은 폐기하는 바이다.", "75도823")["explicit"]
+
+
+def test_68도754_and_63후45_shapes_are_not_leads_70후19_stays_a_lead():
+    s68 = ("소론이 들고 있는 당원 1968.7.30. 선고 68도754 판결에서의 판시내용은 구 반공법의 죄에 관한 것이므로 이 사건에 적절한 "
+           "선례가 될 수 없고, 당원이 1970.10.13. 선고 70도1763 판결과 1980.2.12. 선고 78도90 판결에서 표명한 이와 상반되는 "
+           "취지의 견해는 이판결로써 폐기하기로 한다.")
+    assert _lead_free(s68, "68도754")
+    s81 = ("위 63후45호 판결을 인용한 당원 판례들은 적용될 경우가 못된다고 한 당원 1970.7.24 선고 70후19 판결을 비롯하여, "
+           "1968.11.26 선고 68후16; 1969.3.4 선고 68후56, ; 1974.7.23 선고 73후66 판결등은 폐기하는 바이다.")
+    assert _lead_free(s81, "63후45")
+    assert _fe(s81, "70후19")["unparsed_change"] and _fe(s81, "70후19")["explicit"] == []
+    for no in ("68후16", "68후56", "73후66"):
+        assert _fe(s81, no)["explicit"], no
+
+
+def test_prior_views_in_parentheses_then_discarded_stay_leads():
+    body = ("당원은 종전에 위 견해와 달리 입증책임이 있다는 취지의 견해를 표명한 바 있고(1967.10.25 선고 66다2049 판결등), "
+            "또 자주점유로 추정되지 않는다는 취지의 견해를 표명한 바 있으나(1962.2.8 선고 4294민상941 판결 등), 이러한 견해는 폐기하기로 한다.")
+    assert _fe(body, "66다2049")["unparsed_change"]
+
+
+@pytest.mark.parametrize("body", [
+    f"대법원 {CITE}을 변경함이 없이 이 사건에 적용한다.",
+    f"대법원 {CITE}은 변경하여야 할 것인지 여부가 문제된다.",
+    f"상고이유는 대법원 {CITE}을 폐기하여야 한다는 것이나, 이유 없다.",
+    f"대법원 {CITE}의 견해는 지금도 타당하므로, 이와 다른 주장에 따라 이를 폐기하는 바이라고 할 수는 없다.",
+    f"대법관 홍길동은 대법원 {CITE}을 폐기하여야 한다는 의견이다.",
+    f"이 판결에는 대법원 {CITE}을 변경하여야 한다는 대법관 홍길동의 반대의견이 있다.",
+    f"{CITE}은 종전 견해를 변경하는 바이다라고 판시하였다.",
+    f"반대의견은 {CITE}은 폐기하는 바이다라고 하나 이는 옳지 않다.",
+    f"반대의견은 {CITE}은 폐기한다고 하나 이는 옳지 않다.",
+    f"{CITE}에서 폐기키로 한 견해와 같다.",
+    f"{CITE}에서 폐기하기로 한 견해와 같다.",
+    f"대법원 {CITE}이 판시한 법리의 변경하기로 하는 바와 같다.",
+    f"대법원 {CITE}에 따라 사용자가 근로조건을 불리하게 변경하고자 하면 동의가 필요하다.",
+])
+def test_reported_or_hypothetical_wording_is_neither_evidence_nor_lead(body):
+    assert _lead_free(body), body
+
+
+@pytest.mark.parametrize("body", [
+    f"{CITE}이 종전 견해를 변경하는바, 이 사건에도 그 법리가 적용된다.",
+    f"{CITE}은 종전 판결을 변경하는 바이고, 이 사건도 같다.",
+    f"{CITE}은 종전 견해를 변경하는 바이며 이에 따른다.",
+])
+def test_connective_baida_is_at_most_a_lead(body):
+    assert _fe(body)["explicit"] == []
+
+
+@pytest.mark.parametrize("heading", ["대법원판사 홍길동의 소수의견은 다음과 같다.", "대법원 판사 홍길동, 김철수의 소수의견은 다음과 같다.",
+                                     "[대법원판사 홍길동의 소수의견]"])
+def test_old_minority_headings_are_minority(heading):
+    body = f"[다수의견] 종전 입장을 유지한다. {heading} 대법원 {CITE}은 폐기하는 바이다."
+    f = _fe(body)
+    assert f["explicit"] == [] and f["unparsed_change"] == []
+    assert f["cited"][0]["opinion"] == "minority"
+    assert scan({"판례내용": body})[0]["overruling_status"] == ps.NONE_FOUND
+
+
+@pytest.mark.parametrize("body", [f"대법원 {CITE}은 이를 폐기하고자 한다.",
+                                  f"이와 견해를 달리한 대법원 {CITE}은 이 판결로써 변경하고자 한다."])
+def test_hagoja_handa_is_a_declaration_again(body):
+    assert [e["evidence"] for e in _fe(body)["explicit"]] == ["explicit_sentence"]
+
+
+def test_precedent_object_word_is_required_before_a_broad_verb():
+    body = f"대법원 {CITE}에 따라 사용자는 근로조건을 불리하게 변경하여야 할 때 동의를 받는다."
+    assert _lead_free(body)
+    # the same verb right after a precedent word is a lead
+    assert _fe(f"대법원 {CITE}에 따라 위 판결은 변경하여야 할 때가 되었다.")["unparsed_change"]
+
+
+def test_negated_broad_verb_is_skipped():
+    assert _lead_free(f"이 판결은 대법원 {CITE}의 견해를 변경하고 있는 것이 아니다.")
+
+
+def test_lead_quote_keeps_the_verb_and_the_statement_names_it():
+    pad = "그 경우에도 같은 법리가 적용된다고 보아 원심을 유지한 사례가 여럿 있었고 " * 8
+    body = f"이와 달리 {CITE} 및 {B} 등과 {pad}취지의 1970.12.22. 선고 70다2326 판결 등은 본 판결로서 모두 폐기하는 바이다."
+    u = _fe(body)["unparsed_change"][0]
+    assert "폐기하는 바이다" in u["quote"] and len(u["quote"]) <= ps.QUOTE_MAX + 2
+    out, text = scan({"판례내용": body})
+    assert "(폐기하는 바이다)" in text
+
+
+def test_mixed_leads_describe_each_kind():
+    scope = {"scanned": [{}, {}], "later_en_banc_candidates": 2, "search_rows_total": 2, "not_scanned_en_banc": [],
+             "unscannable": [], "unreadable": [], "search_list_truncated": False}
+    leads = [{"source": {"case_number": "75다634"}, "wording": "unparsed_change_declaration",
+              "cited_as": {"verb_text": "폐기하는 바이다"}},
+             {"source": {"case_number": "80다1"}, "wording": None, "generic_change": {"field": "판례내용", "quote": "x"}}]
+    text = ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads)
+    assert "75다634" in text and "(폐기하는 바이다)" in text
+    assert "일반적인 '변경한다' 문장을 둔 이후 전원합의체 판결이 1건" in text and "확인 필요" in text
