@@ -8,6 +8,16 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### A broken connection to law.go.kr is an upstream failure, retried once (issue #150)
+- Why: a `prec_status` call ended in `INTERNAL_ERROR` ("This is an internal server error … Report this issue"); the log showed law.go.kr had closed the connection without sending a response, and the same call worked right after. `LawAPIClient.get` classified only HTTP status errors as upstream failures, so a dropped connection looked like a LexLink bug and was not covered by the #141 retry.
+- Now: when the connection breaks before a complete answer (the server disconnects, refuses or resets the connection, a read or write fails, a proxy fails), the result is `UPSTREAM_ERROR` with retry hints, and a new field `transport_error` naming the kind of failure (e.g. `"RemoteProtocolError"`, `"ConnectError"`). There is no `upstream_status`, since no HTTP answer came back. Timeouts stay `TIMEOUT`. Errors in a request LexLink itself built (and any other code error) stay `INTERNAL_ERROR`.
+- Retry: such a failure gets the one #141 retry under the same rules (one per tool call, shared with HTTP failures; only within the tool's upstream_calls cap, retry ceiling and reserve; not when the time budget is nearly used up; counted like any other retry). If the retry fails too (connection error, timeout, 5xx or empty-body 404), the first connection error comes back; a retry that gets another HTTP error reports that answer. A failed answer is never cached; a recovered one is.
+- Downstream: tools that pass on a failed sub-request (`failed_sources`, failure hints, `prec_status`, `law_constitutional_check`, `citation_verdicts`) now see `UPSTREAM_ERROR`, so they give the "try again later" guidance (`citation_verdicts`: reason `upstream_error` with that code) instead of an internal error. The message and the log keep the OC redacted.
+- Not retried, still `UPSTREAM_ERROR` with `transport_error`: an answer that could not be read (`DecodingError`: a body that does not decode; `TooManyRedirects`: a redirect loop), and a connection failure during the anti-bot redirect hops. `ProxyError` (a proxy between LexLink and law.go.kr) is treated as a connection failure, with neutral hints.
+- Time budget: `prec_service(check_overruled)` now runs its scan under its time budget as the context deadline too, so a retry (or any request) is never sent from its worker after the tool has returned. A request cut by that budget still gives `incomplete_search`, as before (not `unverifiable`).
+- Docs: API_REFERENCE Appendix C describes the new `UPSTREAM_ERROR` cases and `transport_error`.
+- Unchanged: tool descriptions, parameters and policies; every other error code and message.
+
 #### law.go.kr transient failures retried once; `article_penalties` by 약칭 reaches the 시행령 별표 (issue #141)
 - Why: `article_penalties(정보통신망 이용촉진 및 정보보호 등에 관한 법률, 44의7)` answered "확인 필요: 시행령 본문을 읽지 못해 … (UPSTREAM_ERROR)" because lawService gave an empty-body 404 once; the same URL answered normally right after. `LawAPIClient.get` failed on the status at once.
 - Retry: `LawAPIClient.get` sends a request once more, after a short pause, when law.go.kr answers 5xx or 404 with an empty body (lawService and lawSearch). Not retried: other 4xx (a 404 with a page included), 200 bodies (auth failure "사용자 정보 검증에 실패", 미신청, no match) and timeouts. A failed answer is still never cached; a recovered one is.
@@ -1131,6 +1141,16 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### law.go.kr 연결 끊김은 업스트림 오류로 보고, 한 번 재시도(이슈 #150)
+- 이유: `prec_status` 호출 하나가 `INTERNAL_ERROR`("This is an internal server error … Report this issue")로 끝났다. 로그를 보면 law.go.kr이 응답 없이 연결을 끊었고, 같은 호출은 직후 정상이었다. `LawAPIClient.get`은 HTTP 상태 오류만 업스트림 실패로 분류해서, 연결 끊김이 LexLink 내부 오류로 보였고 #141 재시도 대상에도 들지 않았다.
+- 이제: 완전한 응답을 받기 전에 연결이 깨지면(서버가 연결을 끊거나 거부·재설정, 읽기·쓰기 실패, 프록시 실패) `UPSTREAM_ERROR`와 재시도 안내를 돌려주고, 새 필드 `transport_error`에 실패 종류(예: `"RemoteProtocolError"`, `"ConnectError"`)를 적는다. HTTP 응답이 없으므로 `upstream_status`는 없다. 시간 초과는 그대로 `TIMEOUT`이다. LexLink가 잘못 만든 요청의 오류와 그 밖의 코드 오류는 그대로 `INTERNAL_ERROR`이다.
+- 재시도: 이 실패도 #141 재시도를 같은 규칙으로 받는다(도구 호출당 1회, HTTP 실패와 같은 1회를 나눠 씀, upstream_calls 상한·재시도 상한·예약 안에서만, 시간 예산이 거의 남지 않으면 보내지 않음, 다른 재시도처럼 셈). 재시도도 실패하면(연결 오류, 시간 초과, 5xx, 본문 없는 404) 첫 연결 오류를 돌려준다. 재시도가 다른 HTTP 오류를 받으면 그 응답을 보고한다. 실패 응답은 캐시하지 않고, 회복한 응답은 캐시한다.
+- 하위 소비자: 실패한 하위 요청을 넘기는 도구(`failed_sources`, 실패 안내, `prec_status`, `law_constitutional_check`, `citation_verdicts`)가 이제 `UPSTREAM_ERROR`를 받으므로 내부 오류 대신 "잠시 뒤 다시 시도" 안내를 준다(`citation_verdicts`: 사유 `upstream_error`, 그 코드). 메시지와 로그의 OC 가림은 그대로다.
+- 재시도하지 않지만 `UPSTREAM_ERROR`와 `transport_error`로 보고하는 경우: 읽을 수 없는 응답(`DecodingError`: 디코딩되지 않는 본문, `TooManyRedirects`: 리다이렉트 반복), 안티봇 리다이렉트 홉 중의 연결 실패. `ProxyError`(LexLink와 law.go.kr 사이 프록시)는 연결 실패로 보고 중립적인 안내를 준다.
+- 시간 예산: `prec_service(check_overruled)`는 이제 변경 확인을 시간 예산을 context deadline으로도 걸고 돌린다. 도구가 답을 돌려준 뒤 작업 스레드가 재시도(나 다른 요청)를 보내지 않는다. 그 예산에 잘린 요청은 전처럼 `incomplete_search`이다(`unverifiable`이 아님).
+- 문서: API_REFERENCE 부록 C에 새 `UPSTREAM_ERROR` 경우와 `transport_error`를 적었다.
+- 그대로인 것: 도구 설명, 매개변수, 정책, 다른 모든 오류 코드와 메시지.
 
 #### law.go.kr 일시 장애 한 번 재시도, 약칭으로 부른 `article_penalties`도 시행령 별표까지(이슈 #141)
 - 이유: `article_penalties(정보통신망 이용촉진 및 정보보호 등에 관한 법률, 44의7)`가 "확인 필요: 시행령 본문을 읽지 못해 …(UPSTREAM_ERROR)"로 답했다. lawService가 한 번 본문 없는 404를 줬고, 같은 URL은 직후 정상이었다. `LawAPIClient.get`이 상태 코드에서 바로 실패했다.
