@@ -2376,7 +2376,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 unverifiable), evidence_confidence (null without evidence), partial, overruling_cases [{case_number,
                 id, quote, ...}], leads, statement, upstream_calls (logical), searched_scope, max_scan, note};
                 same keys in every outcome (plus `dataset_check` when LEXLINK_OVERRULE_GRAPH is usable, see prec_status). 30 s total budget (then incomplete_search); absent when the base fetch errors. Costs about 7 (up to ~18) extra upstream calls. "not_found_in_scan"
-                is not "never overruled". On a failed check the precedent is still returned with verdict
+                is for the candidates read. On a failed check the precedent is still returned with verdict
                 "unverifiable". With offset/max_chars paging, only the first page (offset 0/omitted) carries it.
             oc: Optional OC override
             type: Response format - "JSON" (default), "XML", or "HTML"
@@ -2454,7 +2454,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "possible_overruling_needs_review" (leads only), "case_not_found" (the case number is
             not in the 판례 index, e.g. a joined case's second number: nothing can be said),
             "incomplete_search" (citing list truncated, or a candidate not read) or
-            "no_overruling_found_in_searched_set" (0 변경 marks in the 전원합의체 read;
+            "no_overruling_found_in_searched_set" (0 변경 marks in any 전원합의체 read;
             scope: searched_scope, caveats). Also target, searched_scope, upstream_calls.
             With env LEXLINK_OVERRULE_GRAPH set to a usable file, also `dataset_check` {status (agrees / dataset_only /
             dataset_needs_check / live_only / not_in_dataset / conflict_in_dataset), grade, edges, statement, ...}:

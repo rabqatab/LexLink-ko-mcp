@@ -575,8 +575,41 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     get_cache().invalidate()
     out = st(case_number="92다17754")
     ds = out.pop("dataset_check")
-    assert out == base and out["overruling_status"] != ps.OVERRULED_FOUND
+    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence
+    assert out["statement"] == base["statement"] + ps.dataset_note(base["overruling_status"], ds)
+    assert {**out, "statement": base["statement"]} == base and out["overruling_status"] != ps.OVERRULED_FOUND
     assert ds["status"] == "dataset_needs_check" and ds["edges"][0]["manual"]["by"] == "user"
+
+
+@pytest.mark.parametrize("edge_status,ds_status", [("verified", "dataset_only"), ("manual", "dataset_needs_check"),
+                                                   ("single_source", "dataset_needs_check"),
+                                                   ("conflict", "conflict_in_dataset")])
+def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tmp_path, status, edge_status, ds_status):
+    # #146 review S1: the clean statement carries no 확인 필요 of its own; a disagreeing dataset_check adds one
+    st, svc = status
+    base = st(case_number="92다17754")
+    assert base["overruling_status"] == ps.NONE_FOUND and "확인 필요" not in base["statement"]
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02(edge_status, overruled="92다17754"))))
+    get_cache().invalidate()
+    out = st(case_number="92다17754")
+    assert out["dataset_check"]["status"] == ds_status
+    assert out["statement"] == base["statement"] + (
+        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 변경 기록이 있습니다(status {ds_status}) — 원문을 확인하세요(확인 필요).")
+    assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
+    get_cache().invalidate()
+    chk = svc(id="1", check_overruled=True)["overruled_check"]   # prec_service(check_overruled) carries it too
+    assert chk["verdict"] == "not_found_in_scan" and chk["statement"] == out["statement"]
+
+
+def test_dataset_note_only_for_clean_or_unfinished_and_disagreeing():
+    for ds_status in ("dataset_only", "dataset_needs_check", "conflict_in_dataset"):
+        for live in (ps.NONE_FOUND, ps.INCOMPLETE):
+            assert "확인 필요" in ps.dataset_note(live, {"status": ds_status})
+        for live in (ps.OVERRULED_FOUND, ps.POSSIBLE, ps.CASE_NOT_FOUND):
+            assert ps.dataset_note(live, {"status": ds_status}) == ""
+    for ds_status in ("agrees", "not_in_dataset", "live_only"):
+        assert ps.dataset_note(ps.NONE_FOUND, {"status": ds_status}) == ""
+    assert ps.dataset_note(ps.NONE_FOUND, None) == ""
 
 
 # ---- #132 follow-up: block list, single_source split by path -----------------------------------------------

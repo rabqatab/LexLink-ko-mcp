@@ -572,7 +572,15 @@ def check_status(
             if found["generic_change"] and departed:
                 leads.append({"source": info, "cited_as": departed[0], "generic_change": found["generic_change"][0]})
             else:
-                cited_only.append({"source": info, "cited_as": found["cited"][0] if found["cited"] else None})
+                # generic_change (#146 review M1): a "…판결들은 … 변경하기로 한다" declaration naming no case, in a
+                # decision that does not cite this case in its reasoning (only in 참조판례, or not at all), so the
+                # declaration may cover it. A supporting citation in the reasoning ("… 등 참조") ties the
+                # declaration to other cases (as for leads): None then. The status is unchanged; the statement
+                # asks to check it.
+                supported = any(c["field"] != "참조판례" and c.get("supporting") for c in found["cited"])
+                cited_only.append({"source": info, "cited_as": found["cited"][0] if found["cited"] else None,
+                                   "generic_change": found["generic_change"][0]
+                                   if found["generic_change"] and not supported else None})
 
     target_unresolved = target_row is None
     incomplete = bool(truncated_list or not_scanned or unscannable or unreadable)
@@ -629,16 +637,51 @@ def _incomplete_reasons(scope: dict) -> list[str]:
     return reasons
 
 
-_MARKERS = "((변경)/(폐기)/변경한다)"
+_MARKERS = "((변경)/(폐기) 또는 같은 문장의 변경한다)"   # as CAVEATS[0]
 # the scope of a clean scan (#146): what was checked and what must be checked apart, in positive wording
-NONE_FOUND_SCOPE = ("확인 범위는 이후 대법원 전원합의체 판결의 변경 표시입니다. 하급심 파기·취소, 헌재 결정, 법령 개정에 따른 실효, "
-                    "표기가 다른 인용·결합사건 뒤 번호만 인용한 판결은 따로 확인해야 합니다.")
+NONE_FOUND_SCOPE = ("확인 범위는 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결의 변경 표시입니다. "
+                    "사건번호를 적지 않고 변경한 판결, 검색 색인에 없는 판결, 표기가 다른 인용·결합사건 뒤 번호만 인용한 판결, "
+                    "하급심 파기·취소, 헌재 결정, 법령 개정에 따른 실효는 따로 확인해야 합니다.")
+# a local dataset_check that disagrees with a clean or unfinished live scan (#146 review S1)
+_DATASET_DISAGREES = ("dataset_only", "dataset_needs_check", "conflict_in_dataset")
 
 
-def statement(status: str, label: str, scope: dict, n_decisions: int, cited_without_marker: int = 0) -> str:
+def dataset_note(status: str, ds: Optional[dict]) -> str:
+    """The 확인 필요 sentence appended to a clean/unfinished statement when the local dataset says otherwise."""
+    if not ds or status not in (NONE_FOUND, INCOMPLETE) or ds.get("status") not in _DATASET_DISAGREES:
+        return ""
+    return (f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 변경 기록이 있습니다(status {ds['status']}) — "
+            "원문을 확인하세요(확인 필요).")
+
+
+def _read_details(scope: dict, cited: list) -> str:
+    """What the read decisions show besides the change markers (NONE_FOUND and INCOMPLETE)."""
+    scanned = len(scope["scanned"])
+    citing = sum(1 for c in cited if c.get("cited_as") is not None)
+    rest = scanned - citing
+    generic = [c for c in cited if c.get("generic_change")]
+    out = ""
+    if citing:
+        out += f" 그중 {citing}건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker)."
+    if rest > 0:
+        out += f" {'나머지' if citing else '그중'} {rest}건은 본문에서 이 사건번호 인용을 확인하지 못했습니다."
+    if generic:
+        names = ", ".join((c.get("source") or {}).get("case_number", "") for c in generic[:3])
+        out += (f" 읽은 판결 중 {len(generic)}건({names})은 사건을 지목하지 않은 변경 선언(…변경하기로 한다)을 둡니다 — "
+                "이 판례가 대상인지 확인 필요(cited_without_change_marker[].generic_change).")
+    other = scope.get("later_non_en_banc_citing_count") or 0
+    if other:
+        out += f" 전원합의체가 아닌 이후 인용 판결 {other}건은 읽지 않았습니다(later_non_en_banc_citing_count)."
+    if scope.get("target_date_known") is False:
+        out += " 이 판례의 선고일을 알 수 없어 '이후'는 사건번호 연도로 판단했습니다."
+    return out
+
+
+def statement(status: str, label: str, scope: dict, n_decisions: int, cited: list = ()) -> str:
     """``n_decisions`` = number of distinct decisions behind the evidence (not evidence items);
-    ``cited_without_marker`` = len(cited_without_change_marker). The clean result (NONE_FOUND) leads with what was
-    read and carries no 확인 필요 (#146); INCOMPLETE, POSSIBLE and CASE_NOT_FOUND keep it."""
+    ``cited`` = the ``cited_without_change_marker`` items. The clean result (NONE_FOUND) leads with what was read and
+    carries no 확인 필요 unless a read decision has an undirected change declaration (#146); INCOMPLETE, POSSIBLE and
+    CASE_NOT_FOUND keep it."""
     scanned = len(scope["scanned"])
     partial = _incomplete_reasons(scope)
     tail = (" 일부만 확인한 결과입니다: " + "; ".join(partial) + ".") if partial else ""
@@ -654,24 +697,29 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited_with
                 + (f" (이 번호를 인용한 판결 {scope['search_rows_total']}건 중 이후 전원합의체 {scanned}건을 읽었지만 변경 표시는 없었습니다.)"
                    if scope["search_rows_total"] else " (이 번호를 인용한 판결도 찾지 못했습니다.)"))
     candidates = scope["later_en_banc_candidates"]
-    cited = (f" 그중 {cited_without_marker}건은 변경 표시 없이 인용합니다(cited_without_change_marker)."
-             if cited_without_marker else "")
+    details = _read_details(scope, list(cited))
     if status == INCOMPLETE:
-        return (f"{label}: 이 판례를 인용한 이후 대법원 전원합의체 판결 후보 {candidates}건 중 {scanned}건을 읽었고, "
-                f"읽은 판결의 변경 표시{_MARKERS}는 0건입니다." + cited
-                + " 일부만 확인한 결과입니다: " + "; ".join(partial)
+        if not candidates:
+            lead = (f"{label}: 조회한 목록(이 사건번호를 본문에 적은 판결 {scope.get('search_rows_listed', 0)}건)에는 "
+                    "이후 대법원 전원합의체 판결 후보가 없습니다.")
+        elif not scanned:
+            lead = f"{label}: 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결 후보 {candidates}건 중 읽은 판결은 0건입니다."
+        else:
+            lead = (f"{label}: 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결 후보 {candidates}건 중 {scanned}건을 읽었고, "
+                    f"읽은 판결에서 이 판례를 지목한 변경 표시{_MARKERS}는 0건입니다.")
+        return (lead + details + " 일부만 확인한 결과입니다: " + "; ".join(partial)
                 + ". 읽지 않은 부분의 변경 여부는 확인 필요(incomplete_search).")
     if candidates:
-        read = (f"{label}: 이 판례를 인용한 이후 대법원 전원합의체 판결 {scanned}건"
+        lead = (f"{label}: 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결 {scanned}건"
                 f"(후보 {candidates}건{' 전부' if scanned == candidates else ' 중'})을 읽었고, "
-                f"변경 표시{_MARKERS}는 0건입니다." + cited)
-    else:
-        read = (f"{label}: 이 사건번호로 검색된 판결 {scope['search_rows_total']}건 중 이후 대법원 전원합의체 판결이 없어 "
+                f"이 판례를 지목한 변경 표시{_MARKERS}는 0건입니다.")
+    elif scope["search_rows_total"]:
+        lead = (f"{label}: 이 사건번호를 본문에 적은 판결 {scope['search_rows_total']}건 중 이후 대법원 전원합의체 판결이 없어 "
                 "읽을 전원합의체 후보 0건입니다.")
-    other = scope.get("later_non_en_banc_citing_count") or 0
-    if other:
-        read += f" 전원합의체가 아닌 이후 인용 판결 {other}건은 읽지 않았습니다(later_non_en_banc_citing_count)."
-    return read + " " + NONE_FOUND_SCOPE
+    else:
+        lead = (f"{label}: 이 사건번호를 본문에 적은 판결을 검색에서 찾지 못해 읽을 전원합의체 후보 0건입니다"
+                "(인용 표기가 다르면 검색되지 않습니다).")
+    return lead + details + " " + NONE_FOUND_SCOPE
 
 
 def parse_prec_service(raw: str) -> Optional[dict]:
@@ -694,7 +742,8 @@ CAVEATS = [
     "검색은 사건번호 문자열 본문 검색(search=2)에 의존합니다. 인용 표기가 다르거나 결합사건의 뒤 번호만 인용한 경우, "
     "목록에 없는 판결, 본문이 제공되지 않는 판결은 놓칠 수 있습니다.",
     "하급심의 파기·취소, 헌법재판소 결정, 법령 개정으로 인한 판례의 실효·약화는 다루지 않습니다.",
-    "no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다. 검색 범위 밖은 확인하지 않았습니다.",
+    "no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다(후보가 0건이면 읽은 판결이 없습니다). "
+    "검색 범위 밖은 확인하지 않았습니다.",
 ]
 
 
@@ -838,8 +887,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     result = {
         "status": "ok",
         "overruling_status": out["overruling_status"],
-        "statement": statement(out["overruling_status"], label, scope, n_decisions,
-                               len(out["cited_without_change_marker"])),
+        "statement": statement(out["overruling_status"], label, scope, n_decisions, out["cited_without_change_marker"]),
         "target": target,
         "evidence": out["evidence"],
         "leads": out["leads"],
@@ -854,6 +902,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by)
     if ds is not None:
         result["dataset_check"] = ds
+        result["statement"] += dataset_note(out["overruling_status"], ds)
     return result
 
 
@@ -899,7 +948,7 @@ def prec_body_case_text(resp: dict) -> Optional[str]:
 
 def overruled_check_note(max_scan: int) -> str:
     return (f"스캔 한계 안의 결과입니다(이후 전원합의체 후보 최대 {max_scan}건 본문 확인, 인용 목록 최대 300건). "
-            "'not_found_in_scan'은 변경된 적 없다는 뜻이 아닙니다. 하급심 파기·헌재 결정·법령 개정은 다루지 않습니다. "
+            "'not_found_in_scan'은 읽은 후보에 대한 결과이며, 하급심 파기·헌재 결정·법령 개정은 따로 확인해야 합니다. "
             "upstream_calls는 논리적 호출 수(캐시 적중 포함)입니다.")
 
 
