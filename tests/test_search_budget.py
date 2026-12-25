@@ -353,7 +353,8 @@ def test_law_article_and_toc_views_get_no_paging_note():
     def law_service(id=None, jo=None, sections=None, offset=None, max_chars=None):
         return big_res
     fn = sb.full_text_sized("law_service", law_service)
-    assert fn(id="1", jo="750") is big_res
+    one = fn(id="1", jo="750")   # #127: one article over the limit is sent whole with a size note, no paging advice
+    assert {k: v for k, v in one.items() if k != "size_note"} == big_res and "offset=" not in one["size_note"]
     assert "size_note" in fn(id="1", sections="full")
     toc = {**big_res, "lexlink_toc": []}
 
