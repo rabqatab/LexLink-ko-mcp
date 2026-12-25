@@ -22,7 +22,8 @@ Rules used to fill the table:
   ``jo``) is ``normal``; ``notes`` says what the control is and the measured range.
 * ``upstream_calls``: the usual maximum number of law.go.kr requests per tool call for a
   typical law or query (cold cache). Anti-bot redirect hops are not counted; extra history
-  pages on large laws and other larger caps are in ``notes``.
+  pages on large laws and other larger caps are in ``notes``. 일시 오류 재시도는 도구 호출당 최대 1회이며
+  upstream_calls 상한 안에서만(상한 없는 도구는 +1) (#141: law.go.kr 5xx·본문 없는 404를 한 번 다시 보냄).
 * ``may_expose_credential``: true only if a response can contain the OC after client redaction.
 """
 

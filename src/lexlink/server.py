@@ -4616,7 +4616,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         announcement_inversion, assess_snapshot, flip_back_rows, lacks_later_amendment,
         same_text, latest_tag_date, article_diff_kind,
     )
-    from .upstream_count import logical_calls, with_logical_counter, set_call_cap, CallCapExceeded
+    from .upstream_count import (logical_calls, with_logical_counter, set_call_cap, set_retry_ceiling, retry_reserve,
+                                 CallCapExceeded)
     LAW_HIERARCHY_NAME_CALLS = 4
     from .tool_policy import TOOL_POLICIES as _TOOL_POLICIES
     from .article_text import parse_law_payload, _law_meta, _unit_number
@@ -6677,6 +6678,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         if not has_name and not law_id and not mst:
             raise ValueError("One of 'law_name', 'law_id' or 'mst' is required")
         resolved_oc = resolve_oc(override_oc=oc)
+        set_retry_ceiling(_TOOL_POLICIES["law_hierarchy"]["upstream_calls"])   # #141: name step 4 + lsStmd 1
         eff_items = max_items or law_hierarchy_mod.DEFAULT_MAX_ITEMS
         ordin_items = max_items or law_hierarchy_mod.ORDIN_DEFAULT_MAX_ITEMS
         eff_total = max_total_items or law_hierarchy_mod.DEFAULT_MAX_TOTAL
@@ -6715,8 +6717,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 warnings.append("같은 이름의 다른 법령ID가 있습니다(same_name_laws): " + ", ".join(
                     f"{s['law_id']}({s['law_type']}{', 현행 행 없음(검색 첫 쪽 기준)' if s['law_id'] in resolved.get('same_name_no_current_row', ()) else ''})"
                     for s in resolved["same_name_laws"]))
-        result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
-                             response_type="JSON", sections="full")
+        with retry_reserve(0):   # #141: lsStmd is the last request
+            result = run_service(get_client=_get_client, target="lsStmd", snake_params=snake,
+                                 response_type="JSON", sections="full")
         if result.get("status") != "ok":
             return result
         try:
@@ -6982,8 +6985,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         snake = {"oc": resolved_oc, "target": "eflaw", "type": "JSON", "mst": mst}
         if eff:
             snake["ef_yd"] = eff
-        res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
-                          snake_params=snake, sections="full")
+        with retry_reserve(0):   # #141: the last request of its step; a retry may take any slot the cap has left
+            res = run_service(get_client=_get_client, target="eflaw", response_type="JSON",
+                              snake_params=snake, sections="full")
         if res.get("status") != "ok":
             return {"error": res}
         try:
@@ -7089,6 +7093,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         law_facts: dict = {}
         predecessor = None
         pre_checked = False     # the same-name search of the predecessor step ran (its rows list the other 법령IDs)
+        set_retry_ceiling(PENALTIES_CALL_BUDGET)   # #141: a transient-failure retry only within the declared 5 calls
         if d:      # #124: the version in force on d (law_as_of's rule), not the current one
             _abbr_seen.set({})
             set_call_cap(PENALTIES_CALL_BUDGET)   # logical requests, cache hits included; `used` follows them below
@@ -7144,8 +7149,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                     extra={"reason": "AFTER_REPEAL" if sel["outcome"] == "repealed" else "BEFORE_FIRST_ENFORCEMENT"})
             law_facts = _version_facts(got["cands"], sel, d, today)
         else:
-            info, used = run_counted(lambda: _resolve_law_versions(
-                name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
+            with retry_reserve(None):   # #141: how many name searches follow is unknown; a retry could cost the body
+                info, used = run_counted(lambda: _resolve_law_versions(
+                    name, resolved_oc, "JSON", need_history=bool(law_id), law_id=law_id or "", max_pages=1))
         if info.get("status") == "error":
             return info
         warnings = list(info.get("warnings") or []) + list(info.get("name_warnings") or [])
@@ -7251,16 +7257,33 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             want_dec = normalize_law_name(f"{law_label} 시행령")
             decree_id = next((str(r.get("법령ID") or "") for r in (info.get("page_rows") or [])
                               if normalize_law_name(r.get("법령명한글")) == want_dec and r.get("법령ID")), "")
+        page_decree = None
+        if not d and used > PENALTIES_CALL_BUDGET - 2 and any(p["is_fine"] for p in all_hits):
+            # #141: no room for the 시행령 search (a 약칭 takes 3 name searches): its 현행 row from the law's own name
+            # search page, when that page lists exactly one 법령ID of that name as 현행, so only the body is read
+            want_dec = normalize_law_name(f"{law_label} 시행령")
+            dec_rows = [r for r in (info.get("page_rows") or []) if r.get("현행연혁코드") == "현행"
+                        and normalize_law_name(r.get("법령명한글")) == want_dec and r.get("법령일련번호")]
+            # (#141 review N1) the page may be full (정보통신망법: 100 of 171 rows), so a second 현행 법령ID of the very
+            # same "<law> 시행령" name could in principle sit beyond it; current law names are unique, and requiring a
+            # non-full page would switch this off for the very case it is for
+            if len({str(r.get("법령ID") or "") for r in dec_rows}) == 1:
+                drow = pick_current_version(dec_rows)
+                page_decree = {"status": "ok", "current": drow, "law_id": str(drow.get("법령ID") or ""),
+                               "law_name": str(drow.get("법령명한글") or "").strip() or f"{law_label} 시행령"}
         if any(p["is_fine"] for p in all_hits):
-            if (used > PENALTIES_CALL_BUDGET - 2) if not d else (PENALTIES_CALL_BUDGET - used < (2 if decree_id else 3)):
-                # decree search 1 (nw=3, no retry) + body 1; as_of: [search 1] + history 1 + body 1
+            if (used > PENALTIES_CALL_BUDGET - (1 if page_decree else 2)) if not d \
+                    else (PENALTIES_CALL_BUDGET - used < (2 if decree_id else 3)):
+                # decree search 1 (one nw=3 name search, no second name search) + body 1; as_of: [search 1] + history 1
+                # + body 1 (a transient-failure retry of a request only fits in what is left: retry_reserve)
                 warnings.append("확인 필요: 호출 상한(upstream 5회) 때문에 시행령 별표를 조회하지 못했습니다. 시행령의 과태료 부과기준 별표를 직접 확인하세요.")
                 schedule_note = " 시행령 별표는 호출 상한으로 조회하지 못했습니다."
             else:
                 decree_name = f"{law_label} 시행령"
                 def _find_decree() -> dict:
                     try:
-                        return _resolve_law_versions(decree_name, resolved_oc, "JSON", lean=True)
+                        with retry_reserve(1):   # #141: the 시행령 body still follows
+                            return _resolve_law_versions(decree_name, resolved_oc, "JSON", lean=True)
                     except ToolValidationError:   # LAW_NOT_FOUND: the law has no 시행령 of that name
                         return {"status": "not_found"}
 
@@ -7289,6 +7312,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                         out["versions_used"]["decree"] = decree_used
                         if decree_used.get("announced_later_in_force"):
                             warnings.append(_announced_later_warning(decree_used, "시행령: "))
+                elif page_decree is not None:
+                    dinfo = page_decree
                 else:
                     dinfo, n = run_counted(_find_decree)
                     used += n
@@ -8862,6 +8887,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         fmt = _internal_format(type)
         d = normalize_as_of(as_of)
         end = normalize_as_of(as_of_end) if as_of_end not in (None, "") else None
+        if not end:   # #141: a transient-failure retry only within the declared calls (the period mode has no cap)
+            set_retry_ceiling(LAW_AS_OF_CALL_BUDGET)
         if end and end < d:
             raise ValueError(f"as_of_end ({end}) must not be earlier than as_of ({d}).")
         wanted = normalize_article(article, article_branch) if article not in (None, "") else None
@@ -9414,10 +9441,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 paid = [x for x in own_later_dates if x not in free]   # earliest first: nearest to D
                 todo = sorted(free + paid[:budget])
                 diff["not_compared"] = paid[budget:]
+                paid_todo = [x for x in todo if x not in free]
                 for x in todo:
                     # the whole body only: the JO lookup ignores efYd for a later 시행일 (see _fetch_uncached)
+                    # #141: a retry must leave room for the planned bodies after this one and the comparison
+                    left_after = len(paid_todo) - (paid_todo.index(x) + 1 if x in paid_todo else 0)
                     try:
-                        res_ = full_body(mst, x)
+                        with retry_reserve(left_after + (1 if comparison_needed else 0)):
+                            res_ = full_body(mst, x)
                         state, later_art = article_from_full(res_, x)
                     except Exception:   # never fail the lookup because of the comparison
                         diff["errors"].append({"date": x, "reason": ErrorCode.UPSTREAM_ERROR})
