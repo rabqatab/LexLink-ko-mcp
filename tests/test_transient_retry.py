@@ -152,22 +152,29 @@ def test_lawsearch_is_retried_too():
     assert out["status"] == "ok" and len(calls) == 2
 
 
-# ---------------------------------------------------------------- the tool's logical cap
+# ---------------------------------------------------------------- the tool's logical cap, reserve, one per call
 
-def _under_cap(fn, *, cap=None, ceiling=None, used=0):
+_UNSET = object()
+
+
+def _under_cap(fn, *, cap=None, ceiling=None, used=0, reserve=_UNSET):
     @uc.with_logical_counter
     def run():
         uc.set_call_cap(cap)
         uc.set_retry_ceiling(ceiling)
         for _ in range(used):
             uc.count_logical_call()
-        out = fn()
+        if reserve is _UNSET:
+            out = fn()
+        else:
+            with uc.retry_reserve(reserve):
+                out = fn()
         return out, uc.logical_calls()
     return run()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kw", [{"cap": 5}, {"ceiling": 5}])
+@pytest.mark.parametrize("kw", [{"cap": 5, "reserve": 0}, {"ceiling": 5}, {"ceiling": 5, "reserve": 0}])
 def test_retry_counts_toward_the_logical_cap(kw):
     c, calls = make_client([resp(404), ok])
     out, logical = _under_cap(lambda: c.get(SERVICE, dict(PARAMS), "JSON"), used=4, **kw)
@@ -175,13 +182,27 @@ def test_retry_counts_toward_the_logical_cap(kw):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kw", [{"cap": 5}, {"ceiling": 5}, {"cap": 5, "ceiling": 8}])
-def test_no_retry_past_the_cap_and_the_original_error_comes_back(kw):
+@pytest.mark.parametrize("kw", [
+    {"cap": 5, "used": 5, "reserve": 0}, {"ceiling": 5, "used": 5}, {"cap": 5, "ceiling": 8, "used": 5, "reserve": 0},
+    {"cap": 5, "used": 1},                   # hard cap, reserve unknown: a later step may need every slot
+    {"cap": 5, "used": 1, "reserve": None},
+    {"cap": 5, "used": 3, "reserve": 2},     # 3 sent + this retry + 2 promised > 5
+    {"ceiling": 5, "used": 3, "reserve": 2},
+])
+def test_no_retry_without_room_and_the_original_error_comes_back(kw):
+    used = kw["used"]
     c, calls = make_client([resp(404), ok])
-    out, logical = _under_cap(lambda: c.get(SERVICE, dict(PARAMS), "JSON"), used=5, **kw)
-    assert len(calls) == 1 and logical == 5            # not sent, not counted, no CallCapExceeded
+    out, logical = _under_cap(lambda: c.get(SERVICE, dict(PARAMS), "JSON"), **kw)
+    assert len(calls) == 1 and logical == used         # not sent, not counted, no CallCapExceeded
     assert out["error_code"] == "UPSTREAM_ERROR" and out["upstream_status"] == 404
     assert out["message"] == "law.go.kr API returned error: 404"
+
+
+@pytest.mark.unit
+def test_reserve_that_fits_allows_the_retry():
+    c, calls = make_client([resp(503, "x"), ok])
+    out, logical = _under_cap(lambda: c.get(SERVICE, dict(PARAMS), "JSON"), cap=5, used=2, reserve=2)
+    assert out["status"] == "ok" and len(calls) == 2 and logical == 3
 
 
 @pytest.mark.unit
@@ -200,9 +221,68 @@ def test_set_call_cap_keeps_the_retry_ceiling():
         uc.set_call_cap(None)
         for _ in range(3):
             uc.count_logical_call()
-        return uc.try_count_retry()
+        return uc.retry_allowed()
     assert run() is False
-    assert uc.try_count_retry() is True                # outside a counted tool call: no cap
+    assert uc.retry_allowed() is True                  # outside a tool call: nothing to cap
+
+
+@pytest.mark.unit
+def test_one_retry_per_tool_call():
+    from lexlink._helpers import handle_tool_error
+    c, calls = make_client([resp(503, "x"), ok, resp(503, "x"), ok])
+
+    @handle_tool_error
+    def tool_call():
+        return [c.get(SERVICE, dict(PARAMS), "JSON")["status"], c.get(SERVICE, dict(PARAMS), "JSON")["status"]]
+
+    assert tool_call() == ["ok", "error"] and len(calls) == 3     # the second failure is not retried
+    calls.clear()
+    assert tool_call()[0] == "ok"                       # a new tool call has its own retry
+
+
+@pytest.mark.unit
+def test_nested_tool_shares_the_outer_retry():
+    from lexlink._helpers import handle_tool_error
+    c, calls = make_client([resp(503, "x"), ok, resp(503, "x"), ok])
+
+    @handle_tool_error
+    def inner():
+        return c.get(SERVICE, dict(PARAMS), "JSON")["status"]
+
+    @handle_tool_error
+    def outer():
+        return [inner(), inner()]
+
+    assert outer() == ["ok", "error"] and len(calls) == 3
+
+
+@pytest.mark.unit
+def test_deadline_during_the_pause_sends_and_counts_nothing(monkeypatch):
+    c, calls = make_client([resp(503, "x"), ok])
+    # the pause ends past the deadline (as if it had been long): the retry is not sent and not counted
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: uc.set_deadline(time.monotonic() + 0.5))
+    token = uc.set_deadline(time.monotonic() + 10)
+
+    @uc.with_logical_counter
+    def run():
+        uc.set_retry_ceiling(5)
+        uc.count_logical_call()
+        return c.get(SERVICE, dict(PARAMS), "JSON"), uc.logical_calls()
+    try:
+        out, logical = run()
+    finally:
+        uc.reset_deadline(token)
+    assert len(calls) == 1 and logical == 1 and out["upstream_status"] == 503
+
+
+@pytest.mark.unit
+def test_failure_is_logged_once_as_error(caplog):
+    import logging
+    c, _ = make_client([resp(503, "x")])
+    with caplog.at_level(logging.INFO, logger="lexlink.client"):
+        c.get(SERVICE, dict(PARAMS), "JSON")
+    errors = [r for r in caplog.records if r.levelno >= logging.WARNING and "503" in r.getMessage()]
+    assert len(errors) == 1
 
 
 # ---------------------------------------------------------------- through a tool: the cache is never poisoned
@@ -241,3 +321,28 @@ def test_recovered_answer_is_cached(monkeypatch):
     tool, calls = make_tool(monkeypatch, [resp(503, "x"), ok])
     assert tool(mst="5001", ef_yd="20260101", sections="full")["status"] == "ok" and len(calls) == 2
     assert tool(mst="5001", ef_yd="20260101", sections="full")["status"] == "ok" and len(calls) == 2
+
+
+# ---------------------------------------------------------------- tools that count their own requests
+
+def _empty_search(root, key):
+    body = json.dumps({root: {"totalCnt": "0", key: []}})
+    return lambda req: httpx.Response(200, text=body, request=req)
+
+
+@pytest.mark.unit
+def test_prec_status_upstream_calls_include_the_retry():
+    from lexlink.precedent_status import run_prec_status
+    c, calls = make_client([resp(503, "x"), _empty_search("PrecSearch", "prec")])
+    out, physical = counted(lambda: run_prec_status(get_client=lambda: c, oc=FAKE_OC, case_number="2099다12345",
+                                                    prec_id=None))
+    assert len(calls) >= 2 and out["upstream_calls"] == len(calls) == physical
+
+
+@pytest.mark.unit
+def test_constitutional_check_upstream_calls_include_the_retry():
+    from lexlink.constitutional import run_constitutional_check
+    c, calls = make_client([resp(503, "x"), _empty_search("DetcSearch", "Detc")])
+    out, physical = counted(lambda: run_constitutional_check(get_client=lambda: c, oc=FAKE_OC, law_name="시험법",
+                                                             article=1, official=True))
+    assert len(calls) >= 2 and out.get("upstream_calls") == len(calls) == physical
