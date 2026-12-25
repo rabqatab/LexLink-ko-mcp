@@ -102,6 +102,26 @@ def create_error_response(
     return response
 
 
+def failure_guidance(failed: Optional[dict], code: str, subscribe_hint: str,
+                     retry_hints: list[str], fallback: Optional[list[str]] = None) -> tuple[list[str], dict]:
+    """(hints, extra fields) for an answer built on a failed upstream result ``failed`` (#120, #128).
+
+    ``retry_hints`` only for TIMEOUT and UPSTREAM_ERROR; ``subscribe_hint`` for API_NOT_SUBSCRIBED or a
+    result flagged ``may_be_not_subscribed`` (that result's own hints follow); every other code
+    (OC_AUTH_FAILED: IP registration, OC) keeps the result's own hints, or ``fallback`` when it has none.
+    ``oc_source`` and ``may_be_not_subscribed`` are carried over (never an OC value)."""
+    failed = failed if isinstance(failed, dict) else {}
+    own = [h for h in (failed.get("hints") or []) if isinstance(h, str)]
+    extra = {k: failed[k] for k in ("oc_source", "may_be_not_subscribed") if k in failed}
+    if code == ErrorCode.API_NOT_SUBSCRIBED or extra.get("may_be_not_subscribed"):
+        hints = [subscribe_hint] + (own if code != ErrorCode.API_NOT_SUBSCRIBED else [])
+    elif code in (ErrorCode.TIMEOUT, ErrorCode.UPSTREAM_ERROR):
+        hints = list(retry_hints)
+    else:
+        hints = own or list(fallback or [])
+    return hints, extra
+
+
 def get_http_error_hints(status_code: int) -> list[str]:
     """
     Get contextual hints based on HTTP status code from upstream API.

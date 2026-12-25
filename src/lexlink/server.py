@@ -26,7 +26,7 @@ from pydantic import Field, StrictInt
 
 from . import __version__
 from .client import LawAPIClient, redact_oc
-from .errors import ErrorCode, create_error_response
+from .errors import ErrorCode, create_error_response, failure_guidance
 from .params import map_params_to_upstream, resolve_oc
 from .article_struct import build_article_struct, law_page_url, parse_body, unmapped_keys
 from .statements import STATEMENT_TOOLS, with_statement
@@ -4784,7 +4784,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                          response_type="JSON", display=100)
         err = _result_error(res, "law 법령약칭 검색")
         if err:
-            return _upstream_failure_response(name, err)
+            return _upstream_failure_response(name, err, res)
         rows = law_rows(res)
         if not rows and not _search_body_valid(res, "JSON"):
             return _upstream_failure_response(name, {"source": "law 법령약칭 검색 (응답 해석 불가)",
@@ -4809,14 +4809,20 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         root = next(iter(jd.values())) if isinstance(jd, dict) and jd else None
         return isinstance(root, dict) and "totalCnt" in root
 
-    def _upstream_failure_response(law_name: str, failure: dict) -> dict:
+    def _upstream_failure_response(law_name: str, failure: dict, result: Optional[dict] = None) -> dict:
+        """Error answer for a failed law-name lookup. ``result``: the failed run_search result, whose hints and
+        ``oc_source`` follow the code as in article_amendment_diff's side failure (#128, failure_guidance)."""
+        check = "OC 승인 및 해당 API 신청 여부(open.law.go.kr)와 네트워크 상태를 확인하세요"
+        guide, extra = failure_guidance(result, failure["error_code"],
+                                        "open.law.go.kr에서 해당 법령 목록 API 사용 신청이 필요합니다",
+                                        ["잠시 후 다시 시도하세요", check], fallback=[check])
         return create_error_response(
             error_code=failure["error_code"],
             message=f"법령 '{law_name}' 조회 중 upstream 오류가 발생했습니다 ({failure['source']}={failure['error_code']}). Upstream request failed.",
-            hints=["법령이 없는 것이 아니라 조회가 실패했습니다. 잠시 후 다시 시도하세요",
-                   "OC 승인 및 해당 API 신청 여부(open.law.go.kr)와 네트워크 상태를 확인하세요"],
+            hints=["법령이 없는 것이 아니라 조회가 실패했습니다.", *guide],
             success=False,
             failed_sources=[dict(failure)],
+            **extra,
         )
 
     def _resolve_law_versions(law_name: str, resolved_oc: str, response_type: str,
@@ -4925,7 +4931,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 )
                 err = _result_error(search_result, "eflaw 법령 검색")
                 if err:
-                    return _upstream_failure_response(law_name, err)
+                    return _upstream_failure_response(law_name, err, search_result)
                 stage_rows = law_rows(search_result)
                 if not stage_rows and not _search_body_valid(search_result, response_type):
                     # an empty/{}/truncated body is an upstream failure, never "law not found"
@@ -5090,7 +5096,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 )
                 err = _result_error(lid_result, "eflaw 연혁 조회")
                 if err:
-                    return _upstream_failure_response(law_name or f"법령ID {law_id}", err)
+                    return _upstream_failure_response(law_name or f"법령ID {law_id}", err, lid_result)
                 raw_rows = law_rows(lid_result)
                 if not raw_rows and not _search_body_valid(lid_result, response_type):
                     # an unreadable history page is an upstream failure, not "no versions"
@@ -6205,17 +6211,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             failed = res.get("status") != "ok"
             code = (res.get("error_code") if failed else None) or ErrorCode.UPSTREAM_ERROR
             why = str(res.get("message") or (res.get("error_code") if failed else None) or state or "unusable").strip().rstrip(".")
-            hints = ["조회 실패이지 조문 없음이 아닙니다."]
-            own = [h for h in (res.get("hints") or []) if isinstance(h, str)] if failed else []
-            extra = {k: res[k] for k in ("oc_source", "may_be_not_subscribed") if failed and k in res}
-            if code == ErrorCode.API_NOT_SUBSCRIBED or extra.get("may_be_not_subscribed"):
-                hints.append("open.law.go.kr에서 해당 법령 본문 API(eflaw/law)를 신청하세요.")
-                if code != ErrorCode.API_NOT_SUBSCRIBED:
-                    hints += own
-            elif code in (ErrorCode.TIMEOUT, ErrorCode.UPSTREAM_ERROR):
-                hints.append("잠시 후 다시 시도하세요.")
-            else:
-                hints += own
+            guide, extra = failure_guidance(res if failed else None, code,
+                                            "open.law.go.kr에서 해당 법령 본문 API(eflaw/law)를 신청하세요.",
+                                            ["잠시 후 다시 시도하세요."])
+            hints = ["조회 실패이지 조문 없음이 아닙니다.", *guide]
             where = f"MST {mst}" + (f"(시행 {ef})" if ef else "")
             return create_error_response(
                 error_code=code,
@@ -6450,7 +6449,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                              response_type="JSON", display=100)
             err = _result_error(res, f"{target} 법령명 검색")
             if err:
-                return _upstream_failure_response(name, err)
+                return _upstream_failure_response(name, err, res)
             rows = law_rows(res)
             if not rows and not _search_body_valid(res, "JSON"):
                 return _upstream_failure_response(name, {"source": f"{target} 법령명 검색 (응답 해석 불가)",
