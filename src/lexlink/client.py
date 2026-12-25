@@ -580,6 +580,18 @@ def _is_transient_failure(response: httpx.Response) -> bool:
     return 500 <= code < 600 or (code == 404 and not response.content.strip())
 
 
+# #150: the connection to law.go.kr broke before a complete answer came back (the server closed it without a
+# response, refused or reset it, a proxy failed). An upstream condition, not a LexLink bug: UPSTREAM_ERROR with
+# ``transport_error`` = the httpx class name (no ``upstream_status``: there is no HTTP answer), and one retry under
+# the #141 rules. Timeouts stay TIMEOUT. LocalProtocolError / UnsupportedProtocol (a request LexLink built wrongly)
+# are not listed: they stay INTERNAL_ERROR.
+UPSTREAM_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
+
+
+def _is_upstream_transport_error(e: BaseException) -> bool:
+    return isinstance(e, UPSTREAM_TRANSPORT_ERRORS) and not isinstance(e, httpx.TimeoutException)
+
+
 class LawAPIClient:
     """HTTP client for law.go.kr API with error handling and logging."""
 
@@ -734,8 +746,14 @@ class LawAPIClient:
         )
 
         try:
-            response = self._get(url)
-            response = self._retry_transient(response, url, request_id)
+            try:
+                response = self._get(url)
+            except httpx.TransportError as first:
+                if not _is_upstream_transport_error(first):
+                    raise   # TIMEOUT, or a request LexLink built wrongly (INTERNAL_ERROR)
+                response = self._retry_transport(first, url, request_id)
+            else:
+                response = self._retry_transient(response, url, request_id)
             response.raise_for_status()
             response = self._follow_antibot(response)
 
@@ -794,6 +812,26 @@ class LawAPIClient:
                 upstream_status=e.response.status_code,
             )
 
+        except UPSTREAM_TRANSPORT_ERRORS as e:   # timeouts were caught above
+            name = e.__class__.__name__
+            detail = redact_oc(str(e), params.get("OC"))
+            logger.error(
+                f"API connection error: {name}: {detail}",
+                extra={"request_id": request_id, "transport_error": name},
+            )
+            return create_error_response(
+                error_code=ErrorCode.UPSTREAM_ERROR,
+                message=f"law.go.kr connection failed before a complete response ({name})"
+                        + (f": {detail}" if detail else ""),
+                hints=[
+                    "law.go.kr closed or refused the connection; this is usually temporary",
+                    "Retry after a few seconds",
+                    "If it keeps failing, law.go.kr may be down or unreachable from this server",
+                ],
+                request_id=request_id,
+                transport_error=name,
+            )
+
         except Exception as e:
             # Never logger.exception: the exception text/traceback can carry the
             # request URL (with OC). Log a redacted message plus frames only.
@@ -814,36 +852,57 @@ class LawAPIClient:
                 request_id=request_id,
             )
 
+    def _retry_gate(self, extra: dict, what: str) -> bool:
+        """Whether the one #141 retry may be sent now; when it may, the pause has been taken and the retry counted.
+
+        No retry when the tool's cap (or retry ceiling and reserve) leaves no room, the per-call retry is used, or
+        the context deadline is too close (before or after the pause): then nothing is sent and nothing counted."""
+        if not retry_allowed():
+            logger.info("API transient error not retried (no room in the tool's upstream call cap)", extra=extra)
+            return False
+        ctx_deadline = current_deadline()
+        if ctx_deadline is not None and ctx_deadline - time.monotonic() < TRANSIENT_RETRY_BACKOFF_S + 1.0:
+            return False
+        # info, not error: the failure itself is logged once, by the caller, if the retry does not mend it
+        logger.info(f"API transient {what}, retrying once", extra=extra)
+        time.sleep(TRANSIENT_RETRY_BACKOFF_S)
+        ctx_deadline = current_deadline()
+        if ctx_deadline is not None and ctx_deadline - time.monotonic() < 1.0:
+            return False   # the deadline came during the pause: nothing sent, nothing counted
+        count_retry()
+        return True
+
     def _retry_transient(self, response: httpx.Response, url: str, request_id: str) -> httpx.Response:
         """One more try of ``url`` after a transient failure (#141: empty-body 404, 5xx), else ``response`` as is.
 
-        The retry is a counted request (request log and the tool's logical count). It is not sent when the tool's
-        cap leaves no room for it or the context deadline is too close; a retry that times out or fails to connect
-        gives back the first answer, so the caller sees the error it saw before."""
+        The retry is a counted request (request log and the tool's logical count), sent only when ``_retry_gate``
+        allows it; a retry that times out or fails to connect gives back the first answer, so the caller sees the
+        error it saw before."""
         if not _is_transient_failure(response):
             return response
-
-        def time_left() -> bool:
-            ctx_deadline = current_deadline()
-            return ctx_deadline is None or ctx_deadline - time.monotonic() >= 1.0
-
-        extra = {"request_id": request_id, "status_code": response.status_code}
-        if not retry_allowed():
-            logger.info("API transient error not retried (no room in the tool's upstream call cap)", extra=extra)
+        if not self._retry_gate({"request_id": request_id, "status_code": response.status_code},
+                                f"HTTP {response.status_code}"):
             return response
-        ctx_deadline = current_deadline()
-        if ctx_deadline is not None and ctx_deadline - time.monotonic() < TRANSIENT_RETRY_BACKOFF_S + 1.0:
-            return response
-        # info, not error: the failure itself is logged once, by the caller, if the retry does not mend it
-        logger.info(f"API transient HTTP {response.status_code}, retrying once", extra=extra)
-        time.sleep(TRANSIENT_RETRY_BACKOFF_S)
-        if not time_left():
-            return response   # the deadline came during the pause: nothing sent, nothing counted
-        count_retry()
         try:
             return self._get(url)
         except httpx.HTTPError:   # timeout / connection failure on the retry: keep the first answer
             return response
+
+    def _retry_transport(self, first: httpx.TransportError, url: str, request_id: str) -> httpx.Response:
+        """One more try of ``url`` after the connection broke (#150), under the same rules as ``_retry_transient``.
+
+        Returns the retry's response when it is a usable answer; re-raises ``first`` when no retry is sent, or the
+        retry fails too (any httpx error, or a transient 5xx / empty 404), so the caller reports the first error."""
+        name = first.__class__.__name__
+        if not self._retry_gate({"request_id": request_id, "transport_error": name}, f"connection error ({name})"):
+            raise first
+        try:
+            response = self._get(url)
+        except httpx.HTTPError:
+            raise first from None
+        if _is_transient_failure(response):
+            raise first
+        return response
 
     def _follow_antibot(self, response: httpx.Response, max_hops: int = 3) -> httpx.Response:
         """
