@@ -820,6 +820,7 @@ def _raw_units(result: dict) -> Optional[list]:
 
 
 DROPPED_ANNEX_CAP = 10
+DROPPED_ANNEX_MORE_CAP = 60  # numbers only past DROPPED_ANNEX_CAP (#155 review)
 
 
 def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
@@ -827,7 +828,8 @@ def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
 
     ``{"note", "annexes": [{"annex_no", "title"}] (capped), "total"}`` or None when no numbered 별표
     is among the dropped parts. ``annex_no`` is in the form annex_as_of parses ("7", "7의2"); the
-    date is the requested ef_yd, else the version's own 시행일자 (omitted when neither is known)."""
+    date is the shown version's own 시행일자, else the requested ef_yd (omitted when neither is known).
+    Past the cap, ``more`` lists the remaining annex numbers only (capped at DROPPED_ANNEX_MORE_CAP)."""
     import re
     from . import article_penalties as ap
     if not isinstance(data, dict):
@@ -848,7 +850,9 @@ def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
     info = parent.get("기본정보") if isinstance(parent.get("기본정보"), dict) else {}
     name = str(info.get("법령명_한글") or info.get("법령명한글") or "").strip() or str(info.get("법령ID") or "").strip()
     date = None
-    for cand in (ef_yd, info.get("시행일자")):
+    # The shown body's own 시행일자 first: annex_as_of reads the version in force on that date, so the
+    # hint names the version actually shown; the requested ef_yd only when the body has no date.
+    for cand in (info.get("시행일자"), ef_yd):
         m = re.fullmatch(r"\s*(\d{4})-?(\d{2})-?(\d{2})\s*", str(cand)) if cand not in (None, "") else None
         if m:
             date = "-".join(m.groups())
@@ -857,7 +861,8 @@ def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
     call += f', as_of="{date}")' if date else ")"
     note = (f"생략된 별표는 {call}처럼 하나씩 받을 수 있음(annex_no는 dropped_annexes의 번호"
             f"{', as_of는 이 판의 시행일' if date else ''})")
-    return {"note": note, "annexes": annexes[:DROPPED_ANNEX_CAP], "total": len(annexes)}
+    more = [a["annex_no"] for a in annexes[DROPPED_ANNEX_CAP:DROPPED_ANNEX_CAP + DROPPED_ANNEX_MORE_CAP]]
+    return {"note": note, "annexes": annexes[:DROPPED_ANNEX_CAP], "more": more, "total": len(annexes)}
 
 
 def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None,
@@ -929,6 +934,7 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
                     out["dropped_annexes"] = annex_hint["annexes"]
                     if annex_hint["total"] > len(annex_hint["annexes"]):
                         out["dropped_annexes_total"] = annex_hint["total"]
+                        out["dropped_annex_nos_more"] = annex_hint["more"]
                     out["truncated_note"] += " " + annex_hint["note"]
                 out["truncated_detail"].append({
                     "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,

@@ -726,13 +726,24 @@ def test_paged_law_names_annex_as_of_when_annexes_dropped(call):
     assert ap.parse_annex_no("7의2") == (7, 2)
 
 
-def test_paged_eflaw_uses_requested_ef_yd_and_caps_list(call):
+def test_paged_eflaw_date_is_shown_body_and_caps_list(call):
+    """#155 review: the hint date is the shown body's 시행일자 (annex_as_of reads the version in force
+    then), not a differing requested ef_yd; past the cap the remaining numbers are listed."""
     raw = _annex_law([_annex(n) for n in range(1, 16)], 시행일자="20250101")
     StubClient.payload["eflaw"] = json.dumps(raw, ensure_ascii=False)
     out = call("eflaw_service", mst="1", ef_yd="20240301", sections="full", max_chars=5000)
     note = out["truncated_detail"][1]["note"]
-    assert 'as_of="2024-03-01"' in note and "2025-01-01" not in note
+    assert 'as_of="2025-01-01"' in note and "2024-03-01" not in note
     assert len(out["dropped_annexes"]) == 10 and out["dropped_annexes_total"] == 15
+    assert out["dropped_annex_nos_more"] == ["11", "12", "13", "14", "15"]
+
+
+def test_paged_eflaw_falls_back_to_requested_ef_yd(call):
+    raw = _annex_law([_annex(1), _annex(2), _annex(3)], 시행일자="")
+    StubClient.payload["eflaw"] = json.dumps(raw, ensure_ascii=False)
+    out = call("eflaw_service", mst="1", ef_yd="20240301", sections="full", max_chars=5000)
+    assert 'as_of="2024-03-01"' in out["truncated_detail"][1]["note"]
+    assert "dropped_annex_nos_more" not in out
 
 
 def test_paged_law_without_annex_keeps_old_note(call):
