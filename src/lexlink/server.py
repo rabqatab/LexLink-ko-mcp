@@ -2454,8 +2454,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             "possible_overruling_needs_review" (leads only), "case_not_found" (the case number is
             not in the 판례 index, e.g. a joined case's second number: nothing can be said),
             "incomplete_search" (citing list truncated, or a candidate not read) or
-            "no_overruling_found_in_searched_set" (NOT "not overruled": see searched_scope and
-            caveats; treat as 확인 필요). Also target, searched_scope, upstream_calls.
+            "no_overruling_found_in_searched_set" (0 변경 marks in the 전원합의체 read;
+            scope: searched_scope, caveats). Also target, searched_scope, upstream_calls.
             With env LEXLINK_OVERRULE_GRAPH set to a usable file, also `dataset_check` {status (agrees / dataset_only /
             dataset_needs_check / live_only / not_in_dataset / conflict_in_dataset), grade, edges, statement, ...}:
             local 초안(AI 추출), never a verdict alone. Absent otherwise.

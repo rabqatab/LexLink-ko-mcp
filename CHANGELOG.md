@@ -8,6 +8,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `prec_status`: the clean result leads with what was read, in positive wording (issue #146)
+- Why: for a precedent that later 전원합의체 decisions cite without any change marker, with every candidate read (`no_overruling_found_in_searched_set`), the statement ended "…변경 표시를 찾지 못했습니다. 변경되지 않았다는 뜻이 아닙니다 — 확인 필요." Models then withheld the answer even when "not overruled within the scope read" was the right one. Same fix as #138 for `law_constitutional_check`. The user decided (2026-12-25) to revisit this wording, which had been left as it was.
+- `no_overruling_found_in_searched_set`: the statement now says what was read, then the scope as a separate positive sentence, e.g. "2000다72572: 이 판례를 인용한 이후 대법원 전원합의체 판결 2건(후보 2건 전부)을 읽었고, 변경 표시((변경)/(폐기)/변경한다)는 0건입니다. 그중 2건은 변경 표시 없이 인용합니다(cited_without_change_marker). 전원합의체가 아닌 이후 인용 판결 34건은 읽지 않았습니다(later_non_en_banc_citing_count). 확인 범위는 이후 대법원 전원합의체 판결의 변경 표시입니다. 하급심 파기·취소, 헌재 결정, 법령 개정에 따른 실효, 표기가 다른 인용·결합사건 뒤 번호만 인용한 판결은 따로 확인해야 합니다." With no later 전원합의체 candidate: "이 사건번호로 검색된 판결 6건 중 이후 대법원 전원합의체 판결이 없어 읽을 전원합의체 후보 0건입니다." No double negative and no "확인 필요" in this case.
+- `incomplete_search`: the statement also leads with what was read ("후보 2건 중 1건을 읽었고, 읽은 판결의 변경 표시((변경)/(폐기)/변경한다)는 0건입니다."), then "일부만 확인한 결과입니다: <reasons>." and ends "읽지 않은 부분의 변경 여부는 확인 필요(incomplete_search)." It no longer says "판단할 수 없습니다".
+- Unchanged: `overruled_found`, `possible_overruling_needs_review` and `case_not_found` statements (the last two keep "확인 필요"), and the `prec_service(check_overruled)` time-budget and busy statements.
+- Caveat: the last item now reads "no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다. 검색 범위 밖은 확인하지 않았습니다." The tool description drops "treat as 확인 필요" for that value (3 bytes shorter). `citation_verdicts` copies the prec_status statement as is, so it follows.
+- No logic change: status values, fields and their meanings, `searched_scope`, policy and upstream calls are unchanged. No new field.
+- Live check 2026-12-25, main c274564 vs this branch, 8 public case numbers (77다268, 72누207, 94므1713, 88다카16867, 2000다72572, 2000다72572 with `max_scan` 1, 2010다28604, 2099다99999): `overruling_status`, `upstream_calls` and scope counts identical; only the statement of the clean and incomplete results changed.
+
 #### `article_penalties`: every 항·호 of the clause, uncovered 항, one-항 queries, plain wording (issue #139)
 - The 항 scope was lost: a clause naming "제60조제1항ㆍ제2항ㆍ제4항 및 제5항" gave `reference` "제60조제1항" and a statement without any 항, so 제60조제6항·제7항 read as punished; 근로기준법 제23조 read "제107조제1항(징역 5년 이하·벌금 5천만원 이하)" although 제107조 names only 제23조제2항 (제1항, 부당해고, has no penalty in that law). `reference` is now read with list carry-over and lists every 항·호 ("제60조제1항ㆍ제2항ㆍ제4항ㆍ제5항", "제76조의3제2항ㆍ제4항ㆍ제5항ㆍ제7항"; "같은 조 제4항 본문ㆍ제7항" keeps 제7항); a hit that names only some 항·호 gets `article_scope` and the statement says so ("제107조제1항(제23조제2항 위반; 징역 5년 이하·벌금 5천만원 이하)").
 - New field `uncovered_paragraphs` (only when the article has numbered 항, every direct hit names some 항·호 of it, and some 항 are left): the 항 that no clause of the law's 벌칙 provisions names at all ("직접 가리키는 벌칙·과태료 조항이 없는 항: 제1항(uncovered_paragraphs)"). A 항 named anywhere in those provisions is never listed: inside a 준용 parenthesis, in a 과태료 clause under a "부과ㆍ징수" title, in "…제74조제1항을 위반하여 … 제1항과 같은 형에 처한다", in a 가중 or 공무원 의제 clause. 삭제된 항 are left out.
@@ -1107,6 +1116,15 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `prec_status`: 변경 표시 없는 판례의 statement를 읽은 것 중심의 긍정형으로(이슈 #146)
+- 이유: 이후 전원합의체 판결이 변경 표시 없이 인용만 하고 후보를 모두 읽은 판례(`no_overruling_found_in_searched_set`)의 statement가 "…변경 표시를 찾지 못했습니다. 변경되지 않았다는 뜻이 아닙니다 — 확인 필요."로 끝나, "읽은 범위에서 변경되지 않음"이 맞는 답일 때도 모델이 판단을 보류했다. #138(`law_constitutional_check`)과 같은 방식으로 고쳤다. 사용자 결정(2026-12-25): 그대로 두기로 했던 이 문구를 다시 보기로 했다.
+- `no_overruling_found_in_searched_set`: 읽은 것을 먼저 쓰고 범위는 긍정형 문장으로 따로 쓴다. 예: "2000다72572: 이 판례를 인용한 이후 대법원 전원합의체 판결 2건(후보 2건 전부)을 읽었고, 변경 표시((변경)/(폐기)/변경한다)는 0건입니다. 그중 2건은 변경 표시 없이 인용합니다(cited_without_change_marker). 전원합의체가 아닌 이후 인용 판결 34건은 읽지 않았습니다(later_non_en_banc_citing_count). 확인 범위는 이후 대법원 전원합의체 판결의 변경 표시입니다. 하급심 파기·취소, 헌재 결정, 법령 개정에 따른 실효, 표기가 다른 인용·결합사건 뒤 번호만 인용한 판결은 따로 확인해야 합니다." 이후 전원합의체 후보가 없으면 "이 사건번호로 검색된 판결 6건 중 이후 대법원 전원합의체 판결이 없어 읽을 전원합의체 후보 0건입니다."로 쓴다. 이 경우 이중 부정과 "확인 필요"를 붙이지 않는다.
+- `incomplete_search`: 읽은 것을 먼저 쓰고("후보 2건 중 1건을 읽었고, 읽은 판결의 변경 표시((변경)/(폐기)/변경한다)는 0건입니다.") "일부만 확인한 결과입니다: <이유>."와 "읽지 않은 부분의 변경 여부는 확인 필요(incomplete_search)."로 끝난다. "판단할 수 없습니다"는 쓰지 않는다.
+- 그대로: `overruled_found`, `possible_overruling_needs_review`, `case_not_found`의 statement(뒤의 둘은 "확인 필요" 유지), `prec_service(check_overruled)`의 시간 초과·동시 실행 statement.
+- caveat: 마지막 항목을 "no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다. 검색 범위 밖은 확인하지 않았습니다."로 바꿨다. 도구 설명에서 이 값의 "treat as 확인 필요"를 뺐다(3바이트 짧아짐). `citation_verdicts`는 prec_status의 statement를 그대로 옮기므로 함께 바뀐다.
+- 판정 로직은 그대로: 상태 값, 필드와 의미, `searched_scope`, policy, upstream 호출이 같다. 새 필드 없음.
+- 실조회 2026-12-25, main c274564와 이 브랜치, 공개 사건번호 8건(77다268, 72누207, 94므1713, 88다카16867, 2000다72572, `max_scan` 1의 2000다72572, 2010다28604, 2099다99999): `overruling_status`, `upstream_calls`, 범위 수치가 같고 깨끗한 결과와 불완전 결과의 statement만 바뀌었다.
 
 #### `article_penalties`: 벌칙 조항의 항·호 전부, 가리키지 않는 항, 한 항 질의, 이중 부정 없는 문구(이슈 #139)
 - 항 범위가 사라졌음: "제60조제1항ㆍ제2항ㆍ제4항 및 제5항"을 가리키는 조항의 `reference`가 "제60조제1항"이고 statement에 항이 없어 제60조제6항·제7항도 벌칙 대상처럼 읽혔고, 근로기준법 제23조는 제107조가 제23조제2항만 가리키는데도 "제107조제1항(징역 5년 이하·벌금 5천만원 이하)"로 나왔음(제1항 부당해고는 이 법에 벌칙 없음). 이제 `reference`를 목록을 이어 읽어 항·호를 모두 적고("제60조제1항ㆍ제2항ㆍ제4항ㆍ제5항", "제76조의3제2항ㆍ제4항ㆍ제5항ㆍ제7항", "같은 조 제4항 본문ㆍ제7항"의 제7항 포함), 일부 항·호만 가리키는 조항에는 `article_scope`를 주며 statement에도 적음("제107조제1항(제23조제2항 위반; 징역 5년 이하·벌금 5천만원 이하)").

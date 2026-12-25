@@ -153,8 +153,77 @@ def test_cited_without_marker_is_not_overruled(status):
     out = status(case_number="92다17754")
     assert out["overruling_status"] == ps.NONE_FOUND
     assert out["evidence"] == [] and out["cited_without_change_marker"][0]["source"]["case_number"] == "2013므2250"
-    assert "변경되지 않았다는 뜻이 아닙니다" in out["statement"]
+    assert out["statement"] == (
+        "92다17754: 이 판례를 인용한 이후 대법원 전원합의체 판결 1건(후보 1건 전부)을 읽었고, "
+        "변경 표시((변경)/(폐기)/변경한다)는 0건입니다. 그중 1건은 변경 표시 없이 인용합니다(cited_without_change_marker). "
+        + ps.NONE_FOUND_SCOPE)
+    assert "확인 필요" not in out["statement"] and "뜻이 아닙니다" not in out["statement"]
+    assert not any("뜻이 아닙니다" in c for c in out["caveats"])
+    assert "no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다." in out["caveats"][-1]
     assert out["overruling_status"] != "not_overruled"
+
+
+# ---- statement wording per status (#146) ----------------------------------------------------
+
+def _scope(**kw):
+    base = {"scanned": [{"case_number": "2013므2250"}], "later_en_banc_candidates": 1, "search_rows_total": 4,
+            "search_rows_listed": 4, "search_list_truncated": False, "not_scanned_en_banc": [], "unscannable": [],
+            "unreadable": [], "later_non_en_banc_citing_count": 0}
+    return {**base, **kw}
+
+
+def test_clean_scan_leads_with_what_was_read_and_states_scope_positively():
+    text = ps.statement(ps.NONE_FOUND, "94므1713", _scope(later_non_en_banc_citing_count=2), 0, 1)
+    assert text.startswith("94므1713: 이 판례를 인용한 이후 대법원 전원합의체 판결 1건(후보 1건 전부)을 읽었고, "
+                           "변경 표시((변경)/(폐기)/변경한다)는 0건입니다.")
+    assert "그중 1건은 변경 표시 없이 인용합니다(cited_without_change_marker)." in text
+    assert "전원합의체가 아닌 이후 인용 판결 2건은 읽지 않았습니다(later_non_en_banc_citing_count)." in text
+    assert text.endswith(ps.NONE_FOUND_SCOPE)
+    assert "확인 범위는 이후 대법원 전원합의체 판결의 변경 표시입니다." in ps.NONE_FOUND_SCOPE
+    for part in ("하급심 파기·취소", "헌재 결정", "법령 개정에 따른 실효", "표기가 다른 인용", "결합사건 뒤 번호", "따로 확인해야"):
+        assert part in ps.NONE_FOUND_SCOPE
+    assert "확인 필요" not in text and "뜻이 아닙" not in text and "찾지 못했" not in text
+    # no citation sentence when nothing was cited without a marker
+    assert "cited_without_change_marker" not in ps.statement(ps.NONE_FOUND, "94므1713", _scope(), 0, 0)
+
+
+def test_clean_scan_with_no_en_banc_candidate_says_so_plainly():
+    text = ps.statement(ps.NONE_FOUND, "72누207", _scope(scanned=[], later_en_banc_candidates=0, search_rows_total=3,
+                                                         later_non_en_banc_citing_count=2), 0, 0)
+    assert text.startswith("72누207: 이 사건번호로 검색된 판결 3건 중 이후 대법원 전원합의체 판결이 없어 "
+                           "읽을 전원합의체 후보 0건입니다.")
+    assert "전원합의체가 아닌 이후 인용 판결 2건은 읽지 않았습니다" in text and text.endswith(ps.NONE_FOUND_SCOPE)
+    assert "확인 필요" not in text
+    bare = ps.statement(ps.NONE_FOUND, "72누207", _scope(scanned=[], later_en_banc_candidates=0, search_rows_total=1), 0)
+    assert "전원합의체가 아닌" not in bare and "읽을 전원합의체 후보 0건" in bare
+
+
+def test_incomplete_leads_with_what_was_read_then_reasons_and_keeps_check_needed():
+    sc = _scope(scanned=[{"case_number": "2013므2250"}], later_en_banc_candidates=3,
+                not_scanned_en_banc=[{"case_number": "2020다1", "decision_date": "20200101"}],
+                unscannable=[{"case_number": "2019다2"}])
+    text = ps.statement(ps.INCOMPLETE, "94므1713", sc, 0, 1)
+    assert text.startswith("94므1713: 이 판례를 인용한 이후 대법원 전원합의체 판결 후보 3건 중 1건을 읽었고, "
+                           "읽은 판결의 변경 표시((변경)/(폐기)/변경한다)는 0건입니다. 그중 1건은 변경 표시 없이 인용합니다")
+    assert "일부만 확인한 결과입니다: 읽지 않은 후보 전원합의체 판결 2020다1(20200101); 본문이 제공되지 않은 후보 2019다2." in text
+    assert text.endswith("읽지 않은 부분의 변경 여부는 확인 필요(incomplete_search).")
+    assert "판단할 수 없습니다" not in text
+
+
+def test_possible_case_not_found_keep_check_needed_and_overruled_is_unchanged():
+    assert "확인 필요" in ps.statement(ps.POSSIBLE, "94므1713", _scope(), 0)
+    assert "확인 필요" in ps.statement(ps.CASE_NOT_FOUND, "94므1720", _scope(), 0)
+    assert ps.statement(ps.OVERRULED_FOUND, "94므1713", _scope(), 1) == (
+        "94므1713: 이후 전원합의체 판결 1건이 이 판례를 변경한다고 표시한 근거가 있습니다(evidence 참조). 인용된 원문을 확인하세요.")
+
+
+def test_double_negative_is_gone_from_every_status_and_caveat():
+    for st in (ps.OVERRULED_FOUND, ps.POSSIBLE, ps.CASE_NOT_FOUND, ps.INCOMPLETE, ps.NONE_FOUND):
+        sc = _scope(search_list_truncated=True, search_rows_total=500) if st == ps.INCOMPLETE else _scope()
+        assert "뜻이 아닙" not in ps.statement(st, "94므1713", sc, 1, 1), st
+    assert not any("뜻이 아닙" in c or "변경되지 않았다" in c for c in ps.CAVEATS)
+    assert ps.CAVEATS[-1] == ("no_overruling_found_in_searched_set은 읽은 전원합의체 판결에 대한 결과입니다. "
+                              "검색 범위 밖은 확인하지 않았습니다.")
 
 
 def test_generic_change_sentence_is_only_a_lead(status):
@@ -206,6 +275,8 @@ def test_truncated_citing_list_is_incomplete_not_clean(status):
     out = status(case_number="92다17754")
     assert out["searched_scope"]["search_list_truncated"] is True
     assert out["overruling_status"] == ps.INCOMPLETE and "일부만 확인" in out["statement"]
+    assert out["statement"].startswith("92다17754: 이 판례를 인용한 이후 대법원 전원합의체 판결 후보 1건 중 1건을 읽었고")
+    assert out["statement"].endswith("확인 필요(incomplete_search).")
     # positive evidence stays positive, with the partial scope stated
     FakeClient.totals[("q", "94므1713")] = 500
     found = status(case_number="94므1713")
