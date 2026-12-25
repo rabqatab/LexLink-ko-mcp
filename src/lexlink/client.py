@@ -581,11 +581,15 @@ def _is_transient_failure(response: httpx.Response) -> bool:
 
 
 # #150: the connection to law.go.kr broke before a complete answer came back (the server closed it without a
-# response, refused or reset it, a proxy failed). An upstream condition, not a LexLink bug: UPSTREAM_ERROR with
+# response, refused or reset it, a proxy on the way failed). Not a LexLink code bug: UPSTREAM_ERROR with
 # ``transport_error`` = the httpx class name (no ``upstream_status``: there is no HTTP answer), and one retry under
-# the #141 rules. Timeouts stay TIMEOUT. LocalProtocolError / UnsupportedProtocol (a request LexLink built wrongly)
-# are not listed: they stay INTERNAL_ERROR.
+# the #141 rules. ProxyError is kept here (a proxy between LexLink and law.go.kr, neutral hints). Timeouts stay
+# TIMEOUT. LocalProtocolError / UnsupportedProtocol (a request LexLink built wrongly) are not listed: they stay
+# INTERNAL_ERROR.
 UPSTREAM_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
+# An answer came back but could not be read (a body that does not decode, a redirect loop): also UPSTREAM_ERROR
+# with ``transport_error``, not retried (the same answer would most likely come back).
+UPSTREAM_RESPONSE_ERRORS = (httpx.DecodingError, httpx.TooManyRedirects)
 
 
 def _is_upstream_transport_error(e: BaseException) -> bool:
@@ -812,22 +816,27 @@ class LawAPIClient:
                 upstream_status=e.response.status_code,
             )
 
-        except UPSTREAM_TRANSPORT_ERRORS as e:   # timeouts were caught above
+        except UPSTREAM_TRANSPORT_ERRORS + UPSTREAM_RESPONSE_ERRORS as e:   # timeouts were caught above
             name = e.__class__.__name__
             detail = redact_oc(str(e), params.get("OC"))
+            unreadable = isinstance(e, UPSTREAM_RESPONSE_ERRORS)
             logger.error(
-                f"API connection error: {name}: {detail}",
+                f"API {'unreadable response' if unreadable else 'connection error'}: {name}: {detail}",
                 extra={"request_id": request_id, "transport_error": name},
             )
             return create_error_response(
                 error_code=ErrorCode.UPSTREAM_ERROR,
-                message=f"law.go.kr connection failed before a complete response ({name})"
+                message=(f"law.go.kr response could not be read ({name})" if unreadable
+                         else f"law.go.kr connection failed before a complete response ({name})")
                         + (f": {detail}" if detail else ""),
-                hints=[
-                    "law.go.kr closed or refused the connection; this is usually temporary",
+                hints=([
+                    "law.go.kr sent a response that could not be read (bad encoding or a redirect loop)",
+                    "Retry later; if it keeps failing, report the request_id",
+                ] if unreadable else [
+                    "The connection to law.go.kr broke before a complete response; this is usually temporary",
                     "Retry after a few seconds",
-                    "If it keeps failing, law.go.kr may be down or unreachable from this server",
-                ],
+                    "If it keeps failing, law.go.kr or the network path to it may be down",
+                ]),
                 request_id=request_id,
                 transport_error=name,
             )

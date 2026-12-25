@@ -1038,10 +1038,21 @@ def _run_overruled_check(*, get_client, oc: str, prec_id: str, max_scan: int = D
         ctx = contextvars.copy_context()   # per-request OC and the upstream-call counter must reach the worker
         ex = cf.ThreadPoolExecutor(max_workers=1)
 
+        def scan():
+            # #150: the budget is also the context deadline, so LawAPIClient caps each request at it and sends no
+            # transient retry (#141) past it: nothing reaches law.go.kr from this worker after the tool returned
+            from .upstream_count import current_deadline, reset_deadline, set_deadline
+            outer = current_deadline()
+            token = set_deadline(deadline if outer is None else min(outer, deadline))
+            try:
+                return run_prec_status(get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
+                                       max_scan=max_scan, deadline=deadline)
+            finally:
+                reset_deadline(token)
+
         def work():
             try:
-                return ctx.run(run_prec_status, get_client=get_client, oc=oc, case_number=None, prec_id=str(prec_id),
-                               max_scan=max_scan, deadline=deadline)
+                return ctx.run(scan)
             finally:
                 _CHECK_SLOTS.release()
 

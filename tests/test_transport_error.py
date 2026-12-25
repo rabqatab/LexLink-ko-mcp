@@ -13,6 +13,7 @@ import lexlink.client as client_mod
 from lexlink import upstream_count as uc
 from lexlink.cache import get_cache
 from lexlink.citation_verdicts import _unverifiable, unverifiable_reason
+from lexlink.client import LawAPIClient
 from lexlink.errors import ErrorCode, failure_guidance
 
 from test_transient_retry import (FAKE_OC, PARAMS, SERVICE, _empty_search, _under_cap, counted, make_client,
@@ -237,3 +238,62 @@ def test_citation_verdicts_reason_is_upstream_error():
                                 "failed_sources": [{"error_code": failed["error_code"]}]}) == "upstream_error"
     u = _unverifiable("upstream_error", failed)
     assert u == {"reason": "upstream_error", "error_code": ErrorCode.UPSTREAM_ERROR}
+
+
+# ---------------------------------------------------------------- review follow-ups
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cls", [httpx.DecodingError, httpx.TooManyRedirects], ids=lambda c: c.__name__)
+def test_unreadable_answers_are_upstream_errors_without_retry(cls):
+    def bad(req):
+        raise cls(f"bad answer for {req.url}", request=req)
+    c, calls = make_client([bad, ok])
+    out = c.get(SERVICE, dict(PARAMS), "JSON")
+    assert out["error_code"] == "UPSTREAM_ERROR" and out["transport_error"] == cls.__name__
+    assert "upstream_status" not in out and len(calls) == 1
+    assert FAKE_OC not in json.dumps(out, ensure_ascii=False)
+
+
+@pytest.mark.unit
+def test_proxy_error_hints_do_not_blame_law_go_kr():
+    c, _ = make_client([raises(httpx.ProxyError, "proxy refused")])
+    out = c.get(SERVICE, dict(PARAMS), "JSON")
+    assert out["error_code"] == "UPSTREAM_ERROR" and out["transport_error"] == "ProxyError"
+    assert not any("law.go.kr closed" in h for h in out["hints"])
+
+
+@pytest.mark.unit
+def test_pre_pause_deadline_check_skips_the_pause_and_the_retry(monkeypatch):
+    monkeypatch.setattr(client_mod, "TRANSIENT_RETRY_BACKOFF_S", 0.7)
+    slept = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: slept.append(s))
+    c, calls = make_client([disconnect, ok])
+    token = uc.set_deadline(time.monotonic() + 1.5)     # fails the check before the pause, passes the one after
+    try:
+        out = c.get(SERVICE, dict(PARAMS), "JSON")
+    finally:
+        uc.reset_deadline(token)
+    assert slept == [] and len(calls) == 1 and out["transport_error"] == "RemoteProtocolError"
+
+
+@pytest.mark.unit
+def test_check_overruled_sends_nothing_after_its_time_budget(monkeypatch):
+    """The scan worker's budget is the context deadline too, so no retry is sent after the tool returned."""
+    from lexlink.precedent_status import _run_overruled_check
+    monkeypatch.setattr(client_mod, "TRANSIENT_RETRY_BACKOFF_S", 0.7)
+    t0 = time.monotonic()
+    sent = []
+
+    def handler(req):
+        sent.append(time.monotonic() - t0)
+        if len(sent) == 1:
+            time.sleep(0.6)
+            raise httpx.RemoteProtocolError("Server disconnected", request=req)
+        return httpx.Response(200, json={"PrecService": {}}, request=req)
+
+    c = LawAPIClient(base_url="http://law.test")
+    c.client = httpx.Client(transport=httpx.MockTransport(handler))
+    budget = 1.0
+    _run_overruled_check(get_client=lambda: c, oc=FAKE_OC, prec_id="1", time_budget_sec=budget)
+    time.sleep(1.2)                                      # a retry after the pause would have been sent by now
+    assert len(sent) == 1 and all(t < budget for t in sent), sent
