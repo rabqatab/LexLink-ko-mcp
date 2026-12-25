@@ -63,11 +63,16 @@ import logging
 import os
 from typing import Any, Optional
 
+import contextvars
+
 import pydantic_core
 
 from ._helpers import slim_enabled
 
 logger = logging.getLogger(__name__)
+
+# #127: a law_service/eflaw_service paging call leaves {"rebuild": max_chars -> final answer} here
+PAGE_REBUILD: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("lexlink_page_rebuild", default=None)
 
 SEARCH_MAX_CHARS_DEFAULT = 22_000        # soft: raw_content is dropped above this
 SEARCH_HARD_MAX_CHARS_DEFAULT = 45_000   # hard: rows are dropped above this (Claude Code spills ~50K)
@@ -629,17 +634,99 @@ def full_text_note(limit: int, size: int, rec: int, tool: str = "", fallback: bo
             f"{how}로 나누어 받고 next_offset으로 이어 받으세요.{jo}")
 
 
+EXPLICIT_FIT_MARGIN = 1_000   # a suggested max_chars is checked to give at most limit - this (21,000)
+
+
+def fitting_max_chars(limit: int, size: int, cur: int, measure) -> Optional[int]:
+    """#127: the largest tried ``max_chars`` below ``cur`` whose page, rebuilt by ``measure(max_chars)``
+    (final text length, from the body already fetched for the answer), is within ``limit - EXPLICIT_FIT_MARGIN``.
+    A proportional guess first, then lower guesses down to MIN_PAGE_CHARS; None when even that does
+    not fit. Page size is not proportional to max_chars (the first page takes 부칙/별표 only when they
+    fit), so every suggested value is measured, never only estimated."""
+    from .sizing import MIN_PAGE_CHARS
+    target = limit - EXPLICIT_FIT_MARGIN
+
+    def guess(mc: int, got: int) -> int:
+        return max(MIN_PAGE_CHARS, min(mc - 1_000, int(mc * target / max(got, 1)) // 1_000 * 1_000))
+
+    rec = guess(cur, size)
+    if rec >= cur:
+        return None
+    for _ in range(30):
+        got = measure(rec)
+        if got <= target:
+            return rec
+        if rec <= MIN_PAGE_CHARS:
+            return None
+        rec = guess(rec, got)
+    return None
+
+
+def explicit_law_note(limit: int, size: int, args: dict, rec: Optional[int] = None) -> str:
+    """#127: the note of a law_service/eflaw_service answer over ``limit`` for a call that named jo or
+    offset/max_chars. The content is kept as asked; the note gives the next step: ``rec`` (a measured
+    max_chars, fitting_max_chars), or jo when no max_chars fits."""
+    head = (f"응답이 {size:,}자로 크기 기준({limit:,}자)을 넘습니다(요청한 내용을 그대로 실음). "
+            "클라이언트가 자를 수 있습니다.")
+    if args.get("jo"):
+        if args.get("sections") == "brief":
+            return head + ' 조문만 필요하면 sections를 빼고 jo만 주세요(목차 제외).'
+        return head
+    if rec is None:
+        return head + " 더 작은 max_chars로도 기준을 넘으므로(한 쪽에 조문단위를 하나 이상 담음) jo로 조문을 하나씩 받으세요."
+    return head + f" max_chars={rec}로 줄여 offset={args.get('offset') or 0}부터 다시 받으세요."
+
+
+def _noted(res: dict, make_note) -> dict:
+    """``res`` with a leading ``size_note`` (after ``statement``) that names the final size, the note included."""
+    def build(size):
+        note = make_note(size)
+        if "statement" in res:
+            return {"statement": res["statement"], "size_note": note,
+                    **{k: v for k, v in res.items() if k != "statement"}}
+        return {"size_note": note, **res}
+    out = build(text_len(res))
+    for _ in range(3):
+        size = text_len(out)
+        out = build(size)
+        if text_len(out) == size:
+            break
+    return out
+
+
 def full_text_sized(tool: str, fn):
     """Service tools with offset/max_chars paging: a whole-text answer over the soft limit keeps
-    everything and gains a ``size_note`` (after ``statement``) naming the paging arguments."""
+    everything and gains a ``size_note`` (after ``statement``) naming the paging arguments.
+    law_service/eflaw_service calls that name jo or offset/max_chars (#127) keep their content too and
+    gain a ``size_note`` when over the limit (explicit_law_note)."""
     sig = inspect.signature(fn)
 
-    def finish(res, a, kw):
+    def finish(res, a, kw, slot):
         limit = search_max_chars()
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        if args.get("offset") is not None or args.get("max_chars") is not None:
+        explicit = args.get("offset") is not None or args.get("max_chars") is not None
+        if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
+            if "size_note" in res:
+                return res
+            try:
+                size = text_len(res)
+                if size <= limit:
+                    return res
+                rec = None
+                rebuild = slot.get("rebuild")
+                if not args.get("jo") and rebuild is not None:
+                    from .sizing import DEFAULT_PAGE_CHARS
+                    cur = int(args.get("max_chars") or DEFAULT_PAGE_CHARS)
+                    # the rebuild mirrors the answer; any small difference is carried over as an offset
+                    delta = size - text_len(rebuild(cur))
+                    rec = fitting_max_chars(limit, size, cur, lambda mc: text_len(rebuild(mc)) + delta)
+                return _noted(res, lambda size: explicit_law_note(limit, size, args, rec))
+            except Exception:
+                logger.warning("size note skipped for %s", tool, exc_info=True)
+                return res
+        if explicit:
             return res
         # sections="summary" whose 판시사항·판결요지 are empty falls back to the whole text (summary_fallback)
         fallback = args.get("sections") == "summary" and res.get("sections") == "summary_fallback"
@@ -651,21 +738,34 @@ def full_text_sized(tool: str, fn):
             if text_len(res) <= limit:
                 return res
             rec = recommend_max_chars(limit, _chars_per_text_char(res))
-
-            def build(size):
-                note = full_text_note(limit, size, rec, tool, fallback)
-                if "statement" in res:
-                    return {"statement": res["statement"], "size_note": note,
-                            **{k: v for k, v in res.items() if k != "statement"}}
-                return {"size_note": note, **res}
-            out = build(text_len(res))
-            for _ in range(3):  # the note names the final size, the note included
-                size = text_len(out)
-                out = build(size)
-                if text_len(out) == size:
-                    break
-            return out
+            return _noted(res, lambda size: full_text_note(limit, size, rec, tool, fallback))
         except Exception:
             logger.warning("size note skipped for %s", tool, exc_info=True)
             return res
-    return _wrap(fn, finish, "full_text")
+
+    # PAGE_REBUILD: the law paging view leaves a pure rebuild of its page (same fetched body, other
+    # max_chars) for this call only; the tool is never run again, so no upstream call or cache lookup.
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def awrapper(*a, **kw):
+            slot: dict = {}
+            token = PAGE_REBUILD.set(slot)
+            try:
+                res = await fn(*a, **kw)
+            finally:
+                PAGE_REBUILD.reset(token)
+            return finish(res, a, kw, slot)
+        awrapper.lexlink_size_guard = "full_text"
+        return awrapper
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        slot: dict = {}
+        token = PAGE_REBUILD.set(slot)
+        try:
+            res = fn(*a, **kw)
+        finally:
+            PAGE_REBUILD.reset(token)
+        return finish(res, a, kw, slot)
+    wrapper.lexlink_size_guard = "full_text"
+    return wrapper

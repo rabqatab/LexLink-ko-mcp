@@ -75,12 +75,16 @@ class FakeClient:
     eflaw_fault = None         # error code answered by every eflaw lawService request (미신청, TIMEOUT ...)
     law_fault = None           # the same for target=law lawService (MST-level text)
     fault_extra: dict = {}     # fields the client adds to that error (hints, oc_source, may_be_not_subscribed)
+    search_fault = None        # the same for every lawSearch request (law-name resolution, history)
 
     def __init__(self, *a, **k):
         pass
 
     def get(self, endpoint, params, response_type="JSON"):
         FakeClient.calls.append((endpoint, dict(params)))
+        if endpoint == "/DRF/lawSearch.do" and FakeClient.search_fault:
+            return {"status": "error", "error_code": FakeClient.search_fault, "message": f"fake {FakeClient.search_fault}",
+                    "request_id": "f", **FakeClient.fault_extra}
         if endpoint == "/DRF/lawSearch.do":
             rows = FakeClient.rows
             if params.get("LID"):
@@ -146,6 +150,7 @@ def tool(monkeypatch):
     FakeClient.lid_order = None
     FakeClient.eflaw_fault = None
     FakeClient.law_fault = None
+    FakeClient.search_fault = None
     FakeClient.fault_extra = {}
     from lexlink.cache import get_cache
     server = server_mod.create_server()
@@ -602,3 +607,55 @@ def test_retry_hint_only_for_timeout_and_upstream_error(tool, code, kw):
     out = tool(article=2, **kw)
     assert out["error_code"] == code
     assert out["hints"] == ["조회 실패이지 조문 없음이 아닙니다.", RETRY]
+
+
+# ---- #128: a failed law-name lookup (_upstream_failure_response) follows the same rules as #120
+NAME_KW = {"law_name": NAME, "as_of_old": "20250601", "as_of_new": "20261215", "article": 2}
+NAME_LEAD = "법령이 없는 것이 아니라 조회가 실패했습니다."
+CHECK = "OC 승인 및 해당 API 신청 여부(open.law.go.kr)와 네트워크 상태를 확인하세요"
+LIST_SUBSCRIBE = "open.law.go.kr에서 해당 법령 목록 API 사용 신청이 필요합니다"
+
+
+@pytest.mark.parametrize("source", ["server", "header"])
+def test_name_lookup_oc_auth_failure_keeps_the_client_hints_and_oc_source(tool, source):
+    FakeClient.search_fault = "OC_AUTH_FAILED"
+    FakeClient.fault_extra = {"hints": AUTH_HINTS, "oc_source": source}
+    out = tool(**NAME_KW)
+    assert out["status"] == "error" and out["error_code"] == "OC_AUTH_FAILED"
+    assert out["hints"] == [NAME_LEAD, *AUTH_HINTS] and not any("잠시 후" in h for h in out["hints"])
+    assert out["oc_source"] == source and "may_be_not_subscribed" not in out
+    assert out["failed_sources"] == [{"source": "law 법령명 검색", "error_code": "OC_AUTH_FAILED"}]
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "UPSTREAM_ERROR"])
+def test_name_lookup_retry_hint_only_for_timeout_and_upstream_error(tool, code):
+    FakeClient.search_fault = code
+    FakeClient.fault_extra = {"hints": ["업스트림 자체 안내"]}
+    out = tool(**NAME_KW)
+    assert out["error_code"] == code and out["hints"] == [NAME_LEAD, "잠시 후 다시 시도하세요", CHECK]
+
+
+def test_name_lookup_not_subscribed_gets_the_subscription_hint(tool):
+    FakeClient.search_fault = "API_NOT_SUBSCRIBED"
+    FakeClient.fault_extra = {"hints": ["업스트림 자체 안내"]}
+    out = tool(**NAME_KW)
+    assert out["error_code"] == "API_NOT_SUBSCRIBED" and out["hints"] == [NAME_LEAD, LIST_SUBSCRIBE]
+
+
+def test_name_lookup_may_be_not_subscribed_and_codes_without_hints(tool):
+    FakeClient.search_fault = "UPSTREAM_HTML_ERROR"
+    FakeClient.fault_extra = {"hints": ["업스트림 자체 안내"], "may_be_not_subscribed": True}
+    out = tool(**NAME_KW)
+    assert out["hints"] == [NAME_LEAD, LIST_SUBSCRIBE, "업스트림 자체 안내"] and out["may_be_not_subscribed"] is True
+    FakeClient.fault_extra = {}   # no client hints: the generic check, never the retry hint
+    out = tool(**NAME_KW)
+    assert out["hints"] == [NAME_LEAD, CHECK]
+
+
+def test_version_lookup_oc_auth_failure_keeps_oc_source(tool):
+    # law_amendment_summary resolves through _resolve_law_versions (eflaw name search): same rules
+    FakeClient.search_fault = "OC_AUTH_FAILED"
+    FakeClient.fault_extra = {"hints": AUTH_HINTS, "oc_source": "header"}
+    out = tool("law_amendment_summary", law_name=NAME, date_from="20200101", date_to="20261215")
+    assert out["error_code"] == "OC_AUTH_FAILED" and out["oc_source"] == "header"
+    assert out["hints"] == [NAME_LEAD, *AUTH_HINTS]
