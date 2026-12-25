@@ -819,6 +819,17 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
         if deadline is not None and time.monotonic() >= deadline:
             raise DeadlineExceeded()
 
+    def raise_failure(resp: dict):
+        """UpstreamFailure, or DeadlineExceeded for a request cut by this scan's own time budget (#150 review:
+        ``_run_overruled_check`` sets ``deadline`` as the context deadline too, so a slow request ends as a
+        context TIMEOUT just before the budget; that is a spent budget, not an upstream failure)."""
+        from .upstream_count import current_deadline
+        if deadline is not None and resp.get("error_code") == ErrorCode.TIMEOUT and (
+                time.monotonic() >= deadline
+                or (resp.get("deadline") == "context" and current_deadline() == deadline)):
+            raise DeadlineExceeded()
+        raise UpstreamFailure(resp)
+
     def search(params: dict) -> dict:
         check_deadline()
         snake = {"oc": oc, "target": "prec", "type": "JSON", **params}
@@ -829,7 +840,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
             calls["n"] += 1 + retried   # #141: a transient-failure retry is a request too
             cache.put("prec", up, resp)
         if resp.get("status") != "ok":
-            raise UpstreamFailure(resp)
+            raise_failure(resp)
         try:
             body = json.loads(resp.get("raw_content") or "{}")
         except ValueError:
@@ -848,7 +859,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
         if res.get("status") != "ok":
             if res.get("error_code") == ErrorCode.NOT_FOUND:
                 return None
-            raise UpstreamFailure(res)
+            raise_failure(res)
         fields = parse_prec_service(res.get("raw_content", ""))
         if fields is None:
             raise BodyUnreadable(f"판례일련번호 {prec_id_}: 응답(200)을 판례 본문으로 해석하지 못함")

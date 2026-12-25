@@ -297,3 +297,49 @@ def test_check_overruled_sends_nothing_after_its_time_budget(monkeypatch):
     _run_overruled_check(get_client=lambda: c, oc=FAKE_OC, prec_id="1", time_budget_sec=budget)
     time.sleep(1.2)                                      # a retry after the pause would have been sent by now
     assert len(sent) == 1 and all(t < budget for t in sent), sent
+
+
+def _slow_client(seconds):
+    def handler(req):
+        time.sleep(seconds)
+        return httpx.Response(200, json={"PrecService": {}}, request=req)
+    c = LawAPIClient(base_url="http://law.test")
+    c.client = httpx.Client(transport=httpx.MockTransport(handler))
+    return c
+
+
+@pytest.mark.unit
+def test_a_request_cut_by_the_scan_budget_is_a_spent_budget_not_an_upstream_failure():
+    """Deterministic: the context deadline is the scan budget, so the client's context TIMEOUT is DeadlineExceeded."""
+    from lexlink.precedent_status import DeadlineExceeded, run_prec_status
+    c = _slow_client(1.0)
+    deadline = time.monotonic() + 0.3
+    token = uc.set_deadline(deadline)
+    try:
+        with pytest.raises(DeadlineExceeded):
+            run_prec_status(get_client=lambda: c, oc=FAKE_OC, case_number=None, prec_id="1", deadline=deadline)
+    finally:
+        uc.reset_deadline(token)
+
+
+@pytest.mark.unit
+def test_an_earlier_outer_deadline_keeps_the_timeout_error():
+    """Prior behaviour kept: a TIMEOUT from a caller's earlier deadline (not this scan's budget) is an error."""
+    from lexlink.precedent_status import run_prec_status
+    c = _slow_client(1.0)
+    token = uc.set_deadline(time.monotonic() + 0.2)
+    try:
+        out = run_prec_status(get_client=lambda: c, oc=FAKE_OC, case_number=None, prec_id="1",
+                              deadline=time.monotonic() + 30)
+    finally:
+        uc.reset_deadline(token)
+    assert out["status"] == "error" and out["error_code"] == "TIMEOUT"
+
+
+@pytest.mark.unit
+def test_check_overruled_on_a_slow_upstream_is_always_incomplete_search():
+    from lexlink.precedent_status import _run_overruled_check
+    for _ in range(5):
+        out = _run_overruled_check(get_client=lambda: _slow_client(1.0), oc=FAKE_OC, prec_id="1",
+                                   time_budget_sec=0.3)
+        assert out["verdict"] == "incomplete_search", out
