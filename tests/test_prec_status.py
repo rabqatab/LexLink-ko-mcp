@@ -629,7 +629,8 @@ def test_next_step_field_mirrors_the_statement(status, monkeypatch):
     assert out["next_step"] == [
         {"tool": "prec_service", "args": {"id": "187486", "sections": "full", "max_chars": 20000},
          "case_number": "2013므2250"},
-        {"tool": "prec_search", "args": {"nb": "2015다9"}, "case_number": "2015다9"}]
+        {"tool": "prec_search", "args": {"nb": "2015다9"}, "case_number": "2015다9",
+         "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
     assert ('2013므2250(prec_service(id="187486", sections="full", max_chars=20000)), 2015다9(prec_search(nb="2015다9")로 '
             '판례일련번호를 찾은 뒤 prec_service(id=<판례일련번호>, sections="full", max_chars=20000)).') in out["statement"]
     assert "변경 여부는 확인 필요입니다." in out["statement"]
@@ -639,7 +640,7 @@ def test_next_step_field_is_capped_at_three(status, monkeypatch):
     _canned_leads(monkeypatch, [_lead(f"201{i}다{i + 1}", str(100 + i)) for i in range(5)])
     out = status(case_number="94므1713")
     assert [s["args"]["id"] for s in out["next_step"]] == ["100", "101", "102"]
-    assert "나머지 2건도 같은 방법으로 확인하세요." in out["statement"]
+    assert out["statement"].endswith(" 여기 적지 않은 판결 2건도 leads에서 같은 방법으로 확인하세요.")
 
 
 def test_no_next_step_without_a_settling_call(status, monkeypatch):

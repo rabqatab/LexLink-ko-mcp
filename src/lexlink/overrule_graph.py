@@ -338,7 +338,7 @@ def load_stats() -> Optional[dict]:
     return _GRAPH.stats()
 
 
-def _needs_check_statement(edges: list[dict], known_ids: Optional[dict] = None) -> str:
+def _needs_check_statement(edges: list[dict], known_ids: Optional[dict] = None, steps: bool = True) -> str:
     unv = [e for e in edges if e["grade"] == "needs_check"]
     labels = {"declaration_only": "단일 출처(변경 선언 문장만)", "reference_only": "단일 출처(참조판례 변경 표시만)",
               "single_source": "단일 출처", "manual": "수동 판단"}
@@ -351,7 +351,9 @@ def _needs_check_statement(edges: list[dict], known_ids: Optional[dict] = None) 
         notes = [n for t, n in (("wording_not_overrule", "판결문에 '변경·폐기' 표현 없음"),
                                 ("list_open", "대상 목록이 '등'으로 열려 있음")) if t in manual_tags]
         out += f" 수동 판단 간선: {', '.join(notes + ['변호사 검토 전'])}."
-    return out + next_step_sentence(edge_next_steps(unv, known_ids))   # #157: name the call that settles it
+    if steps:   # #157: name the call that settles it
+        out += next_step_sentence(edge_next_steps(unv, known_ids), "dataset_check.edges")
+    return out
 
 
 def _keys_of(texts: Iterable[Any]) -> set:
@@ -373,7 +375,9 @@ def dataset_check(keys: Iterable[CaseKey], live_status: Optional[str],
     either, ``single_source``/``manual`` edges give ``dataset_needs_check`` (``live_only`` when the live scan found the
     overruling). Precedence verified > conflict > needs_check for ``status`` and ``grade``; ``needs_check_edges`` and
     ``statement`` report needs_check edges whenever there is no verified edge. ``known_ids`` (case key ->
-    판례일련번호 of rows already in the caller's response) lets the statement's next step (#157) name the id."""
+    판례일련번호 rows already in the caller's response, :func:`precedent_status.response_ids`) lets the statement's next
+    step (#157) name the id. The next step is named only for ``dataset_needs_check``: not when the live scan already
+    found the overruling (``live_only``) nor next to a conflicting edge (``conflict_in_dataset``, as ``dataset_note``)."""
     snap = _GRAPH.snapshot()
     if snap is None:
         return None
@@ -408,6 +412,6 @@ def dataset_check(keys: Iterable[CaseKey], live_status: Optional[str],
     grade = "verified" if verified else "conflict" if has_conflict else "needs_check" if n_check else None
     used = sorted({e["dataset_version"] for e in edges if e["dataset_version"]}) or versions
     return {"status": status, "grade": grade, "needs_check_edges": n_check,
-            "statement": _needs_check_statement(edges, known_ids) if n_check and not verified else None,
+            "statement": _needs_check_statement(edges, known_ids, status == NEEDS_CHECK) if n_check and not verified else None,
             "edges": copy.deepcopy(edges), "dataset_version": ", ".join(used) or None, "blocked_edges": blocked,
             "dataset_has_conflict": has_conflict, "note": DRAFT_NOTE}

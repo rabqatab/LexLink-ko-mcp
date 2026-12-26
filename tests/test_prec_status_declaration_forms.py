@@ -407,7 +407,8 @@ def test_not_supportive_guard_alone_blocks_a_lead(monkeypatch):
 # ---- #157: the next call that settles a lead -------------------------------------------------------------------
 
 CHECK = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
-PAGED = " 본문이 길면 next_offset으로 다음 쪽을 읽으세요."
+GENERIC = "그 일반 변경 선언이 이 판례에 미치는지(이 판례와 같은 견해인지) 확인하세요."
+PAGED = " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
 BODY = 'sections="full", max_chars=20000'
 SCOPE1 = {"scanned": [{}], "later_en_banc_candidates": 1, "search_rows_total": 1, "not_scanned_en_banc": [],
           "unscannable": [], "unreadable": [], "search_list_truncated": False}
@@ -441,9 +442,10 @@ def test_lead_in_a_summary_field_opens_the_summary():
 def test_unparsed_lead_without_an_id_falls_back_to_the_case_number():
     text = ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [_unparsed("75다634", "")])
     assert text.endswith(' 확정하려면 prec_search(nb="75다634")로 판례일련번호를 찾아 '
-                         f'prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}')
+                         f"prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}")
     assert ps.public_steps(ps.lead_next_steps([_unparsed("75다634", None)])) == [
-        {"tool": "prec_search", "args": {"nb": "75다634"}, "case_number": "75다634"}]
+        {"tool": "prec_search", "args": {"nb": "75다634"}, "case_number": "75다634",
+         "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
 
 
 def test_lead_calls_are_capped_at_three_and_deduped():
@@ -452,24 +454,30 @@ def test_lead_calls_are_capped_at_three_and_deduped():
     text = ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads)
     assert (f' 확정하려면 다음 판결을 열어 {CHECK[:-1]}: 80다1(prec_service(id="10", {BODY})), '
             f'81다2(prec_service(id="11", {BODY})), 82다3(prec_service(id="12", {BODY})).{PAGED} '
-            "나머지 2건도 같은 방법으로 확인하세요.") in text
+            "여기 적지 않은 판결 2건도 leads에서 같은 방법으로 확인하세요.") in text
     assert 'id="13"' not in text and "확인 필요" in text
     assert len(ps.lead_next_steps(leads)) == 5   # one entry per distinct decision
     assert [s["args"]["id"] for s in ps.public_steps(ps.lead_next_steps(leads))] == ["10", "11", "12"]
 
 
-def test_generic_and_soft_leads_get_the_call_only_with_an_id():
+def test_generic_and_soft_leads_ask_whether_the_declaration_reaches_this_case():
     old = ("62다836: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했지만, 이를 인용하면서 일반적인 '변경한다' 문장을 둔 "
            "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다.")
     soft = {"source": {"case_number": "75다634"}, "wording": "soft_change_wording"}
     assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft]) == old   # no id: as before #157
     soft_id = {**soft, "source": {"case_number": "75다634", "id": "2"}}
+    # S1: a generic declaration names no case, so the check is whether it reaches this precedent
     assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft_id]) == (
-        old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}')
-    # mixed: the unparsed declaration comes first, then the generic lead
+        old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {GENERIC}{PAGED}')
+    # mixed: the unparsed declaration first with its own check, then the generic lead with its own
     generic = {"source": {"case_number": "80다1", "id": "3"}, "wording": None, "generic_change": {"quote": "x"}}
-    steps = ps.lead_next_steps([generic, _unparsed("75다634", "2")])
+    leads = [generic, _unparsed("75다634", "2")]
+    steps = ps.lead_next_steps(leads)
     assert [s["case_number"] for s in steps] == ["75다634", "80다1"]
+    scope = {**SCOPE1, "scanned": [{}, {}], "later_en_banc_candidates": 2, "search_rows_total": 2}
+    assert ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads).endswith(
+        f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {CHECK} '
+        f'또 prec_service(id="3", {BODY})로 80다1 판결을 열어 {GENERIC}{PAGED}')
 
 
 def test_overruled_found_and_clean_statements_are_unchanged():
