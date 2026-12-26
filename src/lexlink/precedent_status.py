@@ -822,10 +822,12 @@ BODY_PAGE_CHARS = 20000
 # prec_service body: the page starts this many characters before it
 MANUAL_OFFSET_MARGIN = 1000
 _BODY_SPAN_FIELDS = ("full_text", "판례내용")
+_SUMMARY_SPAN_FIELDS = ("referenced_precedents_raw", "참조판례", "판시사항", "판결요지")
 # what to check, per kind of hint
 _CHECKS = {
     "declaration": "이 판례를 변경·폐기 대상으로 적었는지 확인하세요.",
     "generic": "그 일반 변경 선언이 이 판례에 미치는지(이 판례와 같은 견해인지) 확인하세요.",
+    "soft": "그 문장(변경함이 상당하다 등)이 다수의견에서 이 판례를 변경하는 선언인지 확인하세요.",
     "manual": "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요.",
 }
 
@@ -848,7 +850,8 @@ def _service_args(prec_id: str, body: bool, offset: Optional[int] = None) -> dic
 
 def _step(g: dict) -> dict:
     sargs = _service_args(g["id"], g["body"], g["offset"])
-    base = {"case_number": format_case_no(g["first"], g["original"]), "_body": g["body"], "_kind": g["kind"]}
+    base = {"case_number": format_case_no(g["first"], g["original"]), "_body": g["body"], "_kind": g["kind"],
+            "_key": g["first"]}
     if g["id"]:
         return {"tool": "prec_service", "args": sargs, **base}
     # no id in the response: the index form of the first number finds the row (joined numbers are not indexed)
@@ -857,27 +860,31 @@ def _step(g: dict) -> dict:
 
 
 def next_steps(decisions: Iterable[dict]) -> list[dict]:
-    """One step per distinct decision of ``{case_no, id, body, kind, offset}`` dicts, in order and uncapped (callers
-    cap with :data:`NEXT_STEP_MAX`; :func:`public_steps` gives the ``next_step`` field). Entries sharing any case key
-    (a joined "2010다1, 2010다2" and "2010다2") are one decision; one without a readable case number is skipped. An
-    id already in the response gives ``prec_service``: ``sections="summary"`` unless ``body``, else one
-    ``sections="full"`` page. Without an id, ``prec_search(nb=…)`` then ``prec_service``. No upstream call is made."""
+    """One step per distinct (decision, kind) of ``{case_no, id, body, kind, offset}`` dicts, in order and uncapped
+    (callers cap with :data:`NEXT_STEP_MAX`; :func:`public_steps` gives the ``next_step`` field). Entries of the same
+    kind sharing any case key (a joined "2010다1, 2010다2" and "2010다2") are one step; different kinds of the same
+    decision stay apart, each with its own check (only a manual step has an offset, so an offset page is never the
+    only call for a decision). One without a readable case number is skipped. An id already in the response gives
+    ``prec_service``: ``sections="summary"`` unless ``body``, else one ``sections="full"`` page. Without an id,
+    ``prec_search(nb=…)`` then ``prec_service``. No upstream call is made."""
     groups: list[dict] = []
     for d in decisions:
         case_no = str(d.get("case_no") or "").strip()
         ks = parse_case_numbers(case_no)
         if not ks:
             continue
-        g = next((g for g in groups if g["keys"] & set(ks)), None)
+        kind = d.get("kind") or "declaration"
+        offset = d.get("offset") if kind == "manual" else None
+        g = next((g for g in groups if g["kind"] == kind and g["keys"] & set(ks)), None)
         if g is None:
             groups.append({"keys": set(ks), "first": ks[0], "original": case_no, "id": _id(d.get("id")),
-                           "body": bool(d.get("body")), "kind": d.get("kind") or "declaration",
-                           "offset": d.get("offset")})
+                           "body": bool(d.get("body")), "kind": kind, "offset": offset})
             continue
-        g["keys"] |= set(ks)   # the first entry's kind and number stay; the id, the body and the offset fill in
+        g["keys"] |= set(ks)   # the first entry's number stays; the id and the body fill in
         g["id"] = g["id"] or _id(d.get("id"))
         g["body"] = g["body"] or bool(d.get("body"))
-        g["offset"] = g["offset"] if g["offset"] is not None else d.get("offset")
+        # the earliest page: an entry read from the start (no offset) wins
+        g["offset"] = None if g["offset"] is None or offset is None else min(g["offset"], offset)
     return [_step(g) for g in groups]
 
 
@@ -917,8 +924,14 @@ def next_step_sentence(steps: list[dict], where: str) -> str:
                     + ", ".join(f"{st['case_number']}({_call_text(st, False)})" for st in group) + ".")
     if any(st["_body"] for st in shown):
         out += " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
-    if len(steps) > NEXT_STEP_MAX:
-        out += f" 여기 적지 않은 판결 {len(steps) - NEXT_STEP_MAX}건도 {where}에서 같은 방법으로 확인하세요."
+    if any("offset" in (st.get("then") or st)["args"] for st in shown):
+        out += " 이 쪽에 basis_quote가 없으면 offset 없이 처음부터 읽으세요."
+    if any(st["tool"] == "prec_search" for st in shown):
+        out += " 결합사건이면 prec_search는 첫 번호로 검색하세요."
+    named = {st["_key"] for st in shown}
+    rest = len({st["_key"] for st in steps[NEXT_STEP_MAX:]} - named)   # distinct decisions, not calls
+    if rest:
+        out += f" 여기 적지 않은 판결 {rest}건도 {where}에서 같은 방법으로 확인하세요."
     return out
 
 
@@ -929,15 +942,19 @@ def _lead_needs_body(ld: dict) -> bool:
 
 def lead_next_steps(leads: Iterable[dict]) -> list[dict]:
     """Next steps for POSSIBLE leads: the unparsed change declarations (#151) first, by case number when the source
-    has no id, then the generic/soft leads whose source has an id (their declaration names no case, so the check
-    is whether it reaches this precedent)."""
+    has no id, then the other leads whose source has an id: a generic lead (its declaration names no case: does it
+    reach this precedent?) or a soft lead (a sentence naming this case with soft wording such as "변경함이 상당하다":
+    is it the majority's change declaration?)."""
     leads = list(leads)
     unparsed = [ld for ld in leads if ld.get("wording") == "unparsed_change_declaration"]
     others = [ld for ld in leads if ld.get("wording") != "unparsed_change_declaration"
               and _id((ld.get("source") or {}).get("id"))]
+
+    def kind(ld: dict) -> str:
+        w = ld.get("wording")
+        return "declaration" if w == "unparsed_change_declaration" else "soft" if w == "soft_change_wording" else "generic"
     return next_steps({"case_no": (ld.get("source") or {}).get("case_number"), "id": (ld.get("source") or {}).get("id"),
-                       "body": _lead_needs_body(ld), "kind": kind}
-                      for kind, group in (("declaration", unparsed), ("generic", others)) for ld in group)
+                       "body": _lead_needs_body(ld), "kind": kind(ld)} for ld in unparsed + others)
 
 
 def _known_rows(known_ids: Optional[dict], key: CaseKey) -> list[dict]:
@@ -947,31 +964,45 @@ def _known_rows(known_ids: Optional[dict], key: CaseKey) -> list[dict]:
     return list(v or ())
 
 
-def _manual_offset(e: dict) -> Optional[int]:
+def _manual_page(e: dict) -> tuple[bool, Optional[int]]:
+    """(needs the body, offset) for a manual edge: its basis in the 참조판례 list is in the summary; in the body, the
+    page starts a little before ``basis_span.start``; anywhere else (unknown), the body from the start."""
     span = (e.get("manual") or {}).get("basis_span") or {}
-    start = span.get("start")
-    if span.get("field") not in _BODY_SPAN_FIELDS or not isinstance(start, int) or isinstance(start, bool):
-        return None
-    return max(0, start - MANUAL_OFFSET_MARGIN) or None
+    field, start = span.get("field"), span.get("start")
+    if field in _SUMMARY_SPAN_FIELDS:
+        return False, None
+    if field not in _BODY_SPAN_FIELDS or not isinstance(start, int) or isinstance(start, bool):
+        return True, None
+    return True, max(0, start - MANUAL_OFFSET_MARGIN) or None
+
+
+def _one_id(rows: list[dict], date: str) -> Optional[str]:
+    """The id of the rows left after the date filter (a row matches when its date equals ``date`` or either date
+    is unknown), only when exactly one distinct id is left; otherwise None (the case-number lookup decides)."""
+    ids = {r["id"] for r in rows if not date or not r.get("date") or r["date"] == date}
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> list[dict]:
     """Next steps for dataset edges: each edge's overruling decision. ``known_ids`` (:func:`response_ids`) gives its
-    id only for a row of the same case number whose decision date matches the edge's (or either date is unknown);
+    id only when the rows of the same case number leave exactly one id after the date filter (:func:`_one_id`);
     else ``prec_search``. The summary is enough only for an edge read from the 참조판례 marker (path ``ref_mark``)
-    whose decision the live scan did not already read; a declaration-only or manual edge needs the body, a manual
-    edge from its ``manual.basis_span``."""
+    whose decision the live scan did not already read; a declaration-only edge needs the body. A manual edge is its own
+    step (never merged with a declaration edge of the same decision, so an offset page is never the only call) and
+    is read where its ``manual.basis_span`` is."""
     out = []
     for e in edges:
         ing = e.get("overruling") or {}
         case_no = str(ing.get("case_no") or "")
-        date = normalize_date(ing.get("decided_on"))
-        row = next((r for k in parse_case_numbers(case_no) for r in _known_rows(known_ids, k)
-                    if not date or not r.get("date") or r["date"] == date), None)
-        manual = e.get("status") == "manual"
-        body = manual or "ref_mark" not in (e.get("paths") or ()) or bool(row and row.get("scanned"))
-        out.append({"case_no": case_no, "id": (row or {}).get("id"), "body": body,
-                    "kind": "manual" if manual else "declaration", "offset": _manual_offset(e) if manual else None})
+        rows = [r for k in parse_case_numbers(case_no) for r in _known_rows(known_ids, k)]
+        pid = _one_id(rows, normalize_date(ing.get("decided_on")))
+        scanned = any(r.get("scanned") for r in rows if r["id"] == pid) if pid else False
+        if e.get("status") == "manual":
+            body, offset = _manual_page(e)
+            out.append({"case_no": case_no, "id": pid, "body": body, "kind": "manual", "offset": offset})
+        else:
+            body = "ref_mark" not in (e.get("paths") or ()) or scanned
+            out.append({"case_no": case_no, "id": pid, "body": body, "kind": "declaration", "offset": None})
     return next_steps(out)
 
 

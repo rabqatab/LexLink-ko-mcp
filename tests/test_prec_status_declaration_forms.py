@@ -408,6 +408,7 @@ def test_not_supportive_guard_alone_blocks_a_lead(monkeypatch):
 
 CHECK = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
 GENERIC = "그 일반 변경 선언이 이 판례에 미치는지(이 판례와 같은 견해인지) 확인하세요."
+SOFT = "그 문장(변경함이 상당하다 등)이 다수의견에서 이 판례를 변경하는 선언인지 확인하세요."
 PAGED = " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
 BODY = 'sections="full", max_chars=20000'
 SCOPE1 = {"scanned": [{}], "later_en_banc_candidates": 1, "search_rows_total": 1, "not_scanned_en_banc": [],
@@ -442,7 +443,8 @@ def test_lead_in_a_summary_field_opens_the_summary():
 def test_unparsed_lead_without_an_id_falls_back_to_the_case_number():
     text = ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [_unparsed("75다634", "")])
     assert text.endswith(' 확정하려면 prec_search(nb="75다634")로 판례일련번호를 찾아 '
-                         f"prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}")
+                         f"prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}"
+                         " 결합사건이면 prec_search는 첫 번호로 검색하세요.")
     assert ps.public_steps(ps.lead_next_steps([_unparsed("75다634", None)])) == [
         {"tool": "prec_search", "args": {"nb": "75다634"}, "case_number": "75다634",
          "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
@@ -466,8 +468,14 @@ def test_generic_and_soft_leads_ask_whether_the_declaration_reaches_this_case():
     soft = {"source": {"case_number": "75다634"}, "wording": "soft_change_wording"}
     assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft]) == old   # no id: as before #157
     soft_id = {**soft, "source": {"case_number": "75다634", "id": "2"}}
-    # S1: a generic declaration names no case, so the check is whether it reaches this precedent
+    # S1': a soft lead names this case with soft wording ("…변경함이 상당하다"): is it the majority's declaration?
     assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft_id]) == (
+        old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {SOFT}{PAGED}')
+    assert GENERIC not in ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft_id])
+    # S1: a generic declaration names no case, so the check is whether it reaches this precedent
+    gen_id = {"source": {"case_number": "75다634", "id": "2"}, "wording": None,
+              "cited_as": {"field": "판례내용"}, "generic_change": {"field": "판례내용", "quote": "x"}}
+    assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [gen_id]) == (
         old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {GENERIC}{PAGED}')
     # mixed: the unparsed declaration first with its own check, then the generic lead with its own
     generic = {"source": {"case_number": "80다1", "id": "3"}, "wording": None, "generic_change": {"quote": "x"}}

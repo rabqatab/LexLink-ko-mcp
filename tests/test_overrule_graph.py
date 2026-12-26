@@ -858,7 +858,7 @@ def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_p
     hint = (' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 '   # #157: no id known here; manual: the body
             'prec_service(id=<판례일련번호>, sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
             "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요. "
-            "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요.")
+            "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요. 결합사건이면 prec_search는 첫 번호로 검색하세요.")
     assert st.endswith("수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 대상 목록이 '등'으로 열려 있음, 변호사 검토 전." + hint)
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("manual", tags=[]))))
     assert og.dataset_check([KEY], None)["statement"].endswith("수동 판단 간선: 변호사 검토 전." + hint)
@@ -905,6 +905,8 @@ DECL = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
 MANUAL_CHECK = "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요."
 PAGED = " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
 BODY = 'sections="full", max_chars=20000'
+JOINED = " 결합사건이면 prec_search는 첫 번호로 검색하세요."
+OFFSET_BACK = " 이 쪽에 basis_quote가 없으면 offset 없이 처음부터 읽으세요."
 HEAD_REF = ("데이터셋에 검증되지 않은 판례 변경 간선(단일 출처(참조판례 변경 표시만) 1건; 데이터셋이 변경 판결로 추정한 것: "
             "2013므2250)이 있습니다. 확인 필요 등급이며 이 간선만으로 변경 여부를 정하지 않습니다. 원문을 확인하세요.")
 
@@ -913,13 +915,13 @@ def test_needs_check_statement_names_the_call_by_case_number_without_an_id(monke
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source"))))
     st = og.dataset_check([KEY], ps.NONE_FOUND)["statement"]
     assert st == HEAD_REF + (' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 '
-                             f'prec_service(id=<판례일련번호>, sections="summary")로 2013므2250 판결을 열어 {DECL}')
+                             f'prec_service(id=<판례일련번호>, sections="summary")로 2013므2250 판결을 열어 {DECL}{JOINED}')
     # a declaration-only edge (no 참조판례 marker path): the declaration is in the body, so one body page
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("single_source", method="declaration:D1",
                                                                          paths=["declaration"]))))
     st = og.dataset_check([KEY], ps.NONE_FOUND)["statement"]
     assert "단일 출처(변경 선언 문장만) 1건" in st
-    assert st.endswith(f"prec_service(id=<판례일련번호>, {BODY})로 2013므2250 판결을 열어 {DECL}{PAGED}")
+    assert st.endswith(f"prec_service(id=<판례일련번호>, {BODY})로 2013므2250 판결을 열어 {DECL}{PAGED}{JOINED}")
 
 
 def test_manual_edge_asks_about_the_basis_not_about_written_wording(monkeypatch, tmp_path):
@@ -931,7 +933,7 @@ def test_manual_edge_asks_about_the_basis_not_about_written_wording(monkeypatch,
     assert ds["statement"].endswith(
         "수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 변호사 검토 전. 확정하려면 "
         'prec_service(id="187486", sections="full", offset=4000, max_chars=20000)로 2013므2250 판결을 열어 '
-        f"{MANUAL_CHECK}{PAGED}")
+        f"{MANUAL_CHECK}{PAGED}{OFFSET_BACK}")
     assert "적었는지" not in ds["statement"]
     steps = ps.edge_next_steps(ds["edges"], {(2013, "므", 2250): "187486"})
     assert ps.public_steps(steps) == [{"tool": "prec_service", "case_number": "2013므2250", "args": {
@@ -949,7 +951,7 @@ def test_mixed_kinds_each_get_their_own_check(monkeypatch, tmp_path):
     # edges come in dataset_check order (manual before single_source)
     assert st.endswith(f' 확정하려면 prec_search(nb="2016다2")로 판례일련번호를 찾아 prec_service(id=<판례일련번호>, {BODY})로 '
                        f'2016다2 판결을 열어 {MANUAL_CHECK} 또 prec_search(nb="2015다1")로 판례일련번호를 찾아 '
-                       f'prec_service(id=<판례일련번호>, sections="summary")로 2015다1 판결을 열어 {DECL}{PAGED}')
+                       f'prec_service(id=<판례일련번호>, sections="summary")로 2015다1 판결을 열어 {DECL}{PAGED}{JOINED}')
 
 
 def test_needs_check_statement_caps_the_calls_at_three(monkeypatch, tmp_path):
@@ -962,7 +964,7 @@ def test_needs_check_statement_caps_the_calls_at_three(monkeypatch, tmp_path):
     assert st.endswith(f" 확정하려면 다음 판결을 열어 {DECL[:-1]}: "
                        f'2015다1(prec_search(nb="2015다1")로 판례일련번호를 찾은 뒤 {then}), '
                        '2016다2(prec_service(id="22", sections="summary")), '
-                       f'2017다3(prec_search(nb="2017다3")로 판례일련번호를 찾은 뒤 {then}). '
+                       f'2017다3(prec_search(nb="2017다3")로 판례일련번호를 찾은 뒤 {then}).{JOINED} '
                        "여기 적지 않은 판결 1건도 dataset_check.edges에서 같은 방법으로 확인하세요.")
     assert 'nb="2018다4"' not in st and "next_offset" not in st
     steps = ps.edge_next_steps([e for e in ds["edges"] if e["grade"] == "needs_check"], {(2016, "다", 2): "22"})
@@ -1011,7 +1013,17 @@ def test_ids_match_on_the_decision_date_too():
     assert pick("2015-01-01")["args"] == {"id": "11", "sections": "summary"}
     assert pick("2019-01-01") == {"tool": "prec_search", "args": {"nb": "2015다1"}, "case_number": "2015다1",
                                   "then": {"tool": "prec_service", "args": {"sections": "summary"}}}
-    assert pick(None)["args"]["id"] == "11"   # no edge date: the first row
+    # S3': no edge date leaves two ids: no guess, the case-number lookup decides
+    assert pick(None)["tool"] == "prec_search"
+    # an undated row next to a dated one: both pass the date filter, two ids -> no id
+    mixed = ps.response_ids([{"case_number": "2015다1", "id": "11"},
+                             {"case_number": "2015다1", "id": "12", "decision_date": "20200101"}])
+    one = lambda d, k: ps.public_steps(ps.edge_next_steps(   # noqa: E731
+        [{"overruling": _ing("2015다1", d), "paths": ["ref_mark"], "status": "single_source"}], k))[0]
+    assert one("2020-01-01", mixed)["tool"] == "prec_search"
+    assert one("2019-01-01", mixed)["args"]["id"] == "11"   # only the undated row is left
+    assert one(None, ps.response_ids([{"case_number": "2015다1", "id": "11", "decision_date": "20150101"}]))[
+        "args"]["id"] == "11"   # one row: its id
     # N7: an id string "None" is no id
     assert ps.response_ids([{"case_number": "2015다1", "id": "None"}]) == {}
     assert ps.lead_next_steps([{"source": {"case_number": "2015다1", "id": "None"},
@@ -1068,7 +1080,7 @@ def test_error_path_names_the_call_by_case_number(monkeypatch, tmp_path, status)
     assert out["status"] == "error" and "next_step" not in out
     assert out["dataset_check"]["statement"].endswith(
         f' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 prec_service(id=<판례일련번호>, {BODY})로 '
-        f"2013므2250 판결을 열어 {MANUAL_CHECK}{PAGED}")
+        f"2013므2250 판결을 열어 {MANUAL_CHECK}{PAGED}{JOINED}")
 
 
 def test_overruled_found_with_a_dataset_is_unchanged(monkeypatch, tmp_path, status):
@@ -1081,3 +1093,47 @@ def test_overruled_found_with_a_dataset_is_unchanged(monkeypatch, tmp_path, stat
         out = st(case_number="94므1713")
         assert out["statement"] == base["statement"] and "next_step" not in out
         assert "확정하려면" not in (out["dataset_check"]["statement"] or "")
+
+
+def test_a_manual_offset_never_replaces_the_other_check_of_the_same_decision():
+    # S2': a ref_mark edge and a manual edge (basis far into the body) of one decision are two steps: the summary
+    # (참조판례, dropped on an offset page) and the manual page; the offset is never the only call
+    span = {"field": "full_text", "start": 30000, "end": 30100}
+    edges = [{"overruling": _ing("2015다1"), "paths": ["ref_mark"], "status": "single_source"},
+             {"overruling": _ing("2015다1"), "paths": ["manual"], "status": "manual",
+              "manual": {**MANUAL, "basis_span": span}}]
+    steps = ps.edge_next_steps(edges, {(2015, "다", 1): "11"})
+    assert ps.public_steps(steps) == [
+        {"tool": "prec_service", "args": {"id": "11", "sections": "summary"}, "case_number": "2015다1"},
+        {"tool": "prec_service", "args": {"id": "11", "sections": "full", "offset": 29000, "max_chars": 20000},
+         "case_number": "2015다1"}]
+    assert ps.next_step_sentence(steps, "dataset_check.edges") == (
+        f' 확정하려면 prec_service(id="11", sections="summary")로 2015다1 판결을 열어 {DECL}'
+        f' 또 prec_service(id="11", sections="full", offset=29000, max_chars=20000)로 2015다1 판결을 열어 {MANUAL_CHECK}'
+        f"{PAGED}{OFFSET_BACK}")
+    # a declaration-only edge plus the manual one: the body from the start stays a call of its own
+    edges[0]["paths"] = ["declaration"]
+    args = [s["args"] for s in ps.public_steps(ps.edge_next_steps(edges, {(2015, "다", 1): "11"}))]
+    assert args == [{"id": "11", "sections": "full", "max_chars": 20000},
+                    {"id": "11", "sections": "full", "offset": 29000, "max_chars": 20000}]
+    # two manual edges of one decision: the earliest page, and from the start when one has no body offset
+    m2 = {**edges[1], "manual": {**MANUAL, "basis_span": {"field": "full_text", "start": 12000, "end": 1}}}
+    assert ps.edge_next_steps([edges[1], m2])[0]["then"]["args"]["offset"] == 11000
+    m3 = {**edges[1], "manual": {**MANUAL, "basis_span": None}}
+    assert "offset" not in ps.edge_next_steps([edges[1], m3])[0]["then"]["args"]
+
+
+def test_manual_span_in_the_reference_list_opens_the_summary_and_a_body_offset_comes_with_a_way_back():
+    ref = {"overruling": _ing("2015다1"), "paths": ["manual"], "status": "manual",
+           "manual": {**MANUAL, "basis_span": {"field": "referenced_precedents_raw", "start": 40, "end": 90}}}
+    steps = ps.edge_next_steps([ref], {(2015, "다", 1): "11"})
+    assert ps.public_steps(steps)[0]["args"] == {"id": "11", "sections": "summary"}
+    assert ps.next_step_sentence(steps, "x") == (
+        f' 확정하려면 prec_service(id="11", sections="summary")로 2015다1 판결을 열어 {MANUAL_CHECK}')
+    # a span past any real body length still gets its page; the sentence says to read from the start if it is empty
+    far = {**ref, "manual": {**MANUAL, "basis_span": {"field": "full_text", "start": 900000, "end": 900050}}}
+    steps = ps.edge_next_steps([far], {(2015, "다", 1): "11"})
+    assert steps[0]["args"]["offset"] == 899000
+    assert ps.next_step_sentence(steps, "x").endswith(f"{MANUAL_CHECK}{PAGED}{OFFSET_BACK}")
+    near = {**ref, "manual": {**MANUAL, "basis_span": {"field": "full_text", "start": 999, "end": 1050}}}
+    assert "offset" not in ps.edge_next_steps([near], {(2015, "다", 1): "11"})[0]["args"]   # within the margin
