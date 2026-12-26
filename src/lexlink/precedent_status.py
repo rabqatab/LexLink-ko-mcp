@@ -32,7 +32,7 @@ import json
 import re
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 OVERRULED_FOUND = "overruled_found"
 POSSIBLE = "possible_overruling_needs_review"
@@ -812,7 +812,234 @@ NONE_FOUND_SCOPE = ("확인 범위는 이 사건번호를 본문에 적은 이�
 _DATASET_DISAGREES = ("dataset_only", "dataset_needs_check", "conflict_in_dataset")
 
 
-def dataset_note(status: str, ds: Optional[dict]) -> str:
+# the next step of a 확인 필요 answer (#157): the call that opens the decision that would settle it
+NEXT_STEP_MAX = 3
+# fields prec_service(sections="summary") returns; wording in 판례내용 needs the body. sections="brief" is not used:
+# it leaves out the middle of a body longer than about 9,000 characters, where a declaration can sit.
+_SUMMARY_FIELDS = ("참조판례", "판시사항", "판결요지")
+BODY_PAGE_CHARS = 20000
+# a manual edge's basis_span counts characters of the dataset's own text, which may differ slightly from the
+# prec_service body: the page starts this many characters before it
+MANUAL_OFFSET_MARGIN = 1000
+_BODY_SPAN_FIELDS = ("full_text", "판례내용")
+_SUMMARY_SPAN_FIELDS = ("referenced_precedents_raw", "참조판례", "판시사항", "판결요지")
+# what to check, per kind of hint
+_CHECKS = {
+    "declaration": "이 판례를 변경·폐기 대상으로 적었는지 확인하세요.",
+    "generic": "그 일반 변경 선언이 이 판례에 미치는지(이 판례와 같은 견해인지) 확인하세요.",
+    "soft": "그 문장(변경함이 상당하다 등)이 다수의견에서 이 판례를 변경하는 선언인지 확인하세요.",
+    "manual": "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요.",
+}
+
+
+def _id(v: Any) -> str:
+    s = str(v if v is not None else "").strip()
+    return "" if s.lower() == "none" else s
+
+
+def _service_args(prec_id: str, body: bool, offset: Optional[int] = None) -> dict:
+    args: dict = {"id": prec_id} if prec_id else {}
+    if not body:
+        return {**args, "sections": "summary"}
+    args["sections"] = "full"
+    if offset:
+        args["offset"] = offset
+    args["max_chars"] = BODY_PAGE_CHARS
+    return args
+
+
+def _step(g: dict) -> dict:
+    sargs = _service_args(g["id"], g["body"], g["offset"])
+    base = {"case_number": format_case_no(g["first"], g["original"]), "_body": g["body"], "_kind": g["kind"],
+            "_key": g["first"]}
+    if g["id"]:
+        return {"tool": "prec_service", "args": sargs, **base}
+    # no id in the response: the index form of the first number finds the row (joined numbers are not indexed)
+    return {"tool": "prec_search", "args": {"nb": case_number_forms(g["first"])[0]},
+            "then": {"tool": "prec_service", "args": sargs}, **base}
+
+
+def next_steps(decisions: Iterable[dict]) -> list[dict]:
+    """One step per distinct (decision, kind) of ``{case_no, id, body, kind, offset}`` dicts, in order and uncapped
+    (callers cap with :data:`NEXT_STEP_MAX`; :func:`public_steps` gives the ``next_step`` field). Entries of the same
+    kind sharing any case key (a joined "2010다1, 2010다2" and "2010다2") are one step; different kinds of the same
+    decision stay apart, each with its own check (only a manual step has an offset, so an offset page is never the
+    only call for a decision). One without a readable case number is skipped. An id already in the response gives
+    ``prec_service``: ``sections="summary"`` unless ``body``, else one ``sections="full"`` page. Without an id,
+    ``prec_search(nb=…)`` then ``prec_service``. No upstream call is made."""
+    groups: list[dict] = []
+    for d in decisions:
+        case_no = str(d.get("case_no") or "").strip()
+        ks = parse_case_numbers(case_no)
+        if not ks:
+            continue
+        kind = d.get("kind") or "declaration"
+        offset = d.get("offset") if kind == "manual" else None
+        g = next((g for g in groups if g["kind"] == kind and g["keys"] & set(ks)), None)
+        if g is None:
+            groups.append({"keys": set(ks), "first": ks[0], "original": case_no, "id": _id(d.get("id")),
+                           "body": bool(d.get("body")), "kind": kind, "offset": offset})
+            continue
+        g["keys"] |= set(ks)   # the first entry's number stays; the id and the body fill in
+        g["id"] = g["id"] or _id(d.get("id"))
+        g["body"] = g["body"] or bool(d.get("body"))
+        # the earliest page: an entry read from the start (no offset) wins
+        g["offset"] = None if g["offset"] is None or offset is None else min(g["offset"], offset)
+    return [_step(g) for g in groups]
+
+
+def public_steps(steps: list[dict]) -> list[dict]:
+    """The ``next_step`` field: ``{tool, args, case_number}`` (plus ``then`` after a ``prec_search``) of the first
+    :data:`NEXT_STEP_MAX` steps."""
+    return [{k: st[k] for k in ("tool", "args", "case_number", "then") if k in st} for st in steps[:NEXT_STEP_MAX]]
+
+
+def _args_text(args: dict) -> str:
+    return ", ".join(f'{k}="{v}"' if isinstance(v, str) else f"{k}={v}" for k, v in args.items())
+
+
+def _call_text(step: dict, single: bool) -> str:
+    if step["tool"] == "prec_service":
+        return f"prec_service({_args_text(step['args'])})"
+    return (f'prec_search(nb="{step["args"]["nb"]}")로 판례일련번호를 찾{"아" if single else "은 뒤"} '
+            f"prec_service(id=<판례일련번호>, {_args_text(step['then']['args'])})")
+
+
+def next_step_sentence(steps: list[dict], where: str) -> str:
+    """The sentences (with a leading space) naming the calls of the first :data:`NEXT_STEP_MAX` ``steps``, with what to
+    check for each kind of hint; "" when there are none. ``where`` names the field holding the decisions not named.
+    They ask to check; they never say the change is confirmed."""
+    if not steps:
+        return ""
+    shown = steps[:NEXT_STEP_MAX]
+    out = ""
+    for i, kind in enumerate(dict.fromkeys(st["_kind"] for st in shown)):
+        group = [st for st in shown if st["_kind"] == kind]
+        check = _CHECKS[kind]
+        head = " 확정하려면" if i == 0 else " 또"
+        if len(group) == 1:
+            out += f"{head} {_call_text(group[0], True)}로 {group[0]['case_number']} 판결을 열어 {check}"
+        else:
+            out += (f"{head} 다음 판결을 열어 {check[:-1]}: "
+                    + ", ".join(f"{st['case_number']}({_call_text(st, False)})" for st in group) + ".")
+    if any(st["_body"] for st in shown):
+        out += " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
+    if any("offset" in (st.get("then") or st)["args"] for st in shown):
+        out += " 이 쪽에 basis_quote가 없으면 offset 없이 처음부터 읽으세요."
+    if any(st["tool"] == "prec_search" for st in shown):
+        out += " nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요."
+    if len(steps) > NEXT_STEP_MAX:   # hidden checks, also those of a decision already named (another kind of hint)
+        out += f" 여기 적지 않은 확인 {len(steps) - NEXT_STEP_MAX}건도 {where}에서 같은 방법으로 확인하세요."
+    return out
+
+
+def _lead_needs_body(ld: dict) -> bool:
+    fields = [(ld.get(k) or {}).get("field") for k in ("cited_as", "generic_change") if ld.get(k)]
+    return not fields or any(f not in _SUMMARY_FIELDS for f in fields)
+
+
+def lead_next_steps(leads: Iterable[dict]) -> list[dict]:
+    """Next steps for POSSIBLE leads: the unparsed change declarations (#151) first, by case number when the source
+    has no id, then the other leads whose source has an id: a generic lead (its declaration names no case: does it
+    reach this precedent?) or a soft lead (a sentence naming this case with soft wording such as "변경함이 상당하다":
+    is it the majority's change declaration?)."""
+    leads = list(leads)
+    unparsed = [ld for ld in leads if ld.get("wording") == "unparsed_change_declaration"]
+    others = [ld for ld in leads if ld.get("wording") != "unparsed_change_declaration"
+              and _id((ld.get("source") or {}).get("id"))]
+
+    def kind(ld: dict) -> str:
+        w = ld.get("wording")
+        return "declaration" if w == "unparsed_change_declaration" else "soft" if w == "soft_change_wording" else "generic"
+    return next_steps({"case_no": (ld.get("source") or {}).get("case_number"), "id": (ld.get("source") or {}).get("id"),
+                       "body": _lead_needs_body(ld), "kind": kind(ld)} for ld in unparsed + others)
+
+
+def _known_rows(known_ids: Optional[dict], key: CaseKey) -> list[dict]:
+    v = (known_ids or {}).get(key)
+    if isinstance(v, str):   # a bare id: no date, not scanned
+        return [{"id": v, "date": "", "scanned": False}]
+    return list(v or ())
+
+
+def _manual_page(e: dict) -> tuple[bool, Optional[int]]:
+    """(needs the body, offset) for a manual edge: its basis in the 참조판례 list is in the summary; in the body, the
+    page starts a little before ``basis_span.start``; anywhere else (unknown), the body from the start."""
+    span = (e.get("manual") or {}).get("basis_span") or {}
+    field, start = span.get("field"), span.get("start")
+    if field in _SUMMARY_SPAN_FIELDS:
+        return False, None
+    if field not in _BODY_SPAN_FIELDS or not isinstance(start, int) or isinstance(start, bool):
+        return True, None
+    return True, max(0, start - MANUAL_OFFSET_MARGIN) or None
+
+
+def _one_id(rows: list[dict], date: str) -> Optional[str]:
+    """The id of the rows left after the date filter (a row matches when its date equals ``date`` or either date
+    is unknown), only when exactly one distinct id is left; otherwise None (the case-number lookup decides)."""
+    ids = {r["id"] for r in rows if not date or not r.get("date") or r["date"] == date}
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> list[dict]:
+    """Next steps for dataset edges: each edge's overruling decision. ``known_ids`` (:func:`response_ids`) gives its
+    id only when the rows of the same case number leave exactly one id after the date filter (:func:`_one_id`);
+    else ``prec_search``. The summary is enough only for an edge read from the 참조판례 marker (path ``ref_mark``)
+    whose decision the live scan did not already read; a declaration-only edge needs the body. A manual edge is its own
+    step (never merged with a declaration edge of the same decision, so an offset page is never the only call) and
+    is read where its ``manual.basis_span`` is."""
+    out = []
+    for e in edges:
+        ing = e.get("overruling") or {}
+        case_no = str(ing.get("case_no") or "")
+        rows = [r for k in parse_case_numbers(case_no) for r in _known_rows(known_ids, k)]
+        pid = _one_id(rows, normalize_date(ing.get("decided_on")))
+        scanned = any(r.get("scanned") for r in rows if r["id"] == pid) if pid else False
+        if e.get("status") == "manual":
+            body, offset = _manual_page(e)
+            out.append({"case_no": case_no, "id": pid, "body": body, "kind": "manual", "offset": offset})
+        else:
+            body = "ref_mark" not in (e.get("paths") or ()) or scanned
+            out.append({"case_no": case_no, "id": pid, "body": body, "kind": "declaration", "offset": None})
+    return next_steps(out)
+
+
+def response_ids(*groups: Iterable[dict], scanned: Iterable[dict] = ()) -> dict:
+    """case key -> ``[{id, date, scanned}]`` of the decision rows (``brief``-style dicts) already in a prec_status
+    response; ``scanned`` rows are the ones the live scan read in full."""
+    out: dict = {}
+
+    def add(row: dict, sc: bool) -> None:
+        pid = _id(row.get("id"))
+        if not pid:
+            return
+        for k in parse_case_numbers(str(row.get("case_number") or "")):
+            rows = out.setdefault(k, [])
+            same = next((r for r in rows if r["id"] == pid), None)
+            if same:
+                same["scanned"] = same["scanned"] or sc
+            else:
+                rows.append({"id": pid, "date": normalize_date(row.get("decision_date")), "scanned": sc})
+    for g in groups:
+        for row in g or ():
+            add(row or {}, False)
+    for row in scanned or ():
+        add(row or {}, True)
+    return out
+
+
+def dataset_note_steps(status: str, ds: Optional[dict], known_ids: Optional[dict] = None) -> list[dict]:
+    """The next steps :func:`dataset_note` names: the overruling decisions of the needs_check edges
+    (``dataset_needs_check``) or of the verified edges (``dataset_only``); none for ``conflict_in_dataset``."""
+    if not ds or status not in (NONE_FOUND, INCOMPLETE):
+        return []
+    grade = {"dataset_needs_check": "needs_check", "dataset_only": "verified"}.get(ds.get("status"))
+    if grade is None:
+        return []
+    return edge_next_steps([e for e in ds.get("edges") or () if e.get("grade") == grade], known_ids)
+
+
+def dataset_note(status: str, ds: Optional[dict], known_ids: Optional[dict] = None) -> str:
     """The 확인 필요 sentence appended to a clean/unfinished statement when the local dataset says otherwise."""
     if not ds or status not in (NONE_FOUND, INCOMPLETE) or ds.get("status") not in _DATASET_DISAGREES:
         return ""
@@ -820,7 +1047,8 @@ def dataset_note(status: str, ds: Optional[dict]) -> str:
             "dataset_needs_check": f"확인 전 변경 기록(등급 {ds.get('grade')})이 있습니다",
             "conflict_in_dataset": "서로 다른 기록이 있습니다"}[ds["status"]]
     return (f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds['status']}) — "
-            "원문을 확인하세요(확인 필요).")
+            "원문을 확인하세요(확인 필요)."
+            + next_step_sentence(dataset_note_steps(status, ds, known_ids), "dataset_check.edges"))
 
 
 def _read_details(scope: dict, cited: list) -> str:
@@ -870,7 +1098,8 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
         others = [ld for ld in leads if ld.get("wording") != "unparsed_change_declaration"]
         if not unparsed:      # generic or soft leads only: the statement as before #151
             return (f"{label}: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했지만, 이를 인용하면서 일반적인 '변경한다' 문장을 둔 "
-                    "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다." + tail)
+                    "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다."
+                    + next_step_sentence(lead_next_steps(leads), "leads") + tail)
         out = f"{label}: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했습니다."
         if unparsed:
             # fail-safe leads (#151): the declaration names this case but its form was not read as evidence
@@ -881,7 +1110,7 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
         if others:
             out += (f" {'또 ' if unparsed else ''}이를 인용하면서 일반적인 '변경한다' 문장을 둔 이후 전원합의체 판결이 "
                     f"{len(others)}건 있습니다(leads).")
-        return out + " 변경 여부는 확인 필요입니다." + tail
+        return out + " 변경 여부는 확인 필요입니다." + next_step_sentence(lead_next_steps(leads), "leads") + tail
     if status == CASE_NOT_FOUND:
         return (f"{label}: 법제처 판례 목록에서 이 사건번호를 찾지 못했습니다(색인에 없는 판결이거나 결합사건의 뒤 번호일 수 있습니다; "
                 "결합사건이면 첫 번호로 다시 조회). 변경 여부를 확인할 수 없습니다 — 확인 필요."
@@ -1104,10 +1333,19 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     }
     from . import overrule_graph   # secondary local evidence (#98); absent (no new key) unless LEXLINK_OVERRULE_GRAPH is usable
     live_by = [(e.get("source") or {}).get("case_number") for e in out["evidence"]]
-    ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by)
+    known = response_ids([target], [e.get("source") or {} for e in out["evidence"]],
+                         [ld.get("source") or {} for ld in out["leads"]],
+                         [c.get("source") or {} for c in out["cited_without_change_marker"]],
+                         scope["not_scanned_en_banc"], scope["unscannable"], scope["unreadable"],
+                         scope["later_non_en_banc_citing_not_scanned"], scanned=scope["scanned"])
+    ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by, known_ids=known)
+    steps = lead_next_steps(out["leads"]) if out["overruling_status"] == POSSIBLE else []
     if ds is not None:
         result["dataset_check"] = ds
-        result["statement"] += dataset_note(out["overruling_status"], ds)
+        result["statement"] += dataset_note(out["overruling_status"], ds, known)
+        steps = steps or dataset_note_steps(out["overruling_status"], ds, known)
+    if steps:   # additive (#157): the calls the statement names; absent when it names none
+        result["next_step"] = public_steps(steps)
     return result
 
 

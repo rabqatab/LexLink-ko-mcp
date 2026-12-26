@@ -605,3 +605,51 @@ def test_policy_entry_and_registration():
 def test_not_changing_wording_is_not_evidence(tail):
     out = ps.find_evidence({"판례내용": tail}, (1994, "므", 1713))
     assert out["explicit"] == []
+
+
+# ---- #157: next_step on the tool response -------------------------------------------------------------------
+
+def _canned_leads(monkeypatch, leads):
+    real = ps.check_status
+
+    def fake(**kw):
+        out = real(**kw)
+        return {**out, "overruling_status": ps.POSSIBLE, "evidence": [], "leads": leads}
+    monkeypatch.setattr(ps, "check_status", fake)
+
+
+def _lead(no, pid, wording="unparsed_change_declaration"):
+    return {"source": {"case_number": no, "id": pid}, "wording": wording, "cited_as": {"verb_text": "폐기하는 바이다"}}
+
+
+def test_next_step_field_mirrors_the_statement(status, monkeypatch):
+    _canned_leads(monkeypatch, [_lead("2013므2250", "187486"), _lead("2015다9", "")])
+    out = status(case_number="94므1713")
+    assert out["overruling_status"] == ps.POSSIBLE
+    assert out["next_step"] == [
+        {"tool": "prec_service", "args": {"id": "187486", "sections": "full", "max_chars": 20000},
+         "case_number": "2013므2250"},
+        {"tool": "prec_search", "args": {"nb": "2015다9"}, "case_number": "2015다9",
+         "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
+    assert ('2013므2250(prec_service(id="187486", sections="full", max_chars=20000)), 2015다9(prec_search(nb="2015다9")로 '
+            '판례일련번호를 찾은 뒤 prec_service(id=<판례일련번호>, sections="full", max_chars=20000)).') in out["statement"]
+    assert "변경 여부는 확인 필요입니다." in out["statement"]
+
+
+def test_next_step_field_is_capped_at_three(status, monkeypatch):
+    _canned_leads(monkeypatch, [_lead(f"201{i}다{i + 1}", str(100 + i)) for i in range(5)])
+    out = status(case_number="94므1713")
+    assert [s["args"]["id"] for s in out["next_step"]] == ["100", "101", "102"]
+    assert out["statement"].endswith(" 여기 적지 않은 확인 2건도 leads에서 같은 방법으로 확인하세요.")
+
+
+def test_no_next_step_without_a_settling_call(status, monkeypatch):
+    for case in ("94므1713", "92다17754"):   # overruled_found, clean no_overruling_found
+        out = status(case_number=case)
+        assert "next_step" not in out and "확정하려면" not in out["statement"]
+    assert status(case_number="94므1713")["statement"] == (
+        "94므1713: 이후 전원합의체 판결 1건이 이 판례를 변경한다고 표시한 근거가 있습니다(evidence 참조). 인용된 원문을 확인하세요.")
+    _canned_leads(monkeypatch, [_lead("2013므2250", "", wording="soft_change_wording")])   # soft lead, no id
+    get_cache().invalidate()
+    out = status(case_number="94므1713")
+    assert out["overruling_status"] == ps.POSSIBLE and "next_step" not in out and "확정하려면" not in out["statement"]
