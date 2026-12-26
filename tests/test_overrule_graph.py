@@ -606,8 +606,17 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     get_cache().invalidate()
     out = st(case_number="92다17754")
     ds = out.pop("dataset_check")
+    # #157: the overruling decision 2013므2250 is a scanned row of this response, so its id names the call; a manual
+    # edge has no 참조판례 marker path, so the body is opened
+    step = {"tool": "prec_service", "args": {"id": "187486", "sections": "full", "max_chars": 20000},
+            "case_number": "2013므2250"}
+    assert out.pop("next_step") == [step] and "next_step" not in base
     # #146 review S1: only the statement gains the dataset's 확인 필요 sentence
-    assert out["statement"] == base["statement"] + ps.dataset_note(base["overruling_status"], ds)
+    assert out["statement"] == base["statement"] + ps.dataset_note(base["overruling_status"], ds,
+                                                                   {(2013, "므", 2250): "187486"})
+    hint = (' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
+            "이 판례를 변경·폐기 대상으로 적었는지 확인하세요. 본문이 길면 next_offset으로 다음 쪽을 읽으세요.")
+    assert out["statement"].endswith(hint) and ds["statement"].endswith(hint)
     assert {**out, "statement": base["statement"]} == base and out["overruling_status"] != ps.OVERRULED_FOUND
     assert ds["status"] == "dataset_needs_check" and ds["edges"][0]["manual"]["by"] == "user"
 
@@ -627,8 +636,16 @@ def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tm
     get_cache().invalidate()
     out = st(case_number="92다17754")
     assert out["dataset_check"]["status"] == ds_status
+    # #157: a next step for the verified (dataset_only) or needs_check edges, by the id already in the response
+    # (summary for an edge with the 참조판례 marker path, one body page for a manual edge)
+    nxt = ("" if ds_status == "conflict_in_dataset" else
+           ' 확정하려면 prec_service(id="187486", sections="summary")로 2013므2250 판결을 열어 '
+           "이 판례를 변경·폐기 대상으로 적었는지 확인하세요." if edge_status != "manual" else
+           ' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
+           "이 판례를 변경·폐기 대상으로 적었는지 확인하세요. 본문이 길면 next_offset으로 다음 쪽을 읽으세요.")
     assert out["statement"] == base["statement"] + (
-        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요).")
+        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요)." + nxt)
+    assert ("next_step" in out) is bool(nxt) and "next_step" not in base
     assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
     get_cache().invalidate()
     chk = svc(id="1", check_overruled=True)["overruled_check"]   # prec_service(check_overruled) carries it too
@@ -836,9 +853,12 @@ def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_p
     assert keys.index("quote") < keys.index("manual")   # quote first, then manual.basis_quote
     st = ds["statement"]
     assert "데이터셋이 변경 판결로 추정한 것: 2013므2250" in st and "변경 판결로 적힌" not in st
-    assert st.endswith("수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 대상 목록이 '등'으로 열려 있음, 변호사 검토 전.")
+    hint = (' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 '   # #157: no id known here; manual: the body
+            'prec_service(id=<판례일련번호>, sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
+            "이 판례를 변경·폐기 대상으로 적었는지 확인하세요. 본문이 길면 next_offset으로 다음 쪽을 읽으세요.")
+    assert st.endswith("수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 대상 목록이 '등'으로 열려 있음, 변호사 검토 전." + hint)
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("manual", tags=[]))))
-    assert og.dataset_check([KEY], None)["statement"].endswith("수동 판단 간선: 변호사 검토 전.")
+    assert og.dataset_check([KEY], None)["statement"].endswith("수동 판단 간선: 변호사 검토 전." + hint)
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g3.jsonl", v02("single_source", tags=["list_open"]))))
     assert "수동 판단 간선" not in og.dataset_check([KEY], None)["statement"]
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g4.jsonl", edge())))   # v0.1 line: no quote_span
@@ -870,3 +890,77 @@ def test_empty_block_list_warns_and_blocks_nothing(monkeypatch, tmp_path, caplog
         ds = og.dataset_check([KEY], None)
     assert ds["blocked_edges"] == 0 and len(ds["edges"]) == 1
     assert any("lists no edge_id" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
+
+
+# ---- #157: the next call that settles a 확인 필요 answer ------------------------------------------------
+
+def _ing(case_no, decided_on="2020-01-01"):
+    return {"case_no": case_no, "decided_on": decided_on, "en_banc": True, "court": "대법원"}
+
+
+CHECK = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
+
+
+def test_needs_check_statement_names_the_call_by_case_number_without_an_id(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source"))))
+    st = og.dataset_check([KEY], ps.NONE_FOUND)["statement"]
+    head = ("데이터셋에 검증되지 않은 판례 변경 간선(단일 출처(참조판례 변경 표시만) 1건; 데이터셋이 변경 판결로 추정한 것: "
+            "2013므2250)이 있습니다. 확인 필요 등급이며 이 간선만으로 변경 여부를 정하지 않습니다. 원문을 확인하세요.")
+    assert st == head + (' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 '
+                         f'prec_service(id=<판례일련번호>, sections="summary")로 2013므2250 판결을 열어 {CHECK}')
+    # a declaration-only edge (no 참조판례 marker path): the declaration is in the body, so one body page
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("single_source", method="declaration:D1",
+                                                                         paths=["declaration"]))))
+    st = og.dataset_check([KEY], ps.NONE_FOUND)["statement"]
+    assert st.endswith('prec_service(id=<판례일련번호>, sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
+                       f"{CHECK} 본문이 길면 next_offset으로 다음 쪽을 읽으세요.")
+    assert "단일 출처(변경 선언 문장만) 1건" in st
+
+
+def test_needs_check_statement_uses_an_id_the_caller_already_holds(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("manual"))))
+    ds = og.dataset_check([KEY], ps.NONE_FOUND, known_ids={(2013, "므", 2250): "187486"})
+    assert ds["statement"].endswith(f' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 '
+                                    f"2013므2250 판결을 열어 {CHECK} 본문이 길면 next_offset으로 다음 쪽을 읽으세요.")
+    # the dataset_check keys and every other value are unchanged; only the statement gains the sentence
+    plain = og.dataset_check([KEY], ps.NONE_FOUND)
+    assert set(ds) == set(plain) and {**ds, "statement": None} == {**plain, "statement": None}
+    assert (ds["status"], ds["grade"]) == ("dataset_needs_check", "needs_check")
+
+
+def test_needs_check_statement_caps_the_calls_at_three(monkeypatch, tmp_path):
+    lines = [v02("single_source", overruling=_ing(no), edge_id=f"e{i}")
+             for i, no in enumerate(["2015다1", "2016다2", "2017다3", "2018다4", "2016다2"])]   # one repeat
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", *lines)))
+    ds = og.dataset_check([KEY], ps.NONE_FOUND, known_ids={(2016, "다", 2): "22"})
+    st = ds["statement"]
+    assert st.endswith(f" 확정하려면 다음 판결을 열어 {CHECK[:-1]}: "
+                       '2015다1(prec_search(nb="2015다1")로 판례일련번호를 찾은 뒤 prec_service(id=<판례일련번호>, sections="summary")), '
+                       '2016다2(prec_service(id="22", sections="summary")), '
+                       '2017다3(prec_search(nb="2017다3")로 판례일련번호를 찾은 뒤 prec_service(id=<판례일련번호>, sections="summary")). '
+                       "나머지 1건도 같은 방법으로 확인하세요.")
+    assert 'nb="2018다4"' not in st and "next_offset" not in st   # 참조판례 marker edges: the summary is enough
+    steps = ps.edge_next_steps([e for e in ds["edges"] if e["grade"] == "needs_check"], {(2016, "다", 2): "22"})
+    assert [s["case_number"] for s in steps] == ["2015다1", "2016다2", "2017다3", "2018다4"]   # deduped, uncapped
+
+
+def test_next_step_absent_for_verified_live_overruled_and_conflict(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("verified"))))
+    assert og.dataset_check([KEY], ps.OVERRULED_FOUND, ["2013므2250"])["statement"] is None
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("conflict"))))
+    ds = og.dataset_check([KEY], ps.NONE_FOUND)
+    assert ds["statement"] is None and ps.dataset_note_steps(ps.NONE_FOUND, ds) == []
+    assert ps.dataset_note(ps.NONE_FOUND, ds) == (" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 서로 다른 기록이 있습니다"
+                                                 "(status conflict_in_dataset) — 원문을 확인하세요(확인 필요).")
+    assert ps.dataset_note_steps(ps.OVERRULED_FOUND, {**ds, "status": "dataset_only"}) == []
+
+
+def test_overruled_found_with_a_dataset_is_unchanged(monkeypatch, tmp_path, status):
+    st, _ = status
+    base = st(case_number="94므1713")
+    assert base["overruling_status"] == ps.OVERRULED_FOUND and "next_step" not in base
+    for edge_status in ("verified", "manual"):
+        monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / f"{edge_status}.jsonl", v02(edge_status))))
+        get_cache().invalidate()
+        out = st(case_number="94므1713")
+        assert out["statement"] == base["statement"] and "next_step" not in out

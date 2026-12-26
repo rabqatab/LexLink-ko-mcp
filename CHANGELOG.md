@@ -8,6 +8,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### `prec_status`: a 확인 필요 answer names the call that settles it (issue #157)
+- Why: `prec_status` said 확인 필요 for a dataset edge that needs checking ("…데이터셋이 변경 판결로 추정한 것: X … 원문을 확인하세요") and for an unparsed change declaration (#151), but not what to read next, although the response already holds the decision that would settle it. Some agents stopped at 확인 필요 without opening that decision.
+- Now: these statements end with one sentence naming the call, e.g. `확정하려면 prec_service(id="213805", sections="full", max_chars=20000)로 75다634 판결을 열어 이 판례를 변경·폐기 대상으로 적었는지 확인하세요. 본문이 길면 next_offset으로 다음 쪽을 읽으세요.` It covers `dataset_check.statement` (needs_check edges), the `dataset_note` sentence added to a clean or unfinished statement (`dataset_needs_check`, and `dataset_only` for the verified edges), and `possible_overruling_needs_review` leads (`unparsed_change_declaration` leads, and other leads only when their source has an id). At most 3 decisions are named; more are counted ("나머지 N건도 …").
+- Which call: an id already in the response (the lead's `source.id`, or a row of the same response with the edge's overruling case number) gives `prec_service(id=…)`; without one, `prec_search(nb="<case number>")` and then `prec_service`. No extra upstream call is made to find an id. `sections="summary"` when the wording to check is in 참조판례/판시사항/판결요지 (a lead's field, or a dataset edge with the `ref_mark` path); otherwise one body page (`sections="full", max_chars=20000`), since a declaration in 판례내용 is not in the summary.
+- New additive field `next_step` on the `prec_status` result: `[{tool, args, case_number}]` with the same calls as the statement (at most 3). Absent when the statement names no call.
+- Unchanged: `status`/`overruling_status` values, grades, evidence rules, the block list, every other field. 확인 필요 stays and the wording never says the change is confirmed. `overruled_found` and clean `no_overruling_found_in_searched_set` statements are byte-identical. Tool descriptions, parameters and policies are unchanged. `prec_service(check_overruled)` and `citation_verdicts` carry the longer statements but no `next_step`.
+
 #### Paged `law_service`/`eflaw_service`: the note for left-out 별표 points to `annex_as_of` (issue #155)
 - Why: a page (`offset`/`max_chars`) leaves the parts outside 조문단위 (부칙, 별표 ...) out of the first page, and the note said only that `sections="full"` returns them. For a 시행령 with large 별표 that is hundreds of thousands of characters, which clients with an output-size limit cannot take, so the model never saw the 별표. Since 5a61418 `annex_as_of` returns one 별표 as in force on a date (about 22,000 chars).
 - Now: when the left-out parts include 별표, the note (`truncated_detail[].note` and `truncated_note`) also names `annex_as_of(law_name="<this law>", annex_no="<n>", as_of="YYYY-MM-DD")`, with the law's name and the shown version's own 시행일자 (else the requested `ef_yd`) filled in: `annex_as_of` reads the version in force on that date, so the hint names the version shown. A new field `dropped_annexes` lists `{annex_no, title}` of the left-out 별표 (at most 10; when there are more, `dropped_annexes_total` gives the count and `dropped_annex_nos_more` the remaining numbers, at most 60); `annex_no` is in the form `annex_as_of` takes ("7", "7의2"). Deleted 별표, 서식 and 별표 without a number are not listed. The `sections="full"` alternative stays in the note.
@@ -1159,6 +1166,13 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### `prec_status`: 확인 필요 답에 확정할 호출을 적음(이슈 #157)
+- 배경: `prec_status`는 확인이 필요한 데이터셋 간선("…데이터셋이 변경 판결로 추정한 것: X … 원문을 확인하세요")과 읽지 못한 변경 선언(#151)에 확인 필요라고만 하고, 다음에 무엇을 읽을지는 적지 않았다. 응답에는 이미 그 문제를 정할 판결이 들어 있었다. 일부 에이전트는 그 판결을 열지 않고 확인 필요에서 멈췄다.
+- 이제: 이 statement 끝에 호출을 적은 한 문장이 붙는다. 예: `확정하려면 prec_service(id="213805", sections="full", max_chars=20000)로 75다634 판결을 열어 이 판례를 변경·폐기 대상으로 적었는지 확인하세요. 본문이 길면 next_offset으로 다음 쪽을 읽으세요.` 대상은 `dataset_check.statement`(needs_check 간선), 깨끗하거나 덜 끝난 statement에 붙는 `dataset_note` 문장(`dataset_needs_check`, 그리고 `dataset_only`는 검증된 간선), `possible_overruling_needs_review`의 lead(`unparsed_change_declaration` lead, 다른 lead는 출처 id가 있을 때만)다. 판결은 최대 3건까지 적고, 넘으면 개수만 적는다("나머지 N건도 …").
+- 어떤 호출인가: 응답에 이미 있는 id(lead의 `source.id`, 또는 간선의 변경 판결 사건번호와 같은 같은 응답의 행)가 있으면 `prec_service(id=…)`, 없으면 `prec_search(nb="<사건번호>")` 뒤 `prec_service`다. id를 찾으려고 업스트림을 더 부르지 않는다. 확인할 문구가 참조판례·판시사항·판결요지에 있으면(lead의 field, 또는 `ref_mark` 경로가 있는 간선) `sections="summary"`, 아니면 본문 한 쪽(`sections="full", max_chars=20000`)이다. 판례내용의 선언은 summary에 없기 때문이다.
+- 새 필드(추가만) `next_step`: `prec_status` 결과에 `[{tool, args, case_number}]`로 statement와 같은 호출(최대 3건)을 담는다. statement가 호출을 적지 않으면 키가 없다.
+- 그대로: `status`/`overruling_status` 값, 등급, 증거 규칙, 차단 목록, 다른 모든 필드. 확인 필요는 그대로이고, 문구는 변경이 확정됐다고 말하지 않는다. `overruled_found`와 깨끗한 `no_overruling_found_in_searched_set` statement는 바이트 단위로 같다. 도구 설명·매개변수·정책도 그대로다. `prec_service(check_overruled)`와 `citation_verdicts`는 길어진 statement를 싣지만 `next_step`은 없다.
 
 #### 쪽 나눈 `law_service`/`eflaw_service`: 생략된 별표 안내가 `annex_as_of`를 가리킴(이슈 #155)
 - 배경: 쪽 나누기(`offset`/`max_chars`)는 조문단위 밖의 부분(부칙, 별표 등)을 첫 쪽에서 뺐고, 안내는 `sections="full"`로만 받을 수 있다고만 했다. 별표가 큰 시행령은 수십만 자라 출력 크기 제한이 있는 클라이언트는 받지 못했고, 모델이 별표를 보지 못했다. 5a61418부터 `annex_as_of`가 기준일에 시행 중인 별표 하나(약 22,000자)를 돌려준다.
