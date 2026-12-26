@@ -927,11 +927,9 @@ def next_step_sentence(steps: list[dict], where: str) -> str:
     if any("offset" in (st.get("then") or st)["args"] for st in shown):
         out += " 이 쪽에 basis_quote가 없으면 offset 없이 처음부터 읽으세요."
     if any(st["tool"] == "prec_search" for st in shown):
-        out += " 결합사건이면 prec_search는 첫 번호로 검색하세요."
-    named = {st["_key"] for st in shown}
-    rest = len({st["_key"] for st in steps[NEXT_STEP_MAX:]} - named)   # distinct decisions, not calls
-    if rest:
-        out += f" 여기 적지 않은 판결 {rest}건도 {where}에서 같은 방법으로 확인하세요."
+        out += " nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요."
+    if len(steps) > NEXT_STEP_MAX:   # hidden checks, also those of a decision already named (another kind of hint)
+        out += f" 여기 적지 않은 확인 {len(steps) - NEXT_STEP_MAX}건도 {where}에서 같은 방법으로 확인하세요."
     return out
 
 

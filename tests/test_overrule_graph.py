@@ -858,7 +858,7 @@ def test_manual_edge_keeps_quote_and_span_and_statement_notes(monkeypatch, tmp_p
     hint = (' 확정하려면 prec_search(nb="2013므2250")로 판례일련번호를 찾아 '   # #157: no id known here; manual: the body
             'prec_service(id=<판례일련번호>, sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
             "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요. "
-            "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요. 결합사건이면 prec_search는 첫 번호로 검색하세요.")
+            "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요. nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요.")
     assert st.endswith("수동 판단 간선: 판결문에 '변경·폐기' 표현 없음, 대상 목록이 '등'으로 열려 있음, 변호사 검토 전." + hint)
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g2.jsonl", v02("manual", tags=[]))))
     assert og.dataset_check([KEY], None)["statement"].endswith("수동 판단 간선: 변호사 검토 전." + hint)
@@ -905,7 +905,7 @@ DECL = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
 MANUAL_CHECK = "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요."
 PAGED = " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
 BODY = 'sections="full", max_chars=20000'
-JOINED = " 결합사건이면 prec_search는 첫 번호로 검색하세요."
+JOINED = " nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요."
 OFFSET_BACK = " 이 쪽에 basis_quote가 없으면 offset 없이 처음부터 읽으세요."
 HEAD_REF = ("데이터셋에 검증되지 않은 판례 변경 간선(단일 출처(참조판례 변경 표시만) 1건; 데이터셋이 변경 판결로 추정한 것: "
             "2013므2250)이 있습니다. 확인 필요 등급이며 이 간선만으로 변경 여부를 정하지 않습니다. 원문을 확인하세요.")
@@ -965,7 +965,7 @@ def test_needs_check_statement_caps_the_calls_at_three(monkeypatch, tmp_path):
                        f'2015다1(prec_search(nb="2015다1")로 판례일련번호를 찾은 뒤 {then}), '
                        '2016다2(prec_service(id="22", sections="summary")), '
                        f'2017다3(prec_search(nb="2017다3")로 판례일련번호를 찾은 뒤 {then}).{JOINED} '
-                       "여기 적지 않은 판결 1건도 dataset_check.edges에서 같은 방법으로 확인하세요.")
+                       "여기 적지 않은 확인 1건도 dataset_check.edges에서 같은 방법으로 확인하세요.")
     assert 'nb="2018다4"' not in st and "next_offset" not in st
     steps = ps.edge_next_steps([e for e in ds["edges"] if e["grade"] == "needs_check"], {(2016, "다", 2): "22"})
     assert [s["case_number"] for s in steps] == ["2015다1", "2016다2", "2017다3", "2018다4"]   # deduped, uncapped
@@ -1137,3 +1137,23 @@ def test_manual_span_in_the_reference_list_opens_the_summary_and_a_body_offset_c
     assert ps.next_step_sentence(steps, "x").endswith(f"{MANUAL_CHECK}{PAGED}{OFFSET_BACK}")
     near = {**ref, "manual": {**MANUAL, "basis_span": {"field": "full_text", "start": 999, "end": 1050}}}
     assert "offset" not in ps.edge_next_steps([near], {(2015, "다", 1): "11"})[0]["args"]   # within the margin
+
+
+def _decl(no):
+    return {"overruling": _ing(no), "paths": ["declaration"], "status": "single_source"}
+
+
+def _man(no):
+    return {"overruling": _ing(no), "paths": ["manual"], "status": "manual", "manual": {**MANUAL, "basis_span": None}}
+
+
+@pytest.mark.parametrize("edges,hidden", [
+    ([_decl("2013므2250"), _man("2013므2250"), _decl("2014다1"), _man("2014다1")], 1),   # 2014다1 manual hidden
+    ([_decl("2015다1"), _decl("2016다2"), _decl("2017다3"), _man("2015다1")], 1),        # A manual hidden
+])
+def test_the_cap_counts_hidden_checks_even_of_a_named_decision(edges, hidden):
+    steps = ps.edge_next_steps(edges)
+    assert len(steps) == 4 and len(ps.public_steps(steps)) == 3
+    st = ps.next_step_sentence(steps, "dataset_check.edges")
+    assert st.endswith(f" 여기 적지 않은 확인 {hidden}건도 dataset_check.edges에서 같은 방법으로 확인하세요.")
+    assert st.count("확인하세요") == len({s["_kind"] for s in steps[:3]}) + 1   # one check per kind shown, plus the rest

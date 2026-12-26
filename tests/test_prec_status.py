@@ -640,7 +640,7 @@ def test_next_step_field_is_capped_at_three(status, monkeypatch):
     _canned_leads(monkeypatch, [_lead(f"201{i}다{i + 1}", str(100 + i)) for i in range(5)])
     out = status(case_number="94므1713")
     assert [s["args"]["id"] for s in out["next_step"]] == ["100", "101", "102"]
-    assert out["statement"].endswith(" 여기 적지 않은 판결 2건도 leads에서 같은 방법으로 확인하세요.")
+    assert out["statement"].endswith(" 여기 적지 않은 확인 2건도 leads에서 같은 방법으로 확인하세요.")
 
 
 def test_no_next_step_without_a_settling_call(status, monkeypatch):

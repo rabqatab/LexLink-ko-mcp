@@ -444,7 +444,7 @@ def test_unparsed_lead_without_an_id_falls_back_to_the_case_number():
     text = ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [_unparsed("75다634", "")])
     assert text.endswith(' 확정하려면 prec_search(nb="75다634")로 판례일련번호를 찾아 '
                          f"prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}"
-                         " 결합사건이면 prec_search는 첫 번호로 검색하세요.")
+                         " nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요.")
     assert ps.public_steps(ps.lead_next_steps([_unparsed("75다634", None)])) == [
         {"tool": "prec_search", "args": {"nb": "75다634"}, "case_number": "75다634",
          "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
@@ -456,7 +456,7 @@ def test_lead_calls_are_capped_at_three_and_deduped():
     text = ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads)
     assert (f' 확정하려면 다음 판결을 열어 {CHECK[:-1]}: 80다1(prec_service(id="10", {BODY})), '
             f'81다2(prec_service(id="11", {BODY})), 82다3(prec_service(id="12", {BODY})).{PAGED} '
-            "여기 적지 않은 판결 2건도 leads에서 같은 방법으로 확인하세요.") in text
+            "여기 적지 않은 확인 2건도 leads에서 같은 방법으로 확인하세요.") in text
     assert 'id="13"' not in text and "확인 필요" in text
     assert len(ps.lead_next_steps(leads)) == 5   # one entry per distinct decision
     assert [s["args"]["id"] for s in ps.public_steps(ps.lead_next_steps(leads))] == ["10", "11", "12"]
