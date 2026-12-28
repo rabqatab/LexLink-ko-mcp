@@ -8,6 +8,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 
 ### Unreleased
 
+#### Overrule graph: the edge's own 판례일련번호 names the next call (issue #159)
+- Why: every edge of the overrule graph v0.2 carries `overruling.prec_seq`, the 판례일련번호 of the overruling decision, but the loader dropped it. So the #157 hint for a dataset edge could name `prec_service(id=…)` only when a row of the same response happened to carry that case number and date; otherwise it fell back to `prec_search(nb=…)` and then `prec_service`, one more call for the agent, which can also miss a joined case number. legal-db checked 48 such ids live through `prec_service(id=…)` on 2026-12-29: all returned the decision whose case number matches the edge.
+- Now: the loader keeps `overruling.prec_seq` when it is a string or integer of 1 to 12 digits, and `dataset_check.edges[].overruling` gains the key `prec_seq` (additive; absent when the line has no usable value). The next-step hint (`next_step`, the `dataset_check.statement` sentence and the `dataset_note` sentence) uses it as the id when no row of the response resolves the decision uniquely, before falling back to `prec_search(nb=…)`. A response-resolved id keeps priority, and the #157 rule (the rows of the same case number, filtered by the decision date, must leave exactly one id) is unchanged. When the edge id is a row the live scan already read in full, the body is opened, as for a response-resolved id. A missing, empty or non-numeric `prec_seq` falls back to `prec_search` as before.
+- Caveat (legal-db): some judgments have duplicate rows in the source collection; the edge names one of them. The case number stays the key; `prec_seq` only names the call.
+- Unchanged: `status`/`overruling_status`, grades, evidence rules, the block list and every other field value. No upstream call is added. Tool descriptions, parameters and policies are unchanged.
+
 #### Case-number search is a prefix match: `prec_status` reads further, `prec_search` marks the exact row (issue #153)
 - Why: law.go.kr's `nb` search matches the case number as a prefix. Measured 2026-12-29: `nb=83누38` lists 8 rows with 83누38 8th; `nb=85누5` lists 62 rows with 85누5 last (62nd). `prec_status` read one page of 20 rows to find its target, so for 85누5, 85누1 (67 rows, 64th), 88누11 (38, 38th) and 86누3 (54, 34th) it answered `case_not_found` ("법제처 판례 목록에서 이 사건번호를 찾지 못했습니다") although the case is in the index. `prec_search(nb=…)` returned the rows in upstream order without saying which one is the case asked for.
 - `prec_status`: when the first page (`display=20`, the same request as before) has no exact row and the list holds more rows, up to 2 more pages of 100 rows are read, sorted by decision date ascending (`sort=dasc`; a short number is usually decided before the longer numbers it prefixes: 85누5 1st, 85누1 2nd, 88누11 1st). The 2 extra calls are shared by the two year forms (94므1713 / 1994므1713) and stay within the documented maximum of about 18 calls (lookup 4 + citing list 4 + bodies 10); the time limit of `prec_service(check_overruled)` applies as before. Live: 85누5, 85누1, 88누11 and 86누3 now resolve with one extra call and get a real scan result.
@@ -1176,6 +1182,12 @@ All notable changes to LexLink are documented here in both English and Korean.
 ## 한국어 (Korean)
 
 ### 미배포 (Unreleased)
+
+#### 판례 변경 그래프: 간선의 판례일련번호로 다음 호출을 적음(이슈 #159)
+- 배경: 판례 변경 그래프 v0.2의 모든 간선에는 변경한 판결의 판례일련번호 `overruling.prec_seq`가 있지만 로더가 이를 버렸다. 그래서 #157의 데이터셋 간선 안내는 같은 응답의 행에 그 사건번호·선고일이 우연히 있을 때만 `prec_service(id=…)`를 적을 수 있었고, 아니면 `prec_search(nb=…)` 뒤 `prec_service`로 넘어가 에이전트가 한 번 더 호출해야 했다(결합사건 번호는 놓칠 수도 있다). legal-db가 2026-12-29에 이런 id 48건을 `prec_service(id=…)`로 실제 조회해 보니 모두 간선의 사건번호와 같은 판결이었다.
+- 이제: 로더가 `overruling.prec_seq`를 1~12자리 숫자(문자열 또는 정수)일 때 보관하고, `dataset_check.edges[].overruling`에 `prec_seq` 키가 붙는다(추가만; 쓸 수 있는 값이 없으면 키 없음). 다음 호출 안내(`next_step`, `dataset_check.statement`·`dataset_note` 문장)는 응답의 행으로 판결 id가 하나로 정해지지 않으면 `prec_search(nb=…)`로 넘어가기 전에 이 값을 id로 쓴다. 응답의 행으로 정해진 id가 우선이고, #157 규칙(같은 사건번호의 행을 선고일로 걸러 id가 정확히 하나 남을 때만)은 그대로다. 간선 id가 라이브 스캔이 이미 전부 읽은 행이면 응답의 행으로 정한 id와 같이 본문을 연다. `prec_seq`가 없거나 비었거나 숫자가 아니면 예전처럼 `prec_search`다.
+- 주의(legal-db): 원천 자료에 같은 판결이 중복 행으로 있는 경우가 있고 간선은 그중 하나를 적는다. 열쇠는 여전히 사건번호이며 `prec_seq`는 호출을 적는 데만 쓴다.
+- 바뀌지 않음: `status`/`overruling_status`, 등급, 증거 규칙, 차단 목록, 다른 필드 값. 업스트림 호출은 늘지 않는다. 도구 설명, 매개변수, 정책은 그대로다.
 
 #### 사건번호 검색은 앞부분 일치: `prec_status`는 더 읽고, `prec_search`는 정확히 일치하는 행을 표시(이슈 #153)
 - 배경: law.go.kr의 `nb` 검색은 사건번호를 앞부분 일치로 찾는다. 2026-12-29 측정: `nb=83누38`은 8건 중 83누38이 8번째, `nb=85누5`는 62건 중 85누5가 맨 끝(62번째)이었다. `prec_status`는 대상을 찾을 때 20건 한 쪽만 읽어서, 85누5, 85누1(67건 중 64번째), 88누11(38건 중 38번째), 86누3(54건 중 34번째)에 색인에 있는 사건인데도 `case_not_found`("법제처 판례 목록에서 이 사건번호를 찾지 못했습니다")로 답했다. `prec_search(nb=…)`는 업스트림 순서 그대로 돌려주고 어느 행이 찾는 사건인지 표시하지 않았다.
