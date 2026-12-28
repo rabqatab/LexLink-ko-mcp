@@ -610,7 +610,11 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     # edge has no 참조판례 marker path, so the body is opened
     step = {"tool": "prec_service", "args": {"id": "187486", "sections": "full", "max_chars": 20000},
             "case_number": "2013므2250"}
-    assert out.pop("next_step") == [step] and "next_step" not in base
+    nxt = out.pop("next_step")
+    # #160: 2013므2250 was read in this call, so its entry quotes its declaration sentence; a generic one names no case
+    q = nxt[0].pop("declaration_quote")
+    assert q["names_this_case"] is False and q["source_id"] == "187486" and q["text"].endswith("이를 모두 변경한다.")
+    assert nxt == [step] and "next_step" not in base
     # #146 review S1: only the statement gains the dataset's 확인 필요 sentence (#157: and the manual-edge check)
     hint = (' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
             "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요. "
