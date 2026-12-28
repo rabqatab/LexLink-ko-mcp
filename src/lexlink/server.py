@@ -2274,7 +2274,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (ë
             over_fetch_key="display",
         ))
         guards.attach_filters_applied(response, date_applied)
-        guards.check_nb_exactness(response, nb)
+        # #153: exact_case_number_match / upstream_rank on every row, exact rows first (additive)
+        nb_exact, nb_page_warning = prec_extras.mark_nb_exact_rows(response, nb, page, display)
+        guards.check_nb_exactness(response, nb, is_exact=nb_exact)
+        guards.add_warnings(response, nb_page_warning)
         if isinstance(response, dict) and response.get("status") == "ok":
             if jo:
                 applied = query == "*"

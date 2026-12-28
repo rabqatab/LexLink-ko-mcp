@@ -15,7 +15,7 @@ import re
 from typing import Optional
 
 from ._helpers import ToolValidationError
-from .precedent_status import CASE_RE, civil_year
+from .precedent_status import CASE_RE, civil_year, parse_case_numbers
 
 # 사건종류명 -> 사건종류코드 as seen in live rows (2026-11-20; the 6 values below covered ~1,000 rows
 # of 10 unrelated keyword searches). Other codes may exist.
@@ -235,6 +235,72 @@ def group_duplicate_rows(response: dict) -> dict:
         "나머지 번호를 same_case_ids에 적었습니다. 어느 판례일련번호를 읽었는지 기록하세요. rank에 빈 번호가 생기고 한 쪽이 "
         "display보다 적을 수 있으며 묶기 전 행 수는 rows_before_grouping입니다. raw_content(있으면)는 업스트림 행 그대로입니다")
     return response
+
+
+# --- nb exact match (#153) ------------------------------------------------------------
+
+# the 국세 source writes 사건번호 as "대법원-2025-두-34754" (also with a two-digit year: "대법원-85-누-565")
+_DASH_CASE_RE = re.compile(r"[가-힣]+-(\d{2,4})-([가-힣]+)-(\d+)")
+
+
+def _row_case_keys(case_no) -> list:
+    s = re.sub(r"\s+", "", str(case_no or ""))
+    m = _DASH_CASE_RE.fullmatch(s)
+    if m:
+        s = f"{m.group(1)}{m.group(2)}{m.group(3)}"
+    return parse_case_numbers(s)
+
+
+def nb_exact_predicate(nb: Optional[str]):
+    """``row -> bool``: the row's 사건번호 names the case ``nb`` names. Two- and four-digit years are the same
+    case (85누5 = 1985누5), any number of a joined 사건번호 counts ("2010다1, 2010다2" matches nb=2010다2),
+    spaces and the 국세 dash form are ignored. When ``nb`` is not a parsable case number: plain string equality
+    (spaces removed), as before #153."""
+    keys = parse_case_numbers(nb or "")
+    if len(keys) == 1:
+        key = keys[0]
+        return lambda row: isinstance(row, dict) and key in _row_case_keys(row.get("사건번호"))
+    plain = re.sub(r"\s+", "", str(nb or ""))
+    return lambda row: isinstance(row, dict) and _norm_case_no(row.get("사건번호")) == plain
+
+
+def _int_or_none(v) -> Optional[int]:
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def mark_nb_exact_rows(response: dict, nb: Optional[str], page: int, display: int):
+    """#153: the upstream ``nb`` search is a prefix match (nb=85누5 listed 62 rows with 85누5 last), so every
+    ranked row gets ``exact_case_number_match`` and ``upstream_rank`` (its position in the upstream list: the
+    upstream row number, else (page-1)*display + position). Exact rows move to the front, the others keep their
+    order. Returns ``(predicate, warning)``: the predicate for :func:`guards.check_nb_exactness` (None when
+    nothing was marked) and, when this page has no exact row and the list goes on, an ``nb_exact_not_on_page``
+    warning that says how to read the rest (else None). ``raw_content`` is not touched."""
+    ranked, rows = _prec_rows(response)
+    if not nb or ranked is None or response.get("status") != "ok":
+        return None, None
+    is_exact = nb_exact_predicate(nb)
+    start = (max(1, page) - 1) * max(1, display)
+    for i, row in enumerate(rows):
+        if isinstance(row, dict):
+            rank = _int_or_none(row.get("rank", row.get("id")))
+            row["exact_case_number_match"] = bool(is_exact(row))
+            row["upstream_rank"] = rank if rank is not None else start + i + 1
+    hits = [r for r in rows if isinstance(r, dict) and r.get("exact_case_number_match")]
+    if hits and len(hits) < len(rows):
+        _store_rows(ranked, hits + [r for r in rows if not (isinstance(r, dict) and r.get("exact_case_number_match"))],
+                    isinstance(ranked["prec"], dict))
+    total = _int_or_none(ranked.get("totalCnt"))
+    warning = None
+    if not hits and rows and total is not None and start + len(rows) < total:
+        warning = (
+            f"nb_exact_not_on_page: 사건번호 검색(nb)은 앞부분 일치라 nb={nb}로 {total}건이 나왔고, 이 쪽"
+            f"({start + 1}~{start + len(rows)}번째)에는 정확히 일치하는 행이 없습니다. 이것만으로 이 사건이 목록에 없다고 볼 수는 없습니다: "
+            f"page={max(1, page) + 1}로 다음 쪽을 보거나 display=100으로 늘려 다시 조회하세요"
+            f"(sort=\"dasc\"(선고일 오름차순)이면 짧은 번호가 앞쪽에 오는 경우가 많습니다)")
+    return is_exact, warning
 
 
 # --- decision-date sanity ---------------------------------------------------------
