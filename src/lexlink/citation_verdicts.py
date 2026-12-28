@@ -1290,7 +1290,7 @@ def _judge_precedent(pi, ctx) -> dict:
     # the nb search is a prefix match: past the first 20 rows the lookup reads up to 2 pages of 100 (#153),
     # each through once() (the call's time budget and rate-limit stop apply)
     try:
-        _, lookup, exact = resolve_target(key, search, match)
+        _, lookup, exact = resolve_target(key, search, match, court=lambda r: row_case(r)[1] or "")
     except _LookupFailed as e:
         return _unverif_result([], unverifiable_reason(e.resp), e.resp, None, checks)
     rows = [(r, row_case(r)[1]) for r in exact] or None

@@ -1120,10 +1120,12 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
                     f"{len(others)}건 있습니다(leads).")
         return out + " 변경 여부는 확인 필요입니다." + next_step_sentence(lead_next_steps(leads), "leads") + tail
     if status == CASE_NOT_FOUND:
-        cont = lookup_continue_args(scope.get("target_lookup"))
-        head = (f"{label}: {lookup_scope_sentence(scope.get('target_lookup'))}. 읽지 않은 행에 있을 수 있어 이 사건이 목록에 없다고 "
-                f"단정하지 않습니다. 이어서 보려면 prec_search({_args_text(cont)})부터 읽고 판례일련번호를 찾으면 "
-                "prec_status(id=…)로 다시 조회하세요(결합사건의 뒤 번호이면 첫 번호로 다시 조회)." if cont else
+        lookup = scope.get("target_lookup")
+        cont = lookup_continue_args(lookup)
+        cont_txt = (f"이어서 보려면 prec_search({_args_text(cont)})부터 읽고 판례일련번호를 찾으면 prec_status(id=…)로 다시 조회하세요"
+                    if cont else "판례일련번호를 알면 prec_status(id=…)로 조회하세요")
+        head = (f"{label}: {lookup_scope_sentence(lookup)}. 읽지 않은 행에 있을 수 있어 이 사건이 목록에 없다고 "
+                f"단정하지 않습니다. {cont_txt}(결합사건의 뒤 번호이면 첫 번호로 다시 조회)." if _lookup_partial(lookup) else
                 f"{label}: 법제처 판례 목록에서 이 사건번호를 찾지 못했습니다(색인에 없는 판결이거나 결합사건의 뒤 번호일 수 있습니다; "
                 "결합사건이면 첫 번호로 다시 조회).")
         return (head + " 변경 여부를 확인할 수 없습니다 — 확인 필요."
@@ -1194,7 +1196,19 @@ def _plain_match(key: CaseKey):
     return lambda row: key in parse_case_numbers(row.get("사건번호") or "")
 
 
-def resolve_target(key: CaseKey, search, match=None) -> tuple:
+_DASH_COURT_RE = re.compile(r"^\s*(.+?)-(?:\d{4}|\d{2})-[가-힣]+-\d+\s*$")
+
+
+def _row_court(row: dict) -> str:
+    """법원명, else the court in a dash-form 사건번호 ("서울중앙지방법원-1985-누-5"), else "" (unknown)."""
+    court = str(row.get("법원명") or "").strip()
+    if court:
+        return court
+    m = _DASH_COURT_RE.match(str(row.get("사건번호") or ""))
+    return m.group(1).strip() if m else ""
+
+
+def resolve_target(key: CaseKey, search, match=None, court=None) -> tuple:
     """``(row, info, exact_rows)``: the 판례 list row of ``key`` (``None`` when not found), what the lookup read, and
     every exact row of the page it was found on.
 
@@ -1207,8 +1221,10 @@ def resolve_target(key: CaseKey, search, match=None) -> tuple:
     form as exact by number). ``info``: ``forms`` [{nb, rows_total, rows_checked, complete, next_page, empty_page?}],
     ``calls``, ``widened``, ``complete`` (every row of every form's list was read) and ``found_with`` (on a wider
     page). ``rows_checked`` counts distinct rows read; ``complete`` needs every list position read (a short or
-    empty page does not count as the end of the list)."""
+    empty page does not count as the end of the list). ``court(row)`` names a row's court for the 대법원 preference
+    (default: 법원명, else the dash prefix; an unknown court sorts after 대법원 and before other courts)."""
     match = match or _plain_match(key)
+    court = court or _row_court
     info: dict = {"forms": [], "calls": 0, "widened": False}
     extra = TARGET_EXTRA_CALLS
     for form in case_number_forms(key):
@@ -1239,8 +1255,8 @@ def resolve_target(key: CaseKey, search, match=None) -> tuple:
                        complete=read >= total or len(seen) >= total, next_page=page + 1)
             exact = [r for r in more if match(r)]
             if exact:
-                exact.sort(key=lambda r: 0 if (r.get("법원명") or "대법원") == "대법원" else 1)
-                courts = sorted({str(r.get("법원명") or "") for r in exact})
+                exact.sort(key=lambda r: {"대법원": 0, "": 1}.get(court(r) or "", 2))
+                courts = sorted({court(r) or "" for r in exact})
                 if len(courts) > 1:
                     info["multiple_courts"] = courts
                 info["found_with"] = {"nb": form, "display": TARGET_WIDE_DISPLAY, "page": page, "sort": "dasc"}
@@ -1248,6 +1264,7 @@ def resolve_target(key: CaseKey, search, match=None) -> tuple:
                 return exact[0], info, exact
             if not more:
                 rec["empty_page"] = page    # the list says more rows exist, the page came back empty
+                rec["next_page"] = page     # a later call may serve it: continue from this page, not after it
                 break
             if page * TARGET_WIDE_DISPLAY >= total:
                 break                       # a short page: no further page can hold the rest
@@ -1278,7 +1295,10 @@ def lookup_continue_args(lookup: Optional[dict]) -> Optional[dict]:
     f = _lookup_partial(lookup)
     if not f:
         return None
-    return {"nb": f["nb"], "display": TARGET_WIDE_DISPLAY, "sort": "dasc", "page": f.get("next_page") or 1}
+    page = f.get("next_page") or 1
+    if (page - 1) * TARGET_WIDE_DISPLAY >= (f.get("rows_total") or 0):
+        return None                         # past the end of the list: nothing to continue to
+    return {"nb": f["nb"], "display": TARGET_WIDE_DISPLAY, "sort": "dasc", "page": page}
 
 
 def lookup_next_steps(lookup: Optional[dict], label: str) -> list[dict]:

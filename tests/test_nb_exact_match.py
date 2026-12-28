@@ -190,6 +190,27 @@ def test_short_or_empty_wide_page_is_not_a_complete_list(tool, monkeypatch, wide
     if empty:
         assert "비어 돌아왔습니다" in out["statement"]
         assert len(nb_calls()) == 3          # the empty page ends this form's paging; the 4-digit form still runs
+        # the next step re-reads the empty page (a later call may serve it) instead of skipping it
+        assert out["next_step"][0]["args"]["page"] == 1 and f["next_page"] == 1
+    else:
+        assert out["next_step"][0]["args"]["page"] == 3
+
+
+def test_no_continuation_past_the_end_of_the_list():
+    lookup = {"complete": False, "forms": [{"nb": "85누5", "rows_total": 150, "rows_checked": 140, "complete": False,
+                                             "next_page": 3}]}
+    assert ps.lookup_continue_args(lookup) is None and ps.lookup_next_steps(lookup, "85누5") == []
+    lookup["forms"][0]["next_page"] = 2
+    assert ps.lookup_continue_args(lookup)["page"] == 2
+
+
+def test_statement_without_a_continuation_still_states_the_scope():
+    sc = {"target_lookup": {"complete": False, "forms": [{"nb": "85누5", "rows_total": 150, "rows_checked": 140,
+                                                           "complete": False, "next_page": 3}]},
+          "search_rows_total": 0, "scanned": []}
+    st = ps.statement(ps.CASE_NOT_FOUND, "85누5", sc, 0)
+    assert "목록 150건 중 140건을 확인했지만" in st and "prec_search(" not in st
+    assert "prec_status(id=…)로 조회하세요" in st and "결합사건의 뒤 번호이면 첫 번호로 다시 조회" in st
 
 
 def test_rows_without_an_id_are_counted_once_across_pages(tool):
@@ -443,6 +464,44 @@ def test_citation_reads_the_two_digit_dash_form(tool):
     PagingClient.nb_lists = {"84다1": [row("84다127", "1984.05.01", "1"), dash]}
     c = cite(tool, "84다1")
     assert c["verdict"] == "not_found" and c["reasons"] == ["case_not_found"]
+
+
+def test_wider_page_court_comes_from_the_dash_prefix_when_court_name_is_empty(tool):
+    """A lower court's dash row with an empty 법원명 ("서울중앙지방법원-1985-누-5") must not sort as 대법원."""
+    lower = {**row("서울중앙지방법원-1985-누-5", "1985.01.10", "777"), "법원명": ""}
+    PagingClient.nb_lists = {"85누5": prefix_rows("85누5", 61) + [lower, R_855]}
+    # prec_status matches the plain form only, so the dash row is not a candidate; resolve_target with a
+    # by-number matcher shows the ordering
+    from lexlink.citation_verdicts import row_case
+    found, info, exact = ps.resolve_target(
+        (1985, "누", 5),
+        lambda p: {"total": 62, "rows": sorted(PagingClient.nb_lists["85누5"], key=lambda r: r["선고일자"])[:100]
+                   if p.get("sort") else PagingClient.nb_lists["85누5"][:20]},
+        match=lambda r: (1985, "누", 5) in row_case(r)[0])
+    assert found["판례일련번호"] == "5" and info["multiple_courts"] == ["대법원", "서울중앙지방법원"]
+    # the same through citation_verdicts: the hit is the 대법원 row and the citation is marked ambiguous
+    c = cite(tool, "85누5")
+    assert c["hit"]["precedent_id"] == "5"
+
+
+def test_citation_budget_hit_during_the_wide_lookup_is_unverifiable_timeout():
+    from lexlink import citation_verdicts as cv
+    now = {"t": 0}   # the budget is spent while the first nb page is read
+
+    def lookup(form, display=20, page=None, sort=None):
+        if page is None:
+            now["t"] = 100
+            return {"status": "ok", "rows": prefix_rows("85누5", 20), "total": "350"}
+        raise AssertionError("no wide page may be read after the budget is spent")
+    out = cv.run_citation_verdicts(
+        citations=[{"case_number": "85누5"}], text=None, as_of=None, today="2026-12-29",
+        law_as_of=lambda *a: {}, fetch_article_body=lambda *a: {}, prec_lookup=lookup,
+        prec_body=lambda pid: {"status": "error", "error_code": "NOT_FOUND"},
+        prec_status=lambda pid: {}, constitutional_check=lambda *a: {}, check_overruling=False,
+        clock=lambda: now["t"], budget_s=45)
+    c = out["citations"][0]
+    assert c["verdict"] == "unverifiable" and c["unverifiable"]["reason"] == "timeout"
+    assert "budget_exhausted" in c["reasons"]
 
 
 def test_detc_search_is_untouched(tool):

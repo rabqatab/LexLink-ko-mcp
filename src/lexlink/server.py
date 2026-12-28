@@ -2185,8 +2185,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 prnc_yd=D~D and echoed in `filters_applied`; combining it with a different prnc_yd is an error.
             prnc_yd: Decision date range (YYYYMMDD~YYYYMMDD)
             nb: Exactly one case number as written in the case ("2025두34754"; the display form
-                "대법원-2025-두-34754" is converted). A comma list is rejected: the upstream returns 0 rows for it.
-                Prefix match: exact rows first (exact_case_number_match).
+                "대법원-2025-두-34754" is converted). A comma list is rejected (upstream: 0 rows). Prefix match:
+                exact rows first (exact_case_number_match).
             dat_src_nm: Data source name (국세법령정보시스템, 근로복지공단산재판례, 대법원)
             pop_yn: Popup flag ("Y" or "N")
             case_type: 사건종류 filter: 민사, 형사, 가사, 특허, 일반행정(행정), 세무, or a 6-digit 사건종류코드
@@ -2456,9 +2456,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
 
         Returns:
             overruling_status: "overruled_found" (evidence: source decision + exact quote),
-            "possible_overruling_needs_review" (leads only), "case_not_found" (the case number is
-            not in the 판례 index, e.g. a joined case's second number: nothing can be said;
-            target.lookup_complete false: nb list read in part),
+            "possible_overruling_needs_review" (leads only), "case_not_found" (not in the 판례
+            index, e.g. a joined case's 2nd number; target.lookup_complete=false: list read in part),
             "incomplete_search" (citing list truncated, or a candidate not read) or
             "no_overruling_found_in_searched_set" (0 변경 marks in any 전원합의체 read;
             scope: searched_scope, caveats). Also target, searched_scope, upstream_calls.
