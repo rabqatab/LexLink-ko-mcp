@@ -624,9 +624,11 @@ _DQ_NEG_VERB_RE = re.compile(
     r"|(?:하고\s*있는|한|하는)\s*것(?:이|은)\s*아니|함이\s*없)")
 # target_confirmed (review M1): the verb must be a sentence-final declaration, nothing but the end after it, so a
 # negation, condition or question after the verb ("…하여야 하는지 여부(소극)", "…하여야 한다면", "…보기 어렵다") is false
+# Rule revision 5 (review M4): the soft forms "…함이 상당(타당)하다" and "…되어야 한다" never confirm (reported content can
+# span two sentences: "상고이유의 요지는 다음과 같다. A 판결은 폐기되어야 한다."); they give case_number_in_sentence only.
 _DQ_FINAL_RE = re.compile(
-    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다|합니다|하기로\s*하는\s*바(?:이다|입니다)?|하는\s*바(?:이다|입니다)?|키로\s*한다"
-    r"|함이\s*(?:상당|타당)하다|되어야\s*한다)\s*[.。]?\s*")
+    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다|합니다|하기로\s*하는\s*바(?:이다|입니다)?|하는\s*바(?:이다|입니다)?|키로\s*한다)"
+    r"\s*[.。]?\s*")
 # review M1: a sentence whose subject is not the deciding court (the lower court, a party, the grounds of appeal or a
 # minority opinion), anywhere before this case's number
 _DQ_NOT_COURT_RE = re.compile(r"원심|제1심|항소심|상고이유|상고\s*논지|논지|소론|(?:반대|별개|보충|소수)\s*의견"
@@ -637,7 +639,7 @@ _DQ_NOT_COURT_RE = re.compile(r"원심|제1심|항소심|상고이유|상고\s*�
 #   tail    = citation-tail [list closer] particle [본 판결로서] [scope clause] [이를] [모두]   (up to the verb)
 _DQ_DATE = r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?"
 _DQ_CITE_HEAD = rf"(?:\s*(?:대법원|대판|당원|헌법재판소))?(?:\s*{_DQ_DATE})?(?:\s*자)?(?:\s*선고)?\s*"
-_DQ_CITE_TAIL = r"(?:\s*(?:전원합의체\s*)?(?:판결|결정))?(?:\s*\(\s*(?:공|집)[^()]{0,40}\))?"
+_DQ_CITE_TAIL = r"(?:\s*(?:전원합의체\s*)?(?:판결|결정))?(?:\s*\(\s*(?:공|집)\s*\d{2,4}[상하]?[\d,\s\-①②]*\))?"
 _DQ_SEP = r"(?:\s*(?:[,，;·ㆍ]|및|과|와|또는|내지|등\s*(?:과|와|및)?))*"
 _DQ_MID_GAP_RE = re.compile(_DQ_CITE_TAIL + _DQ_SEP + _DQ_CITE_HEAD)
 _DQ_PREFIX_RE = re.compile(r"\s*(?:(?:그러므로|따라서|그렇다면|이와\s*달리|결국|이에|그리고)\s*[,，]?\s*)?"
@@ -656,14 +658,19 @@ _DQ_LAST_GAP_RE = re.compile(
 # opinion_role reads. Inside one, the rest is minority until a bracket that is exactly [다수의견].
 _DQ_MAJORITY_HEAD_RE = re.compile(r"[\[【]\s*다수\s*의견\s*[\]】]")
 _DQ_STRONG_HEAD_END_RE = re.compile(r"(?:【[^】]{0,60}】|[\[【]\s*다수\s*의견\s*[\]】])$")
+_DQ_JUDGE = r"대법(?:원장|관|원\s*판사)\s*(?!전원)[가-힣]{1,4}"
+_DQ_JUDGES = rf"{_DQ_JUDGE}(?:\s*(?:[,，ㆍ·]|과|와|및)\s*(?:{_DQ_JUDGE}|[가-힣]{{1,4}}))*"
 _DQ_MINORITY_HEAD_RE = re.compile(
     r"(?:[가-힣]{2,4}\s*(?:은|는)\s*)?다음과\s*같(?:은|이)\s*(?:반대|별개|보충|소수)\s*의견"
     r"|아래와\s*같은\s*(?:반대|별개|보충|소수)\s*의견"
-    r"|(?:반대|별개|보충|소수)\s*의견을\s*(?:밝|개진|표시|낸)"
+    r"|의견을[^.]{0,20}?(?:밝|개진|표시|낸)"                                # review S8: "…의 의견을 다음과 같이 밝힌다"
+    r"|의\s*의견은\s*다음과\s*같다"                                          # review S8
     r"|(?:^|[\]】]|\d+\.)\s*(?:반대|별개|소수|보충)\s*의견\s*(?:은|는|:)"   # bare heading: field start, after a heading/number
-    r"|【\s*대법(?:관|원\s*판사)[^】]{0,40}의견\s*】"
-    r"|대법(?:관|원\s*판사)\s*(?!전원)[가-힣]{2,4}(?:\s*[,，ㆍ·]\s*[가-힣]{2,4})*\s*의?\s*의견\s*:"
-    r"|대법(?:관|원\s*판사)\s*(?!전원)[가-힣]{2,4}(?:\s*[,，ㆍ·]\s*[가-힣]{2,4})*의\s*의견(?!\s*[이은을에과와으도가])")
+    r"|【\s*대법(?:원장|관|원\s*판사)[^】]{0,40}의견\s*】"
+    # review S8: 대법원장 among the names; names of 1-4 letters (opinion_role reads 2-4) joined by , ㆍ 과 와 및
+    rf"|{_DQ_JUDGES}의\s*(?:반대|별개|보충|소수)\s*의견"
+    rf"|{_DQ_JUDGES}\s*의?\s*의견\s*:"
+    rf"|{_DQ_JUDGES}의\s*의견(?!\s*[이은을에과와으도가])")
 
 
 def _dq_role(text: str, pos: int) -> str:
@@ -806,17 +813,16 @@ def declaration_quote(fields: dict, keys: Iterable[CaseKey], source_id: Any, anc
     text, s, e = c["text"], c["s"], c["e"]
     seg = text[s:e].strip()
     truncated = len(seg) > DECLARATION_QUOTE_MAX
-    lo, hi = s, e
     if truncated:   # keep the verb and as much before it as fits
         n = DECLARATION_QUOTE_MAX - 2
         hi = min(e, c["vend"] + 40)
         lo = max(s, hi - n)
         hi = min(e, lo + n)
         seg = ("…" if lo > s else "") + text[lo:hi].strip() + ("…" if hi < e else "")
-    # rule revision 4 (DESIGN (89)): a plain fact about the quoted text (a whole token of this case inside what is
-    # shown, any key of a joined number) next to the strict rule's verdict, which needs the fact
-    in_sentence = any(m.start() >= lo and m.end() <= hi and set(parse_case_numbers(m.group(0))) & keys
-                      for m in CASE_RE.finditer(text, s, e))
+    # rule revision 4 (DESIGN (89)): a plain fact about the sentence (a whole token of this case, any key of a joined
+    # number) next to the strict rule's verdict. Rule revision 5 (review S9): over the FULL sentence, so a truncated
+    # quote whose cut dropped the number still says the number is in its sentence (target_confirmed stays false)
+    in_sentence = any(set(parse_case_numbers(m.group(0))) & keys for m in CASE_RE.finditer(text, s, e))
     return {"text": seg, "truncated": truncated, "source_id": _id(source_id), "field": c["field"],
             "case_number_in_sentence": bool(in_sentence),
             "target_confirmed": bool(in_sentence and c["confirmed"] and not truncated)}
@@ -1300,20 +1306,21 @@ def dataset_note(status: str, ds: Optional[dict], known_ids: Optional[dict] = No
 def quote_sentence(quoted: Iterable[tuple], where: str) -> str:
     """#160 rule revision 4: one sentence about the quoted declaration sentences, "" when nothing is quoted. It speaks
     for the strongest quote (confirmed > number in the sentence > number absent; the first of a class), names that
-    decision and adds "등" when other decisions are quoted too, so it says what that quote's fields say. Every form
+    decision and adds "(인용한 판결 N건 중)" when other decisions are quoted too, so it says what that quote's fields say. Every form
     keeps 확인 필요 and none reads as a confirmation."""
     items = [(n, q) for n, q in quoted if n and q]
     if not items:
         return ""
     n, q = max(items, key=lambda it: (it[1].get("target_confirmed", False), it[1].get("case_number_in_sentence", False),
                                       -items.index(it)))
-    x = f"{n} 판결" + (" 등" if len({m for m, _ in items}) > 1 else "")
+    count = len({m for m, _ in items})
+    x = f"{n} 판결" + (f"(인용한 판결 {count}건 중)" if count > 1 else "")
     if q.get("target_confirmed"):
         return (f" 이번 조회에서 읽은 {x}에 이 사건번호를 변경·폐기 대상으로 적은 문장({where})이 있으나, "
                 "이 문장만으로 변경을 확정하지 않습니다(확인 필요).")
-    if q.get("case_number_in_sentence"):
-        return (f" 이번 조회에서 읽은 {x}에 변경·폐기 표현과 이 사건번호가 함께 있는 문장({where})이 있으나, "
-                "이 판례를 대상으로 한 선언인지는 확인하지 않았습니다(확인 필요).")
+    if q.get("case_number_in_sentence"):   # rule revision 5 (review S10): neutral wording
+        return (f" 이번 조회에서 읽은 {x}에 이 사건번호와 '변경·폐기' 낱말이 함께 나오는 문장({where})이 있습니다. "
+                "부정·조건·근거 인용일 수도 있어 이 판례를 변경한다는 뜻인지는 판단하지 않았습니다(확인 필요).")
     return f" 이번 조회에서 읽은 {x}의 변경·폐기 문장({where})에는 이 사건번호가 적혀 있지 않습니다(확인 필요)."
 
 

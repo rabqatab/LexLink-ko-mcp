@@ -35,11 +35,54 @@ def names(body, keys=K1):
     "대법원 2010. 1. 1. 선고 2010다1 판결은 이 판결의 견해에 배치되는 범위 내에서 이를 변경하기로 한다.",
     "따라서 종전의 대법원 2010다1 판결을 비롯한 같은 취지의 판결들은 모두 변경한다.",
     "그러므로 2009다5, 2010다1 판결 등은 본 판결로서 모두 폐기하는 바이다.",            # named in the list
-    "2010다1 판결은 변경함이 상당하다.",                                                # a soft lead's sentence
 ])
 def test_the_sentence_confirms_this_case(body):
     got = q(body)
-    assert got == {"text": body, "truncated": False, "source_id": "7", "field": "판례내용", "case_number_in_sentence": True, "target_confirmed": True}
+    assert got == {"text": body, "truncated": False, "source_id": "7", "field": "판례내용",
+                   "case_number_in_sentence": True, "target_confirmed": True}
+
+
+# ---- rule revision 5 (review M4, S8, S9) ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "2010다1 판결은 변경함이 상당하다.",
+    "2010다1 판결은 폐기되어야 한다.",
+    "상고이유의 요지는 다음과 같다. 2010다1 판결은 폐기되어야 한다.",       # reported content over two sentences
+    "원고의 주장은 이렇다. 2010다1 판결은 변경되어야 한다.",
+    "반대 견해의 논거는 이러하다. 2010다1 판결은 변경함이 상당하다.",
+    "그렇다면 2010다1 판결은 폐기되어야 한다.",
+])
+def test_m4_soft_final_forms_never_confirm(body):
+    got = q(body)
+    assert (got["case_number_in_sentence"], got["target_confirmed"]) == (True, False)
+    assert ps.quote_sentence([("2013므2250", got)], "w") == IN_SENTENCE("2013므2250 판결", "w")
+
+
+@pytest.mark.parametrize("intro", [
+    "대법원장 갑을병의 반대의견은 다음과 같다. ",
+    "대법원장 갑을의 별개의견 ",
+    "대법관 갑은 아래와 같이 의견을 개진한다. ",
+    "대법관 갑은 다음과 같이 그 의견을 밝힌다. ",
+    "대법관 갑의 의견은 다음과 같다. ",
+])
+def test_s8_minority_intros(intro):
+    got = q("상고를 기각한다. " + intro + "2010다1 판결은 이를 변경한다.")
+    assert got is None or got["target_confirmed"] is False
+    assert names("상고를 기각한다. 2010다1 판결은 이를 변경한다.") is True   # without the intro: confirmed
+
+
+def test_s9_a_truncated_quote_keeps_the_number_of_its_full_sentence():
+    body = "2010다1 판결 및 " + "그 밖의 여러 사정을 함께 고려한 " * 40 + "종전 판결들은 모두 이를 변경하기로 한다."
+    got = q(body)
+    assert got["truncated"] is True and "2010다1" not in got["text"]
+    assert (got["case_number_in_sentence"], got["target_confirmed"]) == (True, False)
+    st = ps.quote_sentence([("2013므2250", got)], "w")
+    assert st == IN_SENTENCE("2013므2250 판결", "w") and "적혀 있지 않습니다" not in st
+    # a truncated quote whose full sentence lacks the number says so
+    other = "2009다5 판결 및 " + "그 밖의 여러 사정을 함께 고려한 " * 40 + "종전 판결들은 모두 이를 변경하기로 한다."
+    got = q(other)
+    assert got["truncated"] is True and (got["case_number_in_sentence"], got["target_confirmed"]) == (False, False)
+    assert ps.quote_sentence([("2013므2250", got)], "w") == NOT_IN("2013므2250 판결", "w")
 
 
 @pytest.mark.parametrize("body", [
@@ -204,9 +247,9 @@ def CONFIRMED(x, where="leads[].declaration_quote"):
             "이 문장만으로 변경을 확정하지 않습니다(확인 필요).")
 
 
-def IN_SENTENCE(x, where="leads[].declaration_quote"):
-    return (f" 이번 조회에서 읽은 {x}에 변경·폐기 표현과 이 사건번호가 함께 있는 문장({where})이 있으나, "
-            "이 판례를 대상으로 한 선언인지는 확인하지 않았습니다(확인 필요).")
+def IN_SENTENCE(x, where="leads[].declaration_quote"):   # rule revision 5 (S10): neutral wording
+    return (f" 이번 조회에서 읽은 {x}에 이 사건번호와 '변경·폐기' 낱말이 함께 나오는 문장({where})이 있습니다. "
+            "부정·조건·근거 인용일 수도 있어 이 판례를 변경한다는 뜻인지는 판단하지 않았습니다(확인 필요).")
 
 
 def NOT_IN(x, where="leads[].declaration_quote"):
@@ -221,14 +264,26 @@ def _with_sentence(before, sentence):
     return head + sentence + " 변경 여부는 확인 필요입니다." + rest
 
 
-def test_confirmed_adds_the_confirmed_sentence_and_keeps_check_needed():
+def test_a_soft_lead_is_in_sentence_but_never_confirmed():
+    # rule revision 5 (M4): "…함이 상당하다" / "…되어야 한다" never confirm
     out, bodies = _scan(SOFT_62)
     assert out["leads"][0]["wording"] == "soft_change_wording"
     before = _statement(out)
     ps.attach_lead_quotes(out["leads"], bodies, {tdf.key_62()})
     dq = out["leads"][0]["declaration_quote"]
     assert dq == {"text": SOFT_62, "truncated": False, "source_id": "2", "field": "판례내용",
-                  "case_number_in_sentence": True, "target_confirmed": True}
+                  "case_number_in_sentence": True, "target_confirmed": False}
+    assert _statement(out) == _with_sentence(before, IN_SENTENCE("75다634 판결"))
+
+
+def test_confirmed_adds_the_confirmed_sentence_and_keeps_check_needed():
+    # a confirming sentence is read as evidence by the status rules, so a lead carrying one is built by hand here
+    out, _ = _scan(SOFT_62)
+    before = _statement(out)
+    confirming = "1963.4.25. 선고 62다836 판결은 이를 변경한다."
+    ps.attach_lead_quotes(out["leads"], {"2": {"사건번호": "75다634", "판례내용": confirming}}, {tdf.key_62()})
+    dq = out["leads"][0]["declaration_quote"]
+    assert (dq["case_number_in_sentence"], dq["target_confirmed"]) == (True, True)
     after = _statement(out)
     assert after == _with_sentence(before, CONFIRMED("75다634 판결"))
     assert out["overruling_status"] == ps.POSSIBLE and "확정하지 않습니다(확인 필요)" in after and "변경되었습니다" not in after
@@ -260,10 +315,10 @@ def test_the_sentence_speaks_for_the_strongest_quote_and_says_deung():
     ins = {"case_number_in_sentence": True, "target_confirmed": False}
     out = {"case_number_in_sentence": False, "target_confirmed": False}
     w = "x"
-    assert ps.quote_sentence([("A", out), ("B", ins)], w) == IN_SENTENCE("B 판결 등", w)
-    assert ps.quote_sentence([("A", ins), ("B", conf), ("C", out)], w) == CONFIRMED("B 판결 등", w)
-    assert ps.quote_sentence([("A", out), ("B", out)], w) == NOT_IN("A 판결 등", w)
-    assert ps.quote_sentence([("A", out), ("A", ins)], w) == IN_SENTENCE("A 판결", w)   # one decision: no 등
+    assert ps.quote_sentence([("A", out), ("B", ins)], w) == IN_SENTENCE("B 판결(인용한 판결 2건 중)", w)
+    assert ps.quote_sentence([("A", ins), ("B", conf), ("C", out)], w) == CONFIRMED("B 판결(인용한 판결 3건 중)", w)
+    assert ps.quote_sentence([("A", out), ("B", out)], w) == NOT_IN("A 판결(인용한 판결 2건 중)", w)
+    assert ps.quote_sentence([("A", out), ("A", ins)], w) == IN_SENTENCE("A 판결", w)   # one decision: no count
     assert ps.quote_sentence([("A", None)], w) == "" and ps.quote_sentence([], w) == ""
 
 
@@ -274,7 +329,7 @@ def test_a_body_of_another_case_under_the_id_gets_no_quote():
     assert "declaration_quote" not in out["leads"][0]
     out, bodies = _scan(SOFT_62, case_no="75다634, 75다635")   # a joined number sharing the key is the same decision
     ps.attach_lead_quotes(out["leads"], bodies, {tdf.key_62()})
-    assert out["leads"][0]["declaration_quote"]["target_confirmed"] is True
+    assert out["leads"][0]["declaration_quote"]["case_number_in_sentence"] is True
 
 
 def test_only_the_first_three_leads_get_a_quote():
@@ -382,12 +437,12 @@ def test_possible_lead_carries_the_quote_end_to_end(monkeypatch):
     lead = out["leads"][0]
     assert lead["wording"] == "soft_change_wording"
     assert lead["declaration_quote"] == {"text": body, "truncated": False, "source_id": "187486", "field": "판례내용",
-                                         "case_number_in_sentence": True, "target_confirmed": True}
-    assert CONFIRMED("2013므2250 판결") + " 변경 여부는 확인 필요입니다." in out["statement"]
+                                         "case_number_in_sentence": True, "target_confirmed": False}
+    assert IN_SENTENCE("2013므2250 판결") + " 변경 여부는 확인 필요입니다." in out["statement"]
     assert "declaration_quote" not in out["next_step"][0]   # a lead's quote sits on the lead only
     get_cache().invalidate()
     chk = svc(id="1", check_overruled=True)["overruled_check"]   # prec_service(check_overruled) copies the leads
-    assert chk["leads"][0]["declaration_quote"]["target_confirmed"] is True
+    assert chk["leads"][0]["declaration_quote"]["case_number_in_sentence"] is True
 
 
 def test_dataset_edge_next_step_carries_the_quote_of_a_decision_read_in_this_call(monkeypatch, tmp_path):
