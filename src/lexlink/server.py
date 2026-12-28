@@ -2457,7 +2457,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Returns:
             overruling_status: "overruled_found" (evidence: source decision + exact quote),
             "possible_overruling_needs_review" (leads only), "case_not_found" (not in the 판례
-            index, e.g. a joined case's 2nd number; target.lookup_complete=false: list read in part),
+            index, e.g. a joined case's 2nd number: nothing can be said; target.lookup_complete=false: list
+            read in part),
             "incomplete_search" (citing list truncated, or a candidate not read) or
             "no_overruling_found_in_searched_set" (0 변경 marks in any 전원합의체 read;
             scope: searched_scope, caveats). Also target, searched_scope, upstream_calls.
