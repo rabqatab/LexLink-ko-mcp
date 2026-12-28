@@ -402,3 +402,102 @@ def test_not_supportive_guard_alone_blocks_a_lead(monkeypatch):
         f = {k: v.replace("참조", "") if isinstance(v, str) else v for k, v in fields.items()}
         return real(f, key)
     assert no_guard({"판례내용": body}, ps.parse_target("62다836")[0])["unparsed_change"]
+
+
+# ---- #157: the next call that settles a lead -------------------------------------------------------------------
+
+CHECK = "이 판례를 변경·폐기 대상으로 적었는지 확인하세요."
+GENERIC = "그 일반 변경 선언이 이 판례에 미치는지(이 판례와 같은 견해인지) 확인하세요."
+SOFT = "그 문장(변경함이 상당하다 등)이 다수의견에서 이 판례를 변경하는 선언인지 확인하세요."
+PAGED = " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요."
+BODY = 'sections="full", max_chars=20000'
+SCOPE1 = {"scanned": [{}], "later_en_banc_candidates": 1, "search_rows_total": 1, "not_scanned_en_banc": [],
+          "unscannable": [], "unreadable": [], "search_list_truncated": False}
+
+
+def _unparsed(no, pid):
+    return {"source": {"case_number": no, "id": pid}, "wording": "unparsed_change_declaration",
+            "cited_as": {"verb_text": "폐기하는 바이다"}}
+
+
+def test_unparsed_lead_names_prec_service_by_the_source_id():
+    out, text = scan({"판례내용": SHAPE_62})
+    assert out["overruling_status"] == ps.POSSIBLE
+    # the declaration is in 판례내용, which sections="summary" leaves out: one body page
+    assert text.endswith(" 변경 여부는 확인 필요입니다."
+                         f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}')
+    assert ps.public_steps(ps.lead_next_steps(out["leads"])) == [
+        {"tool": "prec_service", "args": {"id": "2", "sections": "full", "max_chars": 20000}, "case_number": "75다634"}]
+
+
+def test_lead_in_a_summary_field_opens_the_summary():
+    ld = {**_unparsed("75다634", "2"), "cited_as": {"field": "판결요지", "verb_text": "폐기하는 바이다"}}
+    text = ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [ld])
+    assert text.endswith(f' 확정하려면 prec_service(id="2", sections="summary")로 75다634 판결을 열어 {CHECK}')
+    # the same decision twice, once in the body: the body wins
+    body_ld = {**ld, "cited_as": {"field": "판례내용"}}
+    assert ps.public_steps(ps.lead_next_steps([ld, body_ld]))[0]["args"] == {"id": "2", "sections": "full",
+                                                                              "max_chars": 20000}
+
+
+def test_unparsed_lead_without_an_id_falls_back_to_the_case_number():
+    text = ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [_unparsed("75다634", "")])
+    assert text.endswith(' 확정하려면 prec_search(nb="75다634")로 판례일련번호를 찾아 '
+                         f"prec_service(id=<판례일련번호>, {BODY})로 75다634 판결을 열어 {CHECK}{PAGED}"
+                         " nb로 찾지 못하면(결합사건의 뒤 번호일 수 있음) 그 결합사건의 첫 번호로 검색하세요.")
+    assert ps.public_steps(ps.lead_next_steps([_unparsed("75다634", None)])) == [
+        {"tool": "prec_search", "args": {"nb": "75다634"}, "case_number": "75다634",
+         "then": {"tool": "prec_service", "args": {"sections": "full", "max_chars": 20000}}}]
+
+
+def test_lead_calls_are_capped_at_three_and_deduped():
+    leads = [_unparsed(f"{80 + i}다{i + 1}", str(10 + i)) for i in range(5)] + [_unparsed("80다1", "10")]
+    scope = {**SCOPE1, "scanned": [{}] * 5, "later_en_banc_candidates": 5, "search_rows_total": 5}
+    text = ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads)
+    assert (f' 확정하려면 다음 판결을 열어 {CHECK[:-1]}: 80다1(prec_service(id="10", {BODY})), '
+            f'81다2(prec_service(id="11", {BODY})), 82다3(prec_service(id="12", {BODY})).{PAGED} '
+            "여기 적지 않은 확인 2건도 leads에서 같은 방법으로 확인하세요.") in text
+    assert 'id="13"' not in text and "확인 필요" in text
+    assert len(ps.lead_next_steps(leads)) == 5   # one entry per distinct decision
+    assert [s["args"]["id"] for s in ps.public_steps(ps.lead_next_steps(leads))] == ["10", "11", "12"]
+
+
+def test_generic_and_soft_leads_ask_whether_the_declaration_reaches_this_case():
+    old = ("62다836: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했지만, 이를 인용하면서 일반적인 '변경한다' 문장을 둔 "
+           "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다.")
+    soft = {"source": {"case_number": "75다634"}, "wording": "soft_change_wording"}
+    assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft]) == old   # no id: as before #157
+    soft_id = {**soft, "source": {"case_number": "75다634", "id": "2"}}
+    # S1': a soft lead names this case with soft wording ("…변경함이 상당하다"): is it the majority's declaration?
+    assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft_id]) == (
+        old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {SOFT}{PAGED}')
+    assert GENERIC not in ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [soft_id])
+    # S1: a generic declaration names no case, so the check is whether it reaches this precedent
+    gen_id = {"source": {"case_number": "75다634", "id": "2"}, "wording": None,
+              "cited_as": {"field": "판례내용"}, "generic_change": {"field": "판례내용", "quote": "x"}}
+    assert ps.statement(ps.POSSIBLE, "62다836", SCOPE1, 0, [], [gen_id]) == (
+        old + f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {GENERIC}{PAGED}')
+    # mixed: the unparsed declaration first with its own check, then the generic lead with its own
+    generic = {"source": {"case_number": "80다1", "id": "3"}, "wording": None, "generic_change": {"quote": "x"}}
+    leads = [generic, _unparsed("75다634", "2")]
+    steps = ps.lead_next_steps(leads)
+    assert [s["case_number"] for s in steps] == ["75다634", "80다1"]
+    scope = {**SCOPE1, "scanned": [{}, {}], "later_en_banc_candidates": 2, "search_rows_total": 2}
+    assert ps.statement(ps.POSSIBLE, "62다836", scope, 0, [], leads).endswith(
+        f' 확정하려면 prec_service(id="2", {BODY})로 75다634 판결을 열어 {CHECK} '
+        f'또 prec_service(id="3", {BODY})로 80다1 판결을 열어 {GENERIC}{PAGED}')
+
+
+def test_overruled_found_and_clean_statements_are_unchanged():
+    marked = {"참조판례": f"대법원 {CITE}(변경)", "판례내용": SHAPE_62}
+    out, text = scan(None, rows=(_EB, _EB2), bodies={"2": {"판례내용": SHAPE_62}, "3": marked})
+    assert out["overruling_status"] == ps.OVERRULED_FOUND and out["leads"]   # a lead next to evidence: no call named
+    assert text == ("62다836: 이후 전원합의체 판결 1건이 이 판례를 변경한다고 표시한 근거가 있습니다(evidence 참조). "
+                    "인용된 원문을 확인하세요.")
+    clean_body = {"판례내용": f"대법원 {CITE}은 폐기물 처리업 허가에 관한 것이다."}
+    out, text = scan(clean_body)
+    assert out["overruling_status"] == ps.NONE_FOUND
+    assert text == ("62다836: 이 사건번호를 본문에 적은 이후 대법원 전원합의체 판결 1건(후보 1건 전부)을 읽었고, "
+                    "이 판례를 지목한 변경 표시((변경)/(폐기) 또는 같은 문장의 변경한다)는 0건입니다. "
+                    "그중 1건은 이 판례를 변경 표시 없이 인용합니다(cited_without_change_marker). " + ps.NONE_FOUND_SCOPE)
+    assert "확정하려면" not in text
