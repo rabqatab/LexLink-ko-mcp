@@ -13,7 +13,7 @@ pytestmark = pytest.mark.unit
 
 # tools/list JSON size guard against accidental growth (68 tools, 205,672 bytes today = ~3,025 B/tool).
 # If a change legitimately needs more, raise the constant below with a one-line justification.
-BYTES_PER_TOOL_CEILING = 3_300
+BYTES_PER_TOOL_CEILING = 3_310  # #153: +2 short lines (prec_search exact nb rows, prec_status lookup_complete)
 BYTES_PER_SINGLE_TOOL_CAP = 10_000  # largest tool today: 8,333 bytes
 FIRST_SENTENCE_MAX = 200
 

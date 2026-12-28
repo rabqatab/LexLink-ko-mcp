@@ -272,34 +272,50 @@ def _int_or_none(v) -> Optional[int]:
 
 
 def mark_nb_exact_rows(response: dict, nb: Optional[str], page: int, display: int):
-    """#153: the upstream ``nb`` search is a prefix match (nb=85누5 listed 62 rows with 85누5 last), so every
-    ranked row gets ``exact_case_number_match`` and ``upstream_rank`` (its position in the upstream list: the
-    upstream row number, else (page-1)*display + position). Exact rows move to the front, the others keep their
-    order. Returns ``(predicate, warning)``: the predicate for :func:`guards.check_nb_exactness` (None when
-    nothing was marked) and, when this page has no exact row and the list goes on, an ``nb_exact_not_on_page``
-    warning that says how to read the rest (else None). ``raw_content`` is not touched."""
+    """#153: the upstream ``nb`` search is a prefix match (nb=85누5 listed 62 rows with 85누5 last). Exact rows get
+    ``exact_case_number_match: true`` (absent on the other rows) and move to the front; the others keep their order.
+    ``rank`` (the upstream row number) stays on every row; ``upstream_rank`` is added only to a row without it.
+    Response fields: ``exact_case_number_rows`` (the upstream positions of the exact rows on this page, [] when
+    none) and ``exact_case_number_moved: true`` when a row was moved (the page is then not in upstream order; the size
+    limit reads this flag). Matching is by case number (:func:`nb_exact_predicate`), so the 국세 form and a lower
+    court's row with the same number count as exact. Returns ``(predicate, warning)``: the predicate for
+    :func:`guards.check_nb_exactness` (None when nothing was marked) and, when this page has no exact row and the
+    list goes on, an ``nb_exact_not_on_page`` warning (else None). ``raw_content`` is not touched."""
     ranked, rows = _prec_rows(response)
     if not nb or ranked is None or response.get("status") != "ok":
         return None, None
     is_exact = nb_exact_predicate(nb)
-    start = (max(1, page) - 1) * max(1, display)
+    page, display = max(1, page), max(1, display)
+    start = (page - 1) * display
+    positions, hits, others = [], [], []
     for i, row in enumerate(rows):
-        if isinstance(row, dict):
-            rank = _int_or_none(row.get("rank", row.get("id")))
-            row["exact_case_number_match"] = bool(is_exact(row))
-            row["upstream_rank"] = rank if rank is not None else start + i + 1
-    hits = [r for r in rows if isinstance(r, dict) and r.get("exact_case_number_match")]
-    if hits and len(hits) < len(rows):
-        _store_rows(ranked, hits + [r for r in rows if not (isinstance(r, dict) and r.get("exact_case_number_match"))],
-                    isinstance(ranked["prec"], dict))
+        if not isinstance(row, dict):
+            others.append(row)
+            continue
+        rank = _int_or_none(row.get("rank", row.get("id")))
+        if rank is None:
+            rank = row["upstream_rank"] = start + i + 1
+        if is_exact(row):
+            row["exact_case_number_match"] = True
+            positions.append(rank)
+            hits.append(row)
+        else:
+            others.append(row)
+    response["exact_case_number_rows"] = positions
+    if hits and others and rows[:len(hits)] != hits:
+        _store_rows(ranked, hits + others, isinstance(ranked["prec"], dict))
+        response["exact_case_number_moved"] = True
     total = _int_or_none(ranked.get("totalCnt"))
     warning = None
     if not hits and rows and total is not None and start + len(rows) < total:
+        where = (f"page={page + 1}로 다음 쪽을 보거나 display=100으로 늘려 다시 조회하세요" if display < 100
+                 else f"page={page + 1}로 다음 쪽을 보세요")
+        if page > 1:
+            where = f"앞 쪽(page 1~{page - 1})에 있었을 수도 있습니다. " + where
         warning = (
             f"nb_exact_not_on_page: 사건번호 검색(nb)은 앞부분 일치라 nb={nb}로 {total}건이 나왔고, 이 쪽"
-            f"({start + 1}~{start + len(rows)}번째)에는 정확히 일치하는 행이 없습니다. 이것만으로 이 사건이 목록에 없다고 볼 수는 없습니다: "
-            f"page={max(1, page) + 1}로 다음 쪽을 보거나 display=100으로 늘려 다시 조회하세요"
-            f"(sort=\"dasc\"(선고일 오름차순)이면 짧은 번호가 앞쪽에 오는 경우가 많습니다)")
+            f"({start + 1}~{start + len(rows)}번째)에는 사건번호가 정확히 일치하는 행이 없습니다. 이것만으로 이 사건이 목록에 "
+            f"없다고 볼 수는 없습니다: {where}(sort=\"dasc\"(선고일 오름차순)이면 짧은 번호가 앞쪽에 오는 경우가 많습니다)")
     return is_exact, warning
 
 

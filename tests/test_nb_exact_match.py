@@ -146,9 +146,81 @@ def test_budget_exhausted_states_the_scope_and_keeps_case_not_found(tool):
     st = out["statement"]
     assert "목록 350건 중 220건을 확인했지만 정확히 일치하는 사건번호가 없습니다(일부만 확인)" in st
     assert "찾지 못했습니다(색인에 없는 판결" not in st          # no claim that the case does not exist
-    assert "확인 필요" in st and 'prec_search(nb="85누5", display=100' in st
+    assert "확인 필요" in st and 'prec_search(nb="85누5", display=100, sort="dasc", page=3)' in st
+    assert "결합사건의 뒤 번호이면 첫 번호로 다시 조회" in st
     assert "일부만 확인" in out["caveats"][0]
+    assert out["target"]["lookup_complete"] is False
+    assert out["next_step"] == [{"tool": "prec_search", "args": {"nb": "85누5", "display": 100, "sort": "dasc", "page": 3},
+                                 "case_number": "85누5",
+                                 "then": {"tool": "prec_status", "args": {"id": "<판례일련번호>"}}}]
     assert out["upstream_calls"] == 6          # 4 lookup + citing list for both year forms (0 rows each)
+
+
+def test_found_or_complete_lookups_have_no_lookup_complete_flag(tool):
+    PagingClient.nb_lists = {"85누5": LIST_855}
+    out = tool("prec_status", case_number="85누5")
+    assert "lookup_complete" not in out["target"] and "next_step" not in out
+
+
+class ShortPages(PagingClient):
+    """totalCnt says 350, but the wide pages come back short (30 rows) or empty."""
+    wide_rows = 30
+
+    def get(self, endpoint, params, response_type="JSON"):
+        out = super().get(endpoint, params, response_type)
+        if params.get("nb") and params.get("sort") == "dasc":
+            body = json.loads(out["raw_content"])
+            body["PrecSearch"]["prec"] = body["PrecSearch"]["prec"][:ShortPages.wide_rows]
+            out = {**out, "raw_content": json.dumps(body, ensure_ascii=False)}
+        return out
+
+
+@pytest.mark.parametrize("wide_rows,checked,empty", [(30, 80, None), (0, 20, 1)])
+def test_short_or_empty_wide_page_is_not_a_complete_list(tool, monkeypatch, wide_rows, checked, empty):
+    """A short page (30 of 100) or an empty page while totalCnt says 350 is not the end of the list: the statement
+    keeps the partial wording and rows_checked counts the distinct rows actually read."""
+    monkeypatch.setattr(server_mod, "LawAPIClient", ShortPages)
+    monkeypatch.setattr(ShortPages, "wide_rows", wide_rows)
+    PagingClient.nb_lists = {"85누5": prefix_rows("85누5", 350)}
+    out = tool("prec_status", case_number="85누5")
+    f = out["searched_scope"]["target_lookup"]["forms"][0]
+    assert f["complete"] is False and f["rows_checked"] == checked and f.get("empty_page") == empty
+    assert "찾지 못했습니다(색인에 없는 판결" not in out["statement"]
+    assert f"목록 350건 중 {checked}건을 확인했지만" in out["statement"]
+    if empty:
+        assert "비어 돌아왔습니다" in out["statement"]
+        assert len(nb_calls()) == 3          # the empty page ends this form's paging; the 4-digit form still runs
+
+
+def test_rows_without_an_id_are_counted_once_across_pages(tool):
+    rows = [{k: v for k, v in r.items() if k != "판례일련번호"} for r in prefix_rows("85누5", 60)]
+    PagingClient.nb_lists = {"85누5": rows}
+    out = tool("prec_status", case_number="85누5")
+    f = out["searched_scope"]["target_lookup"]["forms"][0]
+    assert f["rows_checked"] == 60 and f["complete"] is True
+    assert out["statement"].startswith("85누5: 법제처 판례 목록에서 이 사건번호를 찾지 못했습니다")
+
+
+def test_upstream_error_on_a_wide_page_is_an_error_not_case_not_found(tool, monkeypatch):
+    class Failing(PagingClient):
+        def get(self, endpoint, params, response_type="JSON"):
+            if params.get("sort") == "dasc":
+                PagingClient.calls.append((endpoint, dict(params)))
+                return {"status": "error", "error_code": "UPSTREAM_ERROR", "message": "502", "request_id": "f"}
+            return super().get(endpoint, params, response_type)
+    monkeypatch.setattr(server_mod, "LawAPIClient", Failing)
+    PagingClient.nb_lists = {"85누5": LIST_855}
+    out = tool("prec_status", case_number="85누5")
+    assert out["status"] == "error" and out["error_code"] == "UPSTREAM_ERROR"
+    assert "변경 없음" in out["message"]
+
+
+def test_wider_page_prefers_the_supreme_court_and_lists_the_courts(tool):
+    lower = row("85누5", "1985.01.10", "777", court="서울고등법원")
+    PagingClient.nb_lists = {"85누5": prefix_rows("85누5", 61) + [R_855, lower]}
+    out = tool("prec_status", case_number="85누5")
+    assert out["target"]["id"] == "5" and out["target"]["court"] == "대법원"
+    assert out["searched_scope"]["target_lookup"]["multiple_courts"] == ["대법원", "서울고등법원"]
 
 
 def test_extra_calls_are_shared_by_the_year_forms(tool):
@@ -202,7 +274,8 @@ def test_prec_search_single_exact_row_is_kept_as_before_with_flags(tool):
     out = tool("prec_search", nb="83누38")
     rows = ranked_rows(out)
     assert [r["사건번호"] for r in rows] == ["83누38"] and out["ranked_data"]["totalCnt"] == "1"
-    assert rows[0]["exact_case_number_match"] is True and rows[0]["upstream_rank"] == 8
+    assert rows[0]["exact_case_number_match"] is True and rows[0]["rank"] == "8" and "upstream_rank" not in rows[0]
+    assert out["exact_case_number_rows"] == [8] and "exact_case_number_moved" not in out
     assert any(w.startswith("nb_prefix_match") for w in out["warnings"])
     assert not any(w.startswith("nb_exact_not_on_page") for w in out["warnings"])
 
@@ -211,36 +284,51 @@ def test_prec_search_all_exact_rows_unchanged(tool):
     PagingClient.nb_lists = {"2000다72572": [row("2000다72572", "2001.02.09", "72572")]}
     out = tool("prec_search", nb="2000다72572")
     (r,) = ranked_rows(out)
-    assert r["사건번호"] == "2000다72572" and r["exact_case_number_match"] is True and r["upstream_rank"] == 1
-    assert "warnings" not in out
-    assert r["rank"] == "1"                     # the upstream row number is kept
+    assert r["사건번호"] == "2000다72572" and r["exact_case_number_match"] is True and r["rank"] == "1"
+    assert set(r) - set(row("x", "y", "z")) == {"rank", "exact_case_number_match"}   # one row field added
+    assert "warnings" not in out and out["exact_case_number_rows"] == [1]
 
 
-def test_prec_search_moves_several_exact_rows_first_and_keeps_upstream_rank(tool):
+def test_prec_search_moves_several_exact_rows_first(tool):
     dup = {**R_855, "판례일련번호": "9005", "데이터출처명": "국세법령정보시스템", "사건번호": "대법원-85-누-5"}
     PagingClient.nb_lists = {"85누5": prefix_rows("85누5", 5) + [R_855] + prefix_rows("85누5", 3, 2000) + [dup]}
     out = tool("prec_search", nb="85누5")
     rows = ranked_rows(out)
-    flags = [r["exact_case_number_match"] for r in rows]
-    assert flags[:2] == [True, True] and set(flags[2:]) == {False}   # 85누5 and the 국세 copy 대법원-85-누-5
-    assert [r["upstream_rank"] for r in rows[:2]] == [6, 10]
-    rest = [r["upstream_rank"] for r in rows[2:]]
+    assert [r.get("exact_case_number_match") for r in rows[:3]] == [True, True, None]   # absent = not exact
+    assert [r["rank"] for r in rows[:2]] == ["6", "10"] and out["exact_case_number_rows"] == [6, 10]
+    rest = [int(r["rank"]) for r in rows[2:]]
     assert rest == sorted(rest)                              # the others keep the upstream order
+    assert out["exact_case_number_moved"] is True
     assert any(w.startswith("nb_prefix_match") for w in out["warnings"])
 
 
-def test_prec_search_warns_when_no_exact_row_on_this_page_and_more_remain(tool):
+def test_prec_search_exact_row_already_first_is_not_moved(tool):
+    dup = {**R_855, "판례일련번호": "9005", "사건번호": "대법원-85-누-5", "데이터출처명": "국세법령정보시스템"}
+    PagingClient.nb_lists = {"85누5": [R_855, dup] + prefix_rows("85누5", 5)}
+    out = tool("prec_search", nb="85누5")
+    assert out["exact_case_number_rows"] == [1, 2] and "exact_case_number_moved" not in out
+
+
+def test_prec_search_warns_once_when_no_exact_row_on_this_page_and_more_remain(tool):
     PagingClient.nb_lists = {"85누5": LIST_855}
     out = tool("prec_search", nb="85누5")
     rows = ranked_rows(out)
-    assert len(rows) == 20 and not any(r["exact_case_number_match"] for r in rows)
-    assert [r["upstream_rank"] for r in rows] == list(range(1, 21))
-    (w,) = [w for w in out["warnings"] if w.startswith("nb_exact_not_on_page")]
-    assert "62건" in w and "1~20번째" in w and "page=2" in w and "display=100" in w
-    # the next page: ranks continue, the exact row is on page 4 (rows 61-62 with display 20)
+    assert len(rows) == 20 and not any("exact_case_number_match" in r for r in rows)
+    assert not any("upstream_rank" in r for r in rows) and out["exact_case_number_rows"] == []
+    (w,) = out["warnings"]                     # merged: no second nb_prefix_match "없습니다" warning
+    assert w.startswith("nb_exact_not_on_page")
+    assert "62건" in w and "1~20번째" in w and "page=2" in w and "display=100" in w and "앞 쪽" not in w
+    # page 4 (rows 61-62 with display 20) holds the exact row
     out4 = tool("prec_search", nb="85누5", page=4)
-    r4 = ranked_rows(out4)
-    assert r4[0]["사건번호"] == "85누5" and r4[0]["upstream_rank"] == 62
+    assert ranked_rows(out4)[0]["사건번호"] == "85누5" and out4["exact_case_number_rows"] == [62]
+
+
+def test_prec_search_page_warning_wording_for_display_100_and_later_pages(tool):
+    PagingClient.nb_lists = {"92누1": prefix_rows("92누1", 374)}
+    (w,) = tool("prec_search", nb="92누1", display=100)["warnings"]
+    assert "display=100으로" not in w and "page=2" in w
+    (w2,) = tool("prec_search", nb="92누1", display=100, page=2)["warnings"]
+    assert "앞 쪽(page 1~1)" in w2 and "page=3" in w2 and "101~200번째" in w2
 
 
 def test_prec_search_no_page_warning_when_the_list_ends(tool):
@@ -259,28 +347,102 @@ def test_prec_search_query_routed_to_nb_gets_the_flags(tool):
 def test_prec_search_without_nb_has_no_flags(tool):
     PagingClient.query_lists = {"재산분할": [row("2013므2250", "2014.07.16", "1")]}
     out = tool("prec_search", query="재산분할")
-    assert "exact_case_number_match" not in ranked_rows(out)[0]
+    assert "exact_case_number_match" not in ranked_rows(out)[0] and "exact_case_number_rows" not in out
 
 
-def test_prec_search_display_100_stays_within_the_hard_size_limit(tool):
-    PagingClient.nb_lists = {"92누1": [{**r, "사건명": "양도소득세부과처분취소" * 8} for r in prefix_rows("92누1", 374)]}
-    out = tool("prec_search", nb="92누1", display=100)
-    assert text_len(out) <= 45000
-    assert any(w.startswith("nb_exact_not_on_page") for w in out["warnings"])
+def real_row(no, i):
+    """A prec_search row shaped like the live ones (2026-12-29: 99 rows of nb=92누1 were 41,688 chars on main)."""
+    return {"사건명": "양도소득세등부과처분취소" + "ㆍ부가가치세" * (i % 3), "사건번호": no, "선고일자": "1992.12.08",
+            "법원명": "대법원", "법원종류코드": "400201", "사건종류명": "세무", "사건종류코드": "400108",
+            "판결유형": "판결", "선고": "선고", "데이터출처명": "대법원",
+            "판례상세링크": f"/DRF/lawService.do?OC=test&target=prec&ID={100000 + i}&type=HTML&mobileYn=",
+            "판례일련번호": str(100000 + i)}
+
+
+def test_prec_search_page_that_fit_on_main_still_fits(tool):
+    """Must-fix 1 of the #153 review: per-row fields cut a 99-row page that fit on main. A page near the hard limit
+    with no exact row gets no row field at all, so every row stays."""
+    rows = [real_row(f"92누1{i:04d}", i) for i in range(99)]
+    PagingClient.nb_lists = {"92누1": rows + [real_row(f"92누1{i:04d}", i) for i in range(99, 374)]}
+    out = tool("prec_search", nb="92누1", display=99)
+    assert len(ranked_rows(out)) == 99 and "rows_omitted" not in out
+    assert 40000 <= text_len(out) <= 45000      # near the limit, as the live page was
 
 
 def test_prec_search_reordered_page_cut_by_size_has_no_next(tool):
     """Exact rows moved forward: the rows are no longer in upstream order, so a size cut must not offer `next`
     (following it would skip rows); refetch names the pages instead."""
-    big = [{**r, "사건명": "양도소득세부과처분취소" * 20} for r in prefix_rows("85누5", 150)]
+    big = [{**r, "사건명": "양도소득세부과처분취소" * 26} for r in prefix_rows("85누5", 150)]
     dups = [{**R_855, "판례일련번호": "9005", "사건번호": "대법원-85-누-5", "데이터출처명": "국세법령정보시스템"}]
     PagingClient.nb_lists = {"85누5": big[:79] + [R_855] + big[79:89] + dups + big[89:]}
     out = tool("prec_search", nb="85누5", display=100)
     rows = ranked_rows(out)
-    assert [r["upstream_rank"] for r in rows[:2]] == [80, 91] and rows[0]["exact_case_number_match"] is True
+    assert [r["rank"] for r in rows[:2]] == ["80", "91"] and rows[0]["exact_case_number_match"] is True
     assert text_len(out) <= 45000 and out.get("rows_omitted")
     assert out.get("next") is None and out["refetch"]["rows_from"] == 1
     assert any("사건번호가 정확히 일치하는 행을 앞으로 옮겨" in w for w in out["warnings"])
+
+
+def test_grouped_rows_without_an_exact_row_keep_next(tool):
+    """Must-fix 2: grouping duplicates also breaks the rank order; with no exact row nothing was moved, so the size
+    cut keeps `next` and says nothing about moved rows."""
+    big = [{**r, "사건명": "양도소득세부과처분취소" * 26} for r in prefix_rows("85누5", 150)]
+    # rows 2 and 4 are one judgment (same 사건번호/date/court); the 국세 copy comes first, the kept row is the later one
+    copy = {**big[1], "판례일련번호": "8888", "데이터출처명": "국세법령정보시스템"}
+    PagingClient.nb_lists = {"85누5": [big[0], copy, big[2], big[1]] + big[3:]}
+    out = tool("prec_search", nb="85누5", display=100)
+    ranks = [int(r["rank"]) for r in ranked_rows(out)]
+    assert ranks != sorted(ranks)                     # the grouping did break the order
+    assert out["exact_case_number_rows"] == [] and "exact_case_number_moved" not in out
+    assert out.get("rows_omitted") and out.get("next") is not None
+    assert not any("앞으로 옮겨" in w for w in out["warnings"])
+
+
+# ---- citation_verdicts (same lookup) -------------------------------------------------------------
+
+def cite(tool, case_number):
+    out = tool("citation_verdicts", citations=[{"case_number": case_number}], check_overruling=False)
+    return out["citations"][0]
+
+
+def test_citation_finds_a_case_past_the_first_page(tool):
+    PagingClient.nb_lists = {"85누5": LIST_855}
+    c = cite(tool, "대법원 1985. 3. 12. 선고 85누5 판결")
+    assert c["verdict"] != "not_found" and c["hit"]["precedent_id"] == "5"
+    assert [(p["display"], p.get("page"), p.get("sort")) for p in nb_calls()] == [(20, None, None), (100, 1, "dasc")]
+
+
+def test_citation_first_page_request_is_unchanged(tool):
+    PagingClient.nb_lists = {"83누38": LIST_8338}
+    c = cite(tool, "83누38")
+    assert c["hit"]["precedent_id"] == "38"
+    assert [(p["nb"], p["display"], p.get("page"), p.get("sort")) for p in nb_calls()] == [("83누38", 20, None, None)]
+
+
+def test_citation_partial_lookup_is_not_a_definitive_not_found(tool):
+    PagingClient.nb_lists = {"85누5": prefix_rows("85누5", 350)}
+    c = cite(tool, "85누5")
+    assert c["verdict"] == "unverifiable" and c["reasons"] == ["case_lookup_incomplete"]
+    assert c["unverifiable"]["reason"] == "unsupported" and "350건 중 220건" in c["unverifiable"]["message"]
+    assert c["checks"]["index"]["complete"] is False
+
+
+def test_citation_complete_list_without_the_case_is_still_not_found(tool):
+    PagingClient.nb_lists = {"84다1": [row("84다127", "1984.05.01", "1"), row("84다122", "1984.04.01", "2")]}
+    c = cite(tool, "84다1")
+    assert c["verdict"] == "not_found" and c["reasons"] == ["case_not_found"]
+    assert len(nb_calls()) == 2
+
+
+def test_citation_reads_the_two_digit_dash_form(tool):
+    """Live 2026-12-29: nb=85누5 lists "대법원-85-누-565" (국세 copy); on main that row made the citation
+    upstream_error ("사건번호 형식을 해석하지 못했습니다"). It is read as 85누565 now."""
+    from lexlink.citation_verdicts import row_case
+    assert row_case({"사건번호": "대법원-85-누-565"}) == ([(1985, "누", 565)], "대법원")
+    dash = {**row("대법원-85-누-565", "1985.09.10", "9565"), "법원명": "", "데이터출처명": "국세법령정보시스템"}
+    PagingClient.nb_lists = {"84다1": [row("84다127", "1984.05.01", "1"), dash]}
+    c = cite(tool, "84다1")
+    assert c["verdict"] == "not_found" and c["reasons"] == ["case_not_found"]
 
 
 def test_detc_search_is_untouched(tool):

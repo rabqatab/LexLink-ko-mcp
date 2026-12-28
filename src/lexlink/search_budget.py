@@ -424,15 +424,15 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
         why = ("case_type 필터 결과는 page/display로 나눌 수 없습니다(page는 업스트림 100행 단위). "
                "나머지는 curt/prnc_yd 등으로 범위를 좁혀 받으세요.")
+    elif tool == "prec_search" and body.get("exact_case_number_moved") is True:
+        # #153: prec_search moved exact nb rows to the front (its explicit flag; grouping alone also breaks the
+        # rank order, so the ranks are not read here); an offset continuation would skip the rows they displaced
+        why = "이 쪽은 사건번호가 정확히 일치하는 행을 앞으로 옮겨 업스트림 순서가 아니므로, 작은 display로 이어 받으면 행이 빠질 수 있습니다."
     elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or display > OVER_FETCH_WINDOW
                                or (page >= 2 and display >= OVER_FETCH_WINDOW)):
         # ranked within this one upstream page; smaller pages rank another set (the first-100 window, or
         # each small page), so a continuation by offset would skip rows
         why = "이 쪽은 관련도 순으로 쪽 안에서 다시 정렬되어, 작은 display로 이어 받으면 행이 빠질 수 있습니다."
-    elif tool == "prec_search" and _reranked(rows) and any(isinstance(r, dict) and "exact_case_number_match" in r
-                                                           for r in rows):
-        # #153: exact nb rows were moved to the front; an offset continuation would skip the rows they displaced
-        why = "이 쪽은 사건번호가 정확히 일치하는 행을 앞으로 옮겨 업스트림 순서가 아니므로, 작은 display로 이어 받으면 행이 빠질 수 있습니다."
     else:
         why = ""
 

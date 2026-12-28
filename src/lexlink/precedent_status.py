@@ -1120,10 +1120,10 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
                     f"{len(others)}건 있습니다(leads).")
         return out + " 변경 여부는 확인 필요입니다." + next_step_sentence(lead_next_steps(leads), "leads") + tail
     if status == CASE_NOT_FOUND:
-        part = _lookup_partial(scope.get("target_lookup"))
+        cont = lookup_continue_args(scope.get("target_lookup"))
         head = (f"{label}: {lookup_scope_sentence(scope.get('target_lookup'))}. 읽지 않은 행에 있을 수 있어 이 사건이 목록에 없다고 "
-                f"단정하지 않습니다(prec_search(nb=\"{part['nb']}\", display=100, page=…)로 나머지 행을 보고 판례일련번호를 찾으면 "
-                "prec_status(id=…)로 다시 조회)." if part else
+                f"단정하지 않습니다. 이어서 보려면 prec_search({_args_text(cont)})부터 읽고 판례일련번호를 찾으면 "
+                "prec_status(id=…)로 다시 조회하세요(결합사건의 뒤 번호이면 첫 번호로 다시 조회)." if cont else
                 f"{label}: 법제처 판례 목록에서 이 사건번호를 찾지 못했습니다(색인에 없는 판결이거나 결합사건의 뒤 번호일 수 있습니다; "
                 "결합사건이면 첫 번호로 다시 조회).")
         return (head + " 변경 여부를 확인할 수 없습니다 — 확인 필요."
@@ -1180,34 +1180,51 @@ CAVEATS = [
 ]
 
 
-def _row_ident(row: dict, i: int) -> tuple:
+def _row_ident(row: dict) -> tuple:
+    """One upstream row: its 판례일련번호, else 사건번호 + 선고일자 + 법원명 (the same row on the 20-row page and on a
+    100-row page counts once)."""
     pid = str(row.get("판례일련번호") or "").strip()
-    return ("id", pid) if pid else ("row", i, str(row.get("사건번호")), str(row.get("선고일자")))
+    if pid:
+        return ("id", pid)
+    return ("row", re.sub(r"\s+", "", str(row.get("사건번호") or "")), str(row.get("선고일자") or ""),
+            str(row.get("법원명") or ""))
 
 
-def resolve_target(key: CaseKey, search) -> tuple:
-    """``(row, info)``: the 판례 list row of ``key`` (``None`` when not found) and what the lookup read.
+def _plain_match(key: CaseKey):
+    return lambda row: key in parse_case_numbers(row.get("사건번호") or "")
 
-    Each year form gets one ``nb`` call with display 20 (unchanged before #153). When that page has no exact row
-    and the list holds more rows, up to :data:`TARGET_EXTRA_CALLS` pages of 100 (sort ``dasc``) are read, shared
-    by the forms. ``info``: ``forms`` [{nb, rows_total, rows_checked, complete}], ``calls``, ``widened``,
-    ``complete`` (every row of every form's list was read) and, when found on a widened page, ``found_with``."""
+
+def resolve_target(key: CaseKey, search, match=None) -> tuple:
+    """``(row, info, exact_rows)``: the 판례 list row of ``key`` (``None`` when not found), what the lookup read, and
+    every exact row of the page it was found on.
+
+    Each year form gets one ``nb`` call with display 20 (unchanged before #153; on that page the first exact row is
+    the target, as before). When that page has no exact row and the list holds more rows, up to
+    :data:`TARGET_EXTRA_CALLS` pages of 100 (sort ``dasc``) are read, shared by the forms; on such a page a 대법원 row
+    is preferred and ``multiple_courts`` lists the courts when the exact rows come from several.
+    ``match(row)`` decides an exact row: by default the plain 사건번호 parse, which does not read the 국세 copy's
+    "대법원-85-누-5" form (the target's body and date are read from the court's own row; prec_search marks that
+    form as exact by number). ``info``: ``forms`` [{nb, rows_total, rows_checked, complete, next_page, empty_page?}],
+    ``calls``, ``widened``, ``complete`` (every row of every form's list was read) and ``found_with`` (on a wider
+    page). ``rows_checked`` counts distinct rows read; ``complete`` needs every list position read (a short or
+    empty page does not count as the end of the list)."""
+    match = match or _plain_match(key)
     info: dict = {"forms": [], "calls": 0, "widened": False}
     extra = TARGET_EXTRA_CALLS
-    found: Optional[dict] = None
     for form in case_number_forms(key):
         res = search({"nb": form, "display": TARGET_FIRST_DISPLAY})
         info["calls"] += 1
         rows = res.get("rows") or []
         total = int(res.get("total") or 0)
-        seen = {_row_ident(r, i) for i, r in enumerate(rows)}
-        rec = {"nb": form, "rows_total": total, "rows_checked": len(rows), "complete": len(rows) >= total}
+        seen = {_row_ident(r) for r in rows}
+        rec = {"nb": form, "rows_total": total, "rows_checked": min(len(seen), total),
+               "complete": len(rows) >= total, "next_page": 1}
         info["forms"].append(rec)
-        exact = [r for r in rows if key in parse_case_numbers(r.get("사건번호") or "")]
+        exact = [r for r in rows if match(r)]
         if exact:
-            found = exact[0]
-            break
-        page = 0
+            info["complete"] = all(f["complete"] for f in info["forms"])
+            return exact[0], info, exact
+        page, read = 0, 0
         while not rec["complete"] and extra > 0:
             page += 1
             extra -= 1
@@ -1216,18 +1233,26 @@ def resolve_target(key: CaseKey, search) -> tuple:
             info["widened"] = True
             more = res.get("rows") or []
             total = max(total, int(res.get("total") or 0))
-            seen |= {_row_ident(r, TARGET_WIDE_DISPLAY * page + i) for i, r in enumerate(more)}
-            complete = not more or page * TARGET_WIDE_DISPLAY >= total
-            rec.update(rows_total=total, rows_checked=total if complete else min(len(seen), total), complete=complete)
-            exact = [r for r in more if key in parse_case_numbers(r.get("사건번호") or "")]
+            read += len(more)
+            seen |= {_row_ident(r) for r in more}
+            rec.update(rows_total=total, rows_checked=min(len(seen), total),
+                       complete=read >= total or len(seen) >= total, next_page=page + 1)
+            exact = [r for r in more if match(r)]
             if exact:
-                found = exact[0]
+                exact.sort(key=lambda r: 0 if (r.get("법원명") or "대법원") == "대법원" else 1)
+                courts = sorted({str(r.get("법원명") or "") for r in exact})
+                if len(courts) > 1:
+                    info["multiple_courts"] = courts
                 info["found_with"] = {"nb": form, "display": TARGET_WIDE_DISPLAY, "page": page, "sort": "dasc"}
+                info["complete"] = all(f["complete"] for f in info["forms"])
+                return exact[0], info, exact
+            if not more:
+                rec["empty_page"] = page    # the list says more rows exist, the page came back empty
                 break
-        if found:
-            break
+            if page * TARGET_WIDE_DISPLAY >= total:
+                break                       # a short page: no further page can hold the rest
     info["complete"] = all(f["complete"] for f in info["forms"])
-    return found, info
+    return None, info, []
 
 
 def _lookup_partial(lookup: Optional[dict]) -> Optional[dict]:
@@ -1242,8 +1267,27 @@ def lookup_scope_sentence(lookup: Optional[dict]) -> str:
     f = _lookup_partial(lookup)
     if not f:
         return ""
+    empty = (f" ({f['empty_page']}쪽(100건 단위, 선고일 오름차순)이 목록 건수와 달리 비어 돌아왔습니다)"
+             if f.get("empty_page") else "")
     return (f"사건번호 검색(nb={f['nb']}, 앞부분 일치) 목록 {f['rows_total']}건 중 {f['rows_checked']}건을 확인했지만 "
-            "정확히 일치하는 사건번호가 없습니다(일부만 확인)")
+            f"정확히 일치하는 사건번호가 없습니다(일부만 확인){empty}")
+
+
+def lookup_continue_args(lookup: Optional[dict]) -> Optional[dict]:
+    """prec_search args that continue a partial lookup where it stopped (sort dasc, 100 rows a page)."""
+    f = _lookup_partial(lookup)
+    if not f:
+        return None
+    return {"nb": f["nb"], "display": TARGET_WIDE_DISPLAY, "sort": "dasc", "page": f.get("next_page") or 1}
+
+
+def lookup_next_steps(lookup: Optional[dict], label: str) -> list[dict]:
+    """The #157 ``next_step`` of a partial lookup: read the rest of the nb list, then prec_status(id=…)."""
+    args = lookup_continue_args(lookup)
+    if not args:
+        return []
+    return [{"tool": "prec_search", "args": args, "case_number": label,
+             "then": {"tool": "prec_status", "args": {"id": "<판례일련번호>"}}}]
 
 
 class DeadlineExceeded(Exception):
@@ -1362,7 +1406,7 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
             # the index writes pre-2000 numbers with two-digit years (94므1713); a citation or a user
             # may write 1994므1713, so both spellings are tried (the second only if the first finds nothing);
             # the nb search is a prefix match, so a long list is read further (#153)
-            target_row, lookup = resolve_target(key, search)
+            target_row, lookup, _ = resolve_target(key, search)
 
         out = check_status(key=key, co_keys=co_keys, case_text=case_text, search=search, service=service,
                            target_row=target_row, max_scan=max_scan)
@@ -1399,6 +1443,8 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     target = brief(target_row) if target_row else {"case_number": label, "id": "", "decision_date": "",
                                                      "decision_type": "", "court": "", "case_name": ""}
     target["found_in_index"] = target_row is not None
+    if partial_lookup:
+        target["lookup_complete"] = False   # additive (#153): not found, but part of the nb list was not read
     result = {
         "status": "ok",
         "overruling_status": out["overruling_status"],
@@ -1422,6 +1468,8 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
                          scope["later_non_en_banc_citing_not_scanned"], scanned=scope["scanned"])
     ds = overrule_graph.dataset_check([key, *co_keys], out["overruling_status"], live_by, known_ids=known)
     steps = lead_next_steps(out["leads"]) if out["overruling_status"] == POSSIBLE else []
+    if out["overruling_status"] == CASE_NOT_FOUND:
+        steps = lookup_next_steps(scope.get("target_lookup"), label)   # #153: [] unless the lookup was partial
     if ds is not None:
         result["dataset_check"] = ds
         result["statement"] += dataset_note(out["overruling_status"], ds, known)

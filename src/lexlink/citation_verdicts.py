@@ -1219,20 +1219,21 @@ def _summarize_constitutional(cr: dict, art: dict, unit_text: Optional[str], d: 
             "statement": cr.get("statement"), "reason_codes": list(dict.fromkeys(codes))}
 
 
-_DASHED_CASE_RE = re.compile(r"^\s*(.+?)-(\d{4})-([가-힣]+)-(\d+)\s*$")
+_DASHED_CASE_RE = re.compile(r"^\s*(.+?)-(\d{4}|\d{2})-([가-힣]+)-(\d+)\s*$")
 
 
 def row_case(row: dict) -> tuple[list, Optional[str]]:
     """(case keys, court) of an index row. Besides '94므1713, 1720' the index writes some rows as
-    '서울중앙지방법원-2020-가합-1757' (court in the prefix, 법원명 empty)."""
-    from .precedent_status import parse_case_numbers
+    '서울중앙지방법원-2020-가합-1757' (court in the prefix, 법원명 empty), also with a two-digit year
+    ('대법원-85-누-565', seen in nb lists past the first page, #153)."""
+    from .precedent_status import norm_year, parse_case_numbers
     no = str(row.get("사건번호") or "")
     keys = parse_case_numbers(no)
     court = str(row.get("법원명") or "").strip() or None
     if not keys:
         m = _DASHED_CASE_RE.match(no)
         if m:
-            keys = [(int(m.group(2)), m.group(3), int(m.group(4)))]
+            keys = [(norm_year(m.group(2)), m.group(3), int(m.group(4)))]
             court = court or m.group(1).strip()
     return keys, court
 
@@ -1245,8 +1246,14 @@ def judgment_kind(s: Any) -> tuple[Optional[str], bool]:
     return base, "전원합의체" in t
 
 
+class _LookupFailed(Exception):
+    def __init__(self, resp: dict):
+        super().__init__("prec lookup failed")
+        self.resp = resp
+
+
 def _judge_precedent(pi, ctx) -> dict:
-    from .precedent_status import case_number_forms
+    from .precedent_status import case_number_forms, lookup_scope_sentence, resolve_target
     once = ctx["once"]
     key = pi["key"]
     reasons: list = []
@@ -1255,27 +1262,49 @@ def _judge_precedent(pi, ctx) -> dict:
     if key[1].startswith("헌"):
         return _unverif_result(["constitutional_court_case"], "unsupported", None,
                                "헌법재판소 사건번호는 이 도구가 판정하지 않습니다(detc_search 사용).", checks)
-    rows = None
-    unparsed_rows = 0
-    for form in case_number_forms(key):
-        res = once(("nb", form), lambda f=form: ctx["prec_lookup"](f))
+    unparsed: set = set()
+
+    def match(row: dict) -> bool:
+        keys, _ = row_case(row)
+        if not keys:
+            unparsed.add(str(row.get("판례일련번호") or "") or json.dumps(row, ensure_ascii=False, sort_keys=True))
+        return key in keys
+
+    def search(params: dict) -> dict:
+        form = params["nb"]
+        if set(params) == {"nb", "display"}:   # the first page: same memo key and request as before #153
+            res = once(("nb", form), lambda: ctx["prec_lookup"](form))
+        else:
+            res = once(("nb", form, params["page"], params["sort"]),
+                       lambda: ctx["prec_lookup"](form, display=params["display"], page=params["page"],
+                                                  sort=params["sort"]))
         if res.get("status") != "ok":
-            return _unverif_result([], unverifiable_reason(res), res, None, checks)
-        exact = []
-        for row in res.get("rows") or []:
-            keys, court = row_case(row)
-            if not keys:
-                unparsed_rows += 1
-            elif key in keys:
-                exact.append((row, court))
-        if exact:
-            rows = exact
-            break
+            raise _LookupFailed(res)
+        rows_ = res.get("rows") or []
+        try:
+            total = int(res.get("total"))
+        except (TypeError, ValueError):
+            total = len(rows_)            # no count given: the page is the whole list (as before #153)
+        return {"total": total, "rows": rows_}
+
+    # the nb search is a prefix match: past the first 20 rows the lookup reads up to 2 pages of 100 (#153),
+    # each through once() (the call's time budget and rate-limit stop apply)
+    try:
+        _, lookup, exact = resolve_target(key, search, match)
+    except _LookupFailed as e:
+        return _unverif_result([], unverifiable_reason(e.resp), e.resp, None, checks)
+    rows = [(r, row_case(r)[1]) for r in exact] or None
     if rows is None:
-        if unparsed_rows:
+        if unparsed:
             return _unverif_result([], "upstream_error", None,
-                                   f"판례 색인 행 {unparsed_rows}건의 사건번호 형식을 해석하지 못했습니다.", checks)
+                                   f"판례 색인 행 {len(unparsed)}건의 사건번호 형식을 해석하지 못했습니다.", checks)
         checks["index"] = {"found": False, "searched": case_number_forms(key)}
+        scope = lookup_scope_sentence(lookup)
+        if scope:
+            # part of the prefix-matched list was not read: never a definitive not_found (#153)
+            checks["index"].update(complete=False, lookup=lookup["forms"])
+            return _unverif_result(["case_lookup_incomplete"], "unsupported", None,
+                                   scope + ". 읽지 않은 행에 있을 수 있어 없다고 판정하지 않았습니다.", checks)
         return {"verdict": "not_found", "reasons": ["case_not_found"], "checks": checks, "source_text": None,
                 "source_url": None, "hit": None}
 

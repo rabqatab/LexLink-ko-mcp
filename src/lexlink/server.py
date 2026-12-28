@@ -2186,6 +2186,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             prnc_yd: Decision date range (YYYYMMDD~YYYYMMDD)
             nb: Exactly one case number as written in the case ("2025두34754"; the display form
                 "대법원-2025-두-34754" is converted). A comma list is rejected: the upstream returns 0 rows for it.
+                Prefix match: exact rows first (exact_case_number_match).
             dat_src_nm: Data source name (국세법령정보시스템, 근로복지공단산재판례, 대법원)
             pop_yn: Popup flag ("Y" or "N")
             case_type: 사건종류 filter: 민사, 형사, 가사, 특허, 일반행정(행정), 세무, or a 6-digit 사건종류코드
@@ -2276,8 +2277,9 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         guards.attach_filters_applied(response, date_applied)
         # #153: exact_case_number_match / upstream_rank on every row, exact rows first (additive)
         nb_exact, nb_page_warning = prec_extras.mark_nb_exact_rows(response, nb, page, display)
-        guards.check_nb_exactness(response, nb, is_exact=nb_exact)
-        guards.add_warnings(response, nb_page_warning)
+        guards.check_nb_exactness(response, nb, is_exact=nb_exact, no_hit_warning=nb_page_warning)
+        if isinstance(response, dict) and len(prec_extras._prec_rows(response)[1] or ()) <= 1:
+            response.pop("exact_case_number_moved", None)   # one row left: nothing is out of order
         if isinstance(response, dict) and response.get("status") == "ok":
             if jo:
                 applied = query == "*"
@@ -2455,7 +2457,8 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
         Returns:
             overruling_status: "overruled_found" (evidence: source decision + exact quote),
             "possible_overruling_needs_review" (leads only), "case_not_found" (the case number is
-            not in the 판례 index, e.g. a joined case's second number: nothing can be said),
+            not in the 판례 index, e.g. a joined case's second number: nothing can be said;
+            target.lookup_complete false: nb list read in part),
             "incomplete_search" (citing list truncated, or a candidate not read) or
             "no_overruling_found_in_searched_set" (0 변경 marks in any 전원합의체 read;
             scope: searched_scope, caveats). Also target, searched_scope, upstream_calls.
@@ -2630,9 +2633,14 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                                                 "mst": mst, "jo": jo}, sections="full")
             return res
 
-        def prec_lookup(form: str) -> dict:
-            # same request (and cache key) as prec_status's target lookup
-            up = map_params_to_upstream({"oc": resolved_oc, "target": "prec", "type": "JSON", "nb": form, "display": 20})
+        def prec_lookup(form: str, display: int = 20, page: Optional[int] = None, sort: Optional[str] = None) -> dict:
+            # same request (and cache key) as prec_status's target lookup; page/sort only for its wider pages (#153)
+            snake = {"oc": resolved_oc, "target": "prec", "type": "JSON", "nb": form, "display": display}
+            if page is not None:
+                snake["page"] = page
+            if sort:
+                snake["sort"] = sort
+            up = map_params_to_upstream(snake)
             resp = cache.get("prec", up)
             if resp is None:
                 resp = _get_client().get("/DRF/lawSearch.do", up, "JSON")
@@ -2647,7 +2655,7 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
             if not isinstance(root, dict) or "totalCnt" not in root:
                 # {} / string root / truncated list: an upstream failure, never "case not found"
                 return create_error_response(ErrorCode.UPSTREAM_ERROR, "prec 검색 응답에 목록(totalCnt)이 없습니다.")
-            return {"status": "ok", "rows": _prec_rows(root)}
+            return {"status": "ok", "rows": _prec_rows(root), "total": root.get("totalCnt")}
 
         def prec_body(pid: str) -> dict:
             return run_service(get_client=_get_client, target="prec", response_type="JSON",
