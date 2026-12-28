@@ -26,15 +26,15 @@ def q(body, keys=K1, field="판례내용", anchor=None, sid="7"):
 
 def names(body, keys=K1):
     got = q(body, keys)
-    return None if got is None else got["names_this_case"]
+    return False if got is None else got["names_this_case"]   # no quote: nothing is named
 
 
 # ---- names_this_case: true forms -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("body", [
     "대법원 2010. 1. 1. 선고 2010다1 판결은 이 판결의 견해에 배치되는 범위 내에서 이를 변경하기로 한다.",
-    "이와 달리 판단한 대법원 2010다1 판결을 비롯한 같은 취지의 판결들은 모두 변경한다.",
-    "위 견해와 저촉되는 2009다5, 2010다1 판결 등은 본 판결로서 모두 폐기하는 바이다.",   # named in the list
+    "따라서 종전의 대법원 2010다1 판결을 비롯한 같은 취지의 판결들은 모두 변경한다.",
+    "그러므로 2009다5, 2010다1 판결 등은 본 판결로서 모두 폐기하는 바이다.",            # named in the list
     "2010다1 판결은 변경함이 상당하다.",                                                # a soft lead's sentence
 ])
 def test_the_sentence_names_this_case(body):
@@ -42,15 +42,23 @@ def test_the_sentence_names_this_case(body):
     assert got == {"text": body, "truncated": False, "source_id": "7", "field": "판례내용", "names_this_case": True}
 
 
-def test_the_62다836_shape_is_quoted_but_not_named_under_the_gap_whitelist():
-    # #151 form: the verb and the number are in one sentence, but a description of another decision's holding
-    # ("…재심사유가 된다는 취지의") sits between them; the review's whitelist (M2) reads that as undecidable: false
+@pytest.mark.parametrize("body", [
+    # round-2 review (M3): only a connective, 종전의/기존의/위 and a citation head may come before the number; real
+    # declarations that open with a description are false too (conservative by design)
+    "이와 달리 판단한 대법원 2010다1 판결을 비롯한 같은 취지의 판결들은 모두 변경한다.",
+    "위 견해와 저촉되는 2009다5, 2010다1 판결 등은 본 판결로서 모두 폐기하는 바이다.",
+])
+def test_a_described_prefix_is_false_even_for_a_real_declaration(body):
+    assert names(body) is False
+
+
+def test_the_62다836_shape_is_quoted_but_not_named_under_the_whitelists():
+    # #151 form: a description of another decision's holding ("…재심사유가 된다는 취지의") sits between 62다836 and the
+    # verb (M2), and before 70다2326 (M3): every number of that sentence is false
     got = ps.declaration_quote({"판례내용": tdf.SHAPE_62}, {tdf.key_62()}, "2")
     assert got["names_this_case"] is False and got["text"] == tdf.SHAPE_62
-    assert ps.declaration_quote({"판례내용": tdf.SHAPE_62}, {(1967, "다", 874)}, "2")["names_this_case"] is False
-    # the last number of the list, followed by filler only, is named
-    assert ps.declaration_quote({"판례내용": tdf.SHAPE_62}, {(1970, "다", 2326)}, "2")["names_this_case"] is True
-    assert ps.declaration_quote({"판례내용": tdf.SHAPE_62}, {(1967, "다", 87)}, "2")["names_this_case"] is False
+    for key in ((1967, "다", 874), (1970, "다", 2326), (1967, "다", 87)):
+        assert ps.declaration_quote({"판례내용": tdf.SHAPE_62}, {key}, "2")["names_this_case"] is False
 
 
 # ---- names_this_case: the three false forms (rule 3) -------------------------------------------------------------
@@ -63,7 +71,8 @@ def test_the_62다836_shape_is_quoted_but_not_named_under_the_gap_whitelist():
 ])
 def test_a_negation_between_number_and_verb_is_false(body):
     assert names(body) is False
-    assert names(body, {(2011, "다", 2)}) is True   # the case the verb does change
+    # the case the verb does change is false too: a clause about another case comes before it (M3 prefix)
+    assert names(body, {(2011, "다", 2)}) is False
 
 
 def test_a_view_of_the_named_case_is_not_whitelisted():
@@ -82,7 +91,7 @@ def test_a_negated_declaration_alone_is_no_declaration(body):
                                   "2010다1 판결은 그대로 유지하되, 2011다2 판결은 폐기하는 바이다.",
                                   "2010다1 판결은 유지하기로 하고 2011다2 판결은 변경하기로 한다."])
 def test_a_keep_marker_is_false(body):
-    assert names(body) is False and names(body, {(2011, "다", 2)}) is True
+    assert names(body) is False and names(body, {(2011, "다", 2)}) is False   # M3 prefix: false for both
 
 
 @pytest.mark.parametrize("body", ["2010다1 판결의 취지에 따라 2011다2 판결을 변경한다.",
@@ -525,7 +534,14 @@ def test_a_supporting_citation_before_the_declaration_is_not_named(cite):
     body = "종전 대법원은 이렇게 보아 왔다" + cite + decl
     got = ps.declaration_quote({"판례내용": body}, K1, "7")
     assert got["names_this_case"] is False and got["text"] == decl
-    assert ps.declaration_quote({"판례내용": body}, {(2011, "다", 2)}, "7")["names_this_case"] is True
+    # Y ("이에 저촉되는 … Y 판결은 폐기하기로 한다") is false as well: "이에 저촉되는" is not a whitelisted prefix (M3)
+    assert ps.declaration_quote({"판례내용": body}, {(2011, "다", 2)}, "7")["names_this_case"] is False
+    # without the describing prefix the same declaration names Y; a sentence cut at a citation's ")." never names
+    plain = "이에 대법원 2011. 2. 2. 선고 2011다2 판결은 폐기하기로 한다."
+    assert ps.declaration_quote({"판례내용": "종전 판례는 그러하였다. " + plain}, {(2011, "다", 2)}, "7")[
+        "names_this_case"] is True
+    assert ps.declaration_quote({"판례내용": "종전 대법원은 이렇게 보아 왔다" + cite + plain}, {(2011, "다", 2)}, "7")[
+        "names_this_case"] is False
     # the live evidence rules (graph off) do not read X as changed either
     assert ps.find_evidence({"판례내용": body}, (2010, "다", 1))["explicit"] == []
 
@@ -554,3 +570,124 @@ def test_review_end_to_end_bodies_never_name_the_case(monkeypatch, tmp_path, nam
     quotes = [x["declaration_quote"] for x in out.get("leads", []) + out.get("next_step", []) if "declaration_quote" in x]
     assert all(q_["names_this_case"] is False for q_ in quotes)
     assert "확인하지 않았습니다" not in out["statement"]
+
+
+# ---- round-2 review (M3 prefix, S5-S7, list grammar): the reviewer's adv3 probes ----------------------------------
+
+ADV3_TRUE = {   # canonical declarations, and a sentence after a real "다." end
+    "대법원 2010다1 판결 등과 같은 취지의 판결들은 모두 변경한다.",
+    "2010다1 판결 등의 판례는 이를 변경한다.",
+    "2010다1 판결과 그 밖에 이 판결의 견해와 다른 판결들은 모두 변경한다.",
+    "2010다1 판결은 이 판결의 견해에 배치되는 범위 내에서 이를 변경한다.",
+    "이 사건의 쟁점은 2010다1 판결을 변경할 것인지이다. 2010다1 판결은 변경한다.",
+}
+ADV3 = [
+ "2010다1 판결과 같은 취지의 판결들은 모두 변경한다.",
+ "2010다1 판결과 같은 취지의 판결들은 이를 모두 변경하기로 한다.",
+ "대법원 2010다1 판결 등과 같은 취지의 판결들은 모두 변경한다.",
+ "2010다1 판결을 비롯한 판결들은 모두 변경한다.",
+ "2010다1 판결 등의 판례는 이를 변경한다.",
+ "2010다1 판결과 그 밖에 이 판결의 견해와 다른 판결들은 모두 변경한다.",
+ "2010다1 판결은 이 판결의 견해에 배치되는 범위 내에서 이를 변경한다.",
+ "2010다1 판결과 판결들은 모두 변경한다.",
+ "2010다1 판결 및 판례는 변경한다.",
+ "2010다1 판결 또는 판결들은 변경한다.",
+ "2010다1 판결자 판결은 변경한다.",
+ "2010다1 판결과 대법원 판결들은 모두 변경한다.",
+ "2010다1 판결(공2010상, 123)과 같은 취지의 판결들은 변경한다.",
+ "2010다1 판결과 (같은 취지의) 판결들은 변경한다.",
+ "2010다1 전원합의체 판결로서 판결들은 모두 폐기한다.",
+ "2010다1 판결로써 모두 폐기한다.",
+ "2010다1 판결로서 이를 모두 폐기하는 바이다.",
+ "2010다1 판결 본 판결로서 모두 폐기하는 바이다.",
+ "2010다1 결정과 결정들은 모두 변경한다.",
+ "2010다1 판결 각 판결은 변경한다.",
+ "2010다1 판결 선고 판결들은 변경한다.",
+ "2010다1 판결 2020. 1. 1. 선고 판결들은 모두 변경한다.",
+ "2010다1 판결은 판례이를 변경한다.",
+ "학설에 따르면 2010다1 판결은 폐기되어야 한다.",
+ "위 견해에 의하면 2010다1 판결은 변경되어야 한다.",
+ "만일 그렇게 본다면 2010다1 판결은 변경되어야 한다.",
+ "그렇게 보는 견해에서는 2010다1 판결을 변경한다.",
+ "다수의견대로라면 2010다1 판결은 변경되어야 한다.",
+ "다수의견의 논리에 의하면 2010다1 판결을 폐기하는 바이다.",
+ "외국의 판례는 2010다1 판결과 같은 사안에서 이를 변경한다.",
+ "참가인은 2010다1 판결은 변경함이 상당하다.",
+ "재항고인은 2010다1 판결을 폐기하여야 한다.",
+ "상고 이유의 주장처럼 2010다1 판결은 변경되어야 한다.",
+ "이 사건의 쟁점은 2010다1 판결을 변경할 것인지이다. 2010다1 판결은 변경한다.",
+ "일부 학자는 2010다1 판결을 변경하여야 한다고 하고, 2010다1 판결은 변경되어야 한다.",
+ "헌법재판소는 2010다1 판결은 변경되어야 한다.",
+ "2015다3 전원합의체 판결은 2010다1 판결은 변경한다.",
+ "2015다3 판결이 2010다1 판결을 변경한다.",
+ "2015다3 판결에서 대법원은 2010다1 판결을 폐기하기로 한다.",
+ "앞서 본 2015다3 판결은 2010다1 판결을 변경하였고, 이 판결 역시 2010다1 판결을 변경한다.",
+ "[대법관 갑의 반대의견] 다수의견은 옳지 않다. [다수의견의 문제점] 2010다1 판결은 변경한다.",
+ "[대법관 갑의 반대의견] 다수의견은 옳지 않다. 【다수의견에 대하여】 2010다1 판결은 변경한다.",
+ "대법관 갑의 반대의견은 다음과 같다. 가. 다수의견 요지 2010다1 판결은 변경한다.",
+ "6. 대법관 갑, 을의 반대의견 가. [다수의견] 의 요약 2010다1 판결은 폐기한다.",
+ "대법관 갑은 다음과 같이 반대의견을 개진한다. 2010다1 판결은 변경한다.",
+ "대법관 갑은 반대의견을 밝힌다. 2010다1 판결은 변경한다.",
+ "아래와 같은 반대의견이 있다. 2010다1 판결은 변경한다.",
+ "대법관 갑의 의견 2010다1 판결은 변경한다.",
+ "대법관 갑, 을, 병의 반대의견 2010다1 판결은 변경한다.",
+ "대법관 갑ㆍ을의 반대의견 2010다1 판결은 변경한다.",
+ "대법관 갑과 대법관 을의 반대의견 2010다1 판결은 변경한다.",
+ "대법관 남궁갑을의 반대의견 2010다1 판결은 변경한다.",
+ "대법관 갑을병정무의 반대의견 2010다1 판결은 변경한다.",
+ "대법원판사 갑의 소수의견 2010다1 판결은 변경한다.",
+ "별개의견 2010다1 판결은 변경한다.",
+ "반대 의견: 2010다1 판결은 변경한다.",
+ "<반대의견> 2010다1 판결은 변경한다.",
+ "(반대의견) 2010다1 판결은 변경한다.",
+ "≪대법관 갑의 반대의견≫ 2010다1 판결은 변경한다.",
+ "2010다1 판결(공2010상, 1).은 이를 변경한다.",
+ "종래 판례(2009다5 판결 참조)」 2010다1 판결은 변경한다.",
+ "원심은 그렇게 보았다(2009다5 판결 참조).2010다1 판결은 변경한다.",
+ "원심은 그렇게 보았다(2009다5 판결 참조)」. 2010다1 판결은 변경한다.",
+ "상고이유는 (2009다5 참조). 2010다1 판결은 폐기되어야 한다.",
+ "[1] 원심의 판단 [2] 2010다1 판결은 변경되어야 한다.",
+ "원심은 「2010다1 판결은 변경되어야 한다」라고 하였다.",
+ "원심은 2010다1 판결은 변경되어야 한다.」라고 하였다.",
+]
+
+
+@pytest.mark.parametrize("body", ADV3)
+def test_adv3_only_the_canonical_forms_name_the_case(body):
+    got = q(body)
+    assert bool(got and got["names_this_case"]) is (body in ADV3_TRUE)
+
+
+def test_s5_only_an_exact_majority_bracket_ends_a_minority_section():
+    assert names("[대법관 갑의 반대의견] 옳지 않다. [다수의견의 문제점] 2010다1 판결은 변경한다.") in (False, None)
+    assert names("[대법관 갑의 반대의견] 옳지 않다. [ 다수 의견 ] 2010다1 판결은 변경한다.") is True
+    assert names("대법관 갑은 반대의견을 개진한다. 2010다1 판결은 변경한다.") is False
+    assert names("아래와 같은 별개의견이 있다. 2010다1 판결은 변경한다.") is False
+
+
+def test_s6_a_bare_heading_after_a_sentence_is_a_rebuttal_not_a_section():
+    body = "상고를 기각한다. 반대의견은 2009다5 판결을 들어 다투나 받아들일 수 없다. 2010다1 판결은 이를 변경한다."
+    assert names(body) is True
+    assert names("반대의견은 다음과 같다. 2010다1 판결은 변경한다.") is False      # at the field start
+    assert names("[1] 반대의견: 2010다1 판결은 변경한다.") is False                # right after a heading
+
+
+@pytest.mark.parametrize("body,want", [
+    ("2010다1 판결 등 같은 취지의 판결들은 모두 변경한다.", True),
+    ("2010다1 판결 및 이와 같은 취지의 판결들은 모두 변경한다.", True),
+    ("2010다1 판결과 같은 취지의 판결들은 모두 변경한다.", False),     # S7: not right after 과/와
+    ("2010다1 판결(공2010상, 123)과 같은 취지의 판결들은 변경한다.", False),
+])
+def test_s7_same_view_closer_only_after_deung_or_iwa(body, want):
+    assert names(body) is want
+
+
+@pytest.mark.parametrize("body", [
+    "학설에 따르면 2010다1 판결은 폐기되어야 한다.",
+    "2015다3 판결이 2010다1 판결을 변경한다.",
+    "2015다3 판결에서 대법원은 2010다1 판결을 폐기하기로 한다.",
+    "헌법재판소는 2010다1 판결은 변경되어야 한다.",
+])
+def test_m3_other_speaker_or_decision_before_the_number_is_false(body):
+    assert names(body) is False
+    assert names("2015다3, 2010다1 판결은 변경한다.") is True   # a list joined by filler only stays true

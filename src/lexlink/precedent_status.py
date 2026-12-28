@@ -631,48 +631,72 @@ _DQ_FINAL_RE = re.compile(
 # minority opinion), anywhere before this case's number
 _DQ_NOT_COURT_RE = re.compile(r"원심|제1심|항소심|상고이유|상고\s*논지|논지|소론|(?:반대|별개|보충|소수)\s*의견"
                               r"|원고|피고|상고인|신청인|청구인|검사")
-# review M2: the gap between this case's number and the verb is read by a whitelist. Between two case numbers only
-# citation filler; after the last case number also the particles, the closing words of a list and the scope clause.
-_DQ_CITE_FILLER = (r"대법원|헌법재판소|\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?|선고|고지|자|판결|결정|전원합의체|등|및|와|과|또는|각"
-                   r"|공\d{2,4}[상하]?[,\s\d]*|집\d[\d\-①②]*|[,，;·ㆍ()\s]")
-_DQ_MID_GAP_RE = re.compile(rf"(?:{_DQ_CITE_FILLER})*")
+# review M2/M3: the sentence around this case's number is read by a small grammar, not by a bag of allowed words.
+#   prefix  = [connective] [종전의|기존의|위] citation-head            (before the first number of the run)
+#   run     = number (citation-tail separator citation-head number)*   (a list joined by filler only)
+#   tail    = citation-tail [list closer] particle [본 판결로서] [scope clause] [이를] [모두]   (up to the verb)
+_DQ_DATE = r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?"
+_DQ_CITE_HEAD = rf"(?:\s*(?:대법원|대판|당원|헌법재판소))?(?:\s*{_DQ_DATE})?(?:\s*자)?(?:\s*선고)?\s*"
+_DQ_CITE_TAIL = r"(?:\s*(?:전원합의체\s*)?(?:판결|결정))?(?:\s*\(\s*(?:공|집)[^()]{0,40}\))?"
+_DQ_SEP = r"(?:\s*(?:[,，;·ㆍ]|및|과|와|또는|내지|등\s*(?:과|와|및)?))*"
+_DQ_MID_GAP_RE = re.compile(_DQ_CITE_TAIL + _DQ_SEP + _DQ_CITE_HEAD)
+_DQ_PREFIX_RE = re.compile(r"\s*(?:(?:그러므로|따라서|그렇다면|이와\s*달리|결국|이에|그리고)\s*[,，]?\s*)?"
+                           r"(?:(?:종전의|기존의|위)\s*)?" + _DQ_CITE_HEAD)
+_DQ_KIND_PL = r"\s*(?:대법원\s*)?(?:판결|판례|결정)들"
+_DQ_CLOSER = (r"\s*등(?:\s*의\s*판례)?"                                                   # "… 판결 등(의 판례)"
+              rf"|\s*(?:을|를)\s*비롯한\s*(?:이와\s*)?같은\s*취지의{_DQ_KIND_PL}"             # "… 판결을 비롯한 같은 취지의 판결들"
+              rf"|\s*등\s*(?:과|와)?\s*(?:이와\s*)?같은\s*취지의{_DQ_KIND_PL}"                # "… 판결 등(과) 같은 취지의 판결들"
+              rf"|\s*(?:및|과|와)\s*(?:이와|그와)\s*같은\s*취지의{_DQ_KIND_PL}"               # "… 판결 및 이와 같은 취지의 판결들"
+              rf"|\s*(?:과|와|및)\s*그\s*밖에\s*(?:이|본)\s*판결의\s*견해와\s*다른{_DQ_KIND_PL}")
 _DQ_LAST_GAP_RE = re.compile(
-    r"(?:(?:이|본)\s*판결의\s*견해에\s*(?:배치|저촉)되는\s*범위\s*(?:내|안)?에서"
-    r"|그\s*밖에\s*(?:이|본)\s*판결의\s*견해와\s*다른|(?:본|이)\s*판결\s*로[서써]|등의\s*판례"
-    r"|비롯한|같은\s*취지의|판결들|판례들|결정들|판례|이를|모두|은|는|을|를|도"
-    rf"|{_DQ_CITE_FILLER})*")
-# review S1 (for this field only; opinion_role is unchanged): minority sections opened without the headings
-# opinion_role reads. Inside one, the rest is minority until a [다수의견] heading.
+    _DQ_CITE_TAIL + rf"(?:{_DQ_CLOSER})?" + r"\s*(?:은|는|을|를|도)"
+    r"(?:\s*(?:본|이)\s*판결\s*로[서써])?(?:\s*모두)?"
+    r"(?:\s*(?:이|본)\s*판결의\s*견해에\s*(?:배치|저촉)되는\s*범위\s*(?:내|안)?에서)?(?:\s*이를)?(?:\s*모두)?\s*")
+# review S1/S5/S6 (for this field only; opinion_role is unchanged): minority sections opened without the headings
+# opinion_role reads. Inside one, the rest is minority until a bracket that is exactly [다수의견].
+_DQ_MAJORITY_HEAD_RE = re.compile(r"[\[【]\s*다수\s*의견\s*[\]】]")
+_DQ_STRONG_HEAD_END_RE = re.compile(r"(?:【[^】]{0,60}】|[\[【]\s*다수\s*의견\s*[\]】])$")
 _DQ_MINORITY_HEAD_RE = re.compile(
     r"(?:[가-힣]{2,4}\s*(?:은|는)\s*)?다음과\s*같(?:은|이)\s*(?:반대|별개|보충|소수)\s*의견"
-    r"|(?:^|(?<=[\s.。:\])】]))(?:반대|별개|소수|보충)\s*의견\s*(?:은|는|:)"
+    r"|아래와\s*같은\s*(?:반대|별개|보충|소수)\s*의견"
+    r"|(?:반대|별개|보충|소수)\s*의견을\s*(?:밝|개진|표시|낸)"
+    r"|(?:^|[\]】]|\d+\.)\s*(?:반대|별개|소수|보충)\s*의견\s*(?:은|는|:)"   # bare heading: field start, after a heading/number
     r"|【\s*대법(?:관|원\s*판사)[^】]{0,40}의견\s*】"
-    r"|대법(?:관|원\s*판사)\s*(?!전원)[가-힣]{2,4}(?:\s*[,，ㆍ·]\s*[가-힣]{2,4})*\s*의?\s*의견\s*:")
+    r"|대법(?:관|원\s*판사)\s*(?!전원)[가-힣]{2,4}(?:\s*[,，ㆍ·]\s*[가-힣]{2,4})*\s*의?\s*의견\s*:"
+    r"|대법(?:관|원\s*판사)\s*(?!전원)[가-힣]{2,4}(?:\s*[,，ㆍ·]\s*[가-힣]{2,4})*의\s*의견(?!\s*[이은을에과와으도가])")
 
 
 def _dq_role(text: str, pos: int) -> str:
-    """:func:`opinion_role` plus the minority headings of ``_DQ_MINORITY_HEAD_RE``; the last heading before ``pos``
-    decides."""
-    last, role = -1, "majority"
+    """'majority' or 'minority' at ``pos`` for this field: the minority headings of :func:`opinion_role` and of
+    ``_DQ_MINORITY_HEAD_RE`` open a minority section; only an exact ``[다수의견]`` bracket returns to the majority (a
+    bracket such as "[다수의견의 문제점]" inside a dissent does not). The last heading before ``pos`` decides."""
+    events = [(m.start(), "majority") for m in _DQ_MAJORITY_HEAD_RE.finditer(text, 0, pos)]
     for m in _OPINION_HEAD_RE.finditer(text, 0, pos):
         b = m.group("b")
-        last, role = m.start(), ("majority" if b is not None and "다수" in b and not re.search(r"반대|별개|보충|소수", b)
-                                 else "minority")
-    for m in _DQ_MINORITY_HEAD_RE.finditer(text, 0, pos):
-        if m.start() > last:
-            last, role = m.start(), "minority"
-    return role
+        if b is None or re.search(r"반대|별개|보충|소수", b):
+            events.append((m.start(), "minority"))
+    events += [(m.start(), "minority") for m in _DQ_MINORITY_HEAD_RE.finditer(text, 0, pos)]
+    return max(events)[1] if events else "majority"
 
 
 def _dq_gap_ok(text: str, he: int, vs: int) -> bool:
-    """Review M2: only citation filler between case numbers, and only filler, particles, list closers and the scope
-    clause between the last case number and the verb."""
+    """Review M2: only citation filler between case numbers (``_DQ_MID_GAP_RE``), and the citation tail, a list closer,
+    a particle, "본 판결로서", the scope clause, 이를 and 모두 between the last case number and the verb."""
     parts, at = [], he
     for m in CASE_RE.finditer(text, he, vs):
         parts.append(text[at:m.start()])
         at = m.end()
     last = text[at:vs]
     return (all(_DQ_MID_GAP_RE.fullmatch(p) for p in parts) and bool(_DQ_LAST_GAP_RE.fullmatch(last)))
+
+
+def _dq_prefix_ok(text: str, s: int, tokens: list, i: int) -> bool:
+    """Review M3: the part of the sentence before the run of case numbers holding ``tokens[i]`` (numbers joined by
+    citation filler only) is a connective, "종전의/기존의/위" and a citation head, nothing else."""
+    j = i
+    while j > 0 and _DQ_MID_GAP_RE.fullmatch(text, tokens[j - 1].end(), tokens[j].start()):
+        j -= 1
+    return bool(_DQ_PREFIX_RE.fullmatch(text, s, tokens[j].start()))
 
 
 def _dq_sentence(text: str, pos: int, lo: int = 0) -> tuple[int, int]:
@@ -700,16 +724,25 @@ def _dq_names_case(text: str, s: int, e: int, keys: set) -> bool:
     its change verb? True only when a token whose parsed key equals one of ``keys`` (any number of a joined case) is
     followed by a sentence-final declaration (``_DQ_FINAL_RE``, nothing after it but the end), the gap between them
     passes the whitelist (:func:`_dq_gap_ok`, so no negation, keep, basis, standard or exception wording can sit
-    there), nothing before the token makes another speaker the subject (``_DQ_NOT_COURT_RE``) and both are in the
-    majority opinion (:func:`_dq_role`). Anything else, including a number only implied by "등", is False."""
+    there), the part before the token's run of case numbers passes the prefix whitelist (:func:`_dq_prefix_ok`; the
+    ``_DQ_NOT_COURT_RE`` blacklist is kept as well) and both are in the majority opinion (:func:`_dq_role`). Anything
+    else, including a number only implied by "등", is False."""
     seg = text[s:e]
-    for m in CASE_RE.finditer(text, s, e):
+    # a sentence cut off at a citation's ")." / "참조)」" or at a "[n]" marker may be the tail of a longer sentence
+    # (whose subject is not known): only a sentence after the field start, "다.", "。", a 【…】 heading or [다수의견]
+    # can name the case
+    prev = text[:s].rstrip()
+    if prev and not (prev.endswith(("다.", "。")) or _DQ_STRONG_HEAD_END_RE.search(prev)):
+        return False
+    tokens = list(CASE_RE.finditer(text, s, e))
+    for i, m in enumerate(tokens):
         year, kind = norm_year(m.group(1)), m.group(2)
         nums = [int(m.group(3))] + [int(n) for n in _NUM_RE.findall(m.group(4) or "")]
         if not any((year, kind, n) in keys for n in nums):
             continue
         hs, he = m.start(), m.end()
-        if _dq_role(text, hs) != "majority" or _DQ_NOT_COURT_RE.search(text, s, hs):
+        if (_dq_role(text, hs) != "majority" or _DQ_NOT_COURT_RE.search(text, s, hs)
+                or not _dq_prefix_ok(text, s, tokens, i)):
             continue
         for v in _DQ_VERB_RE.finditer(text, he, e):
             fin = _DQ_FINAL_RE.match(text, v.start())
