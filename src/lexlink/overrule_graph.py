@@ -107,11 +107,12 @@ def _int(v: Any) -> Optional[int]:
 
 
 def _prec_seq(v: Any) -> Optional[str]:
-    """The overruling decision's 판례일련번호 (#159): digits only (a JSON string or a non-bool int), else None."""
+    """The overruling decision's 판례일련번호 (#159): 1-12 digits without a leading zero (a JSON string or a non-bool
+    int), else None."""
     if isinstance(v, int) and not isinstance(v, bool):
         v = str(v)
     v = _s(v)
-    return v if re.fullmatch(r"\d{1,12}", v) else None
+    return v if re.fullmatch(r"[1-9]\d{0,11}", v) else None
 
 
 def _span(v: Any) -> Optional[dict]:

@@ -1122,6 +1122,18 @@ def _one_id(rows: list[dict], date: str) -> Optional[str]:
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def _edge_seq(ing: dict, known_ids: Optional[dict]) -> str:
+    """The edge's ``overruling.prec_seq`` (#159), or "" when the response maps that id to other case numbers only
+    (the id and the edge's case number disagree: the case number stays the key, so ``prec_search`` decides)."""
+    seq = _id(ing.get("prec_seq"))
+    if not seq:
+        return ""
+    id_keys = {k for k in (known_ids or {}) for r in _known_rows(known_ids, k) if r["id"] == seq}
+    if id_keys and not id_keys & set(parse_case_numbers(str(ing.get("case_no") or ""))):
+        return ""
+    return seq
+
+
 def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> list[dict]:
     """Next steps for dataset edges: each edge's overruling decision. ``known_ids`` (:func:`response_ids`) gives its
     id only when the rows of the same case number leave exactly one id after the date filter (:func:`_one_id`);
@@ -1136,7 +1148,7 @@ def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> 
         rows = [r for k in parse_case_numbers(case_no) for r in _known_rows(known_ids, k)]
         # #159: the edge's own 판례일련번호 (overruling.prec_seq) when no response row settles the id; a row-resolved
         # id keeps priority and the S4 rule (_one_id) is unchanged
-        pid = _one_id(rows, normalize_date(ing.get("decided_on"))) or _id(ing.get("prec_seq")) or None
+        pid = _one_id(rows, normalize_date(ing.get("decided_on"))) or _edge_seq(ing, known_ids) or None
         scanned = any(r.get("scanned") for r in rows if r["id"] == pid) if pid else False
         if e.get("status") == "manual":
             body, offset = _manual_page(e)

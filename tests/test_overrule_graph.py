@@ -1170,7 +1170,8 @@ def _seq_ing(seq, case_no="2013므2250", decided_on="2014-07-16"):
 
 
 @pytest.mark.parametrize("seq,want", [("999", "999"), (999, "999"), (" 187486 ", "187486"), ("", None), (None, None),
-                                      ("abc", None), ("12a", None), (True, None), (1.5, None), ("1" * 13, None)])
+                                      ("abc", None), ("12a", None), (True, None), (1.5, None), ("1" * 13, None),
+                                      ("0", None), ("0123", None), (0, None), (-5, None), ("1" * 12, "1" * 12)])
 def test_loader_keeps_a_usable_prec_seq_only(monkeypatch, tmp_path, seq, want):
     monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source", overruling=_seq_ing(seq)))))
     ing = og.dataset_check([KEY], ps.NONE_FOUND)["edges"][0]["overruling"]
@@ -1202,6 +1203,20 @@ def test_a_response_resolved_id_still_wins_over_the_edge_id(monkeypatch, tmp_pat
     assert ps.edge_next_steps([e("2020-01-01")], known)[0]["args"]["id"] == "12"
     assert ps.edge_next_steps([e(None)], known)[0]["args"]["id"] == "77"          # two ids left
     assert ps.edge_next_steps([e("2019-01-01")], known)[0]["args"]["id"] == "77"  # no row of that date
+
+
+def test_an_edge_id_the_response_gives_to_another_case_is_dropped():
+    # S2a: the response holds the edge's prec_seq as the id of another case number: the id and the edge disagree, so
+    # the case number (the key) decides through prec_search
+    edge_ = {"overruling": {**_ing("2015다1"), "prec_seq": "77"}, "paths": ["ref_mark"], "status": "single_source"}
+    other = ps.response_ids([{"case_number": "2016다9", "id": "77", "decision_date": "20160101"}])
+    assert ps.public_steps(ps.edge_next_steps([edge_], other))[0]["tool"] == "prec_search"
+    # the same id mapped to the edge's own number (also as a joined number) keeps it
+    own = ps.response_ids([{"case_number": "2014다3, 2015다1", "id": "77", "decision_date": "20150101"}])
+    assert ps.edge_next_steps([edge_], own)[0]["args"]["id"] == "77"
+    # an id the response does not hold at all is kept (#159)
+    assert ps.edge_next_steps([edge_], other | ps.response_ids([]))[0]["tool"] == "prec_search"
+    assert ps.edge_next_steps([edge_], {})[0]["args"]["id"] == "77"
 
 
 @pytest.mark.parametrize("seq", [None, "", "None", "  "])
