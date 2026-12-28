@@ -599,6 +599,10 @@ def test_e2e_unverified_edge_gives_ambiguous(monkeypatch, tmp_path, fake_upstrea
     assert c["overruled"]["dataset_check"]["status"] == "dataset_needs_check"
 
 
+NOT_IN_2013 = (" 이번 조회에서 읽은 2013므2250 판결의 변경·폐기 문장(next_step[].declaration_quote)에는 "
+               "이 사건번호가 적혀 있지 않습니다(확인 필요).")
+
+
 def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     st, _ = status
     base = st(case_number="92다17754")
@@ -613,15 +617,17 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     nxt = out.pop("next_step")
     # #160: 2013므2250 was read in this call, so its entry quotes its declaration sentence; a generic one names no case
     q = nxt[0].pop("declaration_quote")
-    assert q["names_this_case"] is False and q["source_id"] == "187486" and q["text"].endswith("이를 모두 변경한다.")
+    assert (q["case_number_in_sentence"], q["target_confirmed"]) == (False, False)
+    assert q["source_id"] == "187486" and q["text"].endswith("이를 모두 변경한다.")
     assert nxt == [step] and "next_step" not in base
-    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence (#157: and the manual-edge check)
+    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence (#157: and the manual-edge check;
+    # #160 rule revision 4: and what the quote shows)
     hint = (' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
             "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요. "
             "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요.")
     assert out["statement"] == base["statement"] + (
         " 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 확인 전 변경 기록(등급 needs_check)이 있습니다"
-        "(status dataset_needs_check) — 원문을 확인하세요(확인 필요)." + hint)
+        "(status dataset_needs_check) — 원문을 확인하세요(확인 필요)." + NOT_IN_2013 + hint)
     assert ds["statement"].endswith(hint) and "적었는지" not in out["statement"]
     assert {**out, "statement": base["statement"]} == base and out["overruling_status"] != ps.OVERRULED_FOUND
     assert ds["status"] == "dataset_needs_check" and ds["edges"][0]["manual"]["by"] == "user"
@@ -649,8 +655,10 @@ def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tm
     nxt = ("" if ds_status == "conflict_in_dataset" else
            f' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 {check}'
            " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요.")
+    quote = "" if ds_status == "conflict_in_dataset" else NOT_IN_2013   # #160: the read decision's generic sentence
     assert out["statement"] == base["statement"] + (
-        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요)." + nxt)
+        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요)."
+        + quote + nxt)
     assert ("next_step" in out) is bool(nxt) and "next_step" not in base
     assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
     get_cache().invalidate()
