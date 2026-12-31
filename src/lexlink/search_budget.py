@@ -700,8 +700,15 @@ def _noted(res: dict, make_note) -> dict:
 
 
 def is_whole_or_unset(max_chars: Any) -> bool:
-    """max_chars not given, or 0 / "0" (#161: the whole law at once): not a paging argument."""
-    return max_chars is None or str(max_chars).strip() == "0"
+    """max_chars not given, or 0 / "0" / 0.0 (#161: the whole law at once): not a paging argument.
+    The value is read as an integer the way the tool's validation does (guards._int_arg)."""
+    if max_chars is None:
+        return True
+    from .guards import _int_arg
+    try:
+        return _int_arg(max_chars, "max_chars") == 0
+    except ValueError:   # not an integer: the tool rejects it; it is not the whole-law opt-in
+        return False
 
 
 def whole_text_noted(tool: str, res: dict, limit: Optional[int], fallback: bool = False) -> dict:

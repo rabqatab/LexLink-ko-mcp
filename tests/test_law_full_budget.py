@@ -216,6 +216,10 @@ def test_articles_fit_but_buchik_over_budget(call, tool, extra, sections):
     get_cache().invalidate()
     page = call(tool, mst="1", **kw, offset=0, **extra)
     assert text_len(out) <= 45_000 and "next_offset" not in out
+    # LexAgent reads "no offset, truncated !== true, no next_offset" as the whole law: a capped answer
+    # that leaves anything out must say truncated: true (as the offset=0 page with dropped extras does)
+    assert out["truncated"] is True and page["truncated"] is True
+    assert [d["field"] for d in out["truncated_detail"]] == ["조문단위", "부칙"]
     assert out["statement"] == page["statement"] and "전체" in out["statement"] and "한 쪽" in out["statement"]
     assert "일부만" not in out["statement"]
     assert _without(out, "size_note") == _without(page, "size_note")
@@ -234,7 +238,7 @@ def test_omitted_sections_capped_like_full(call, tool, extra):
     full = call(tool, mst="1", sections="full", **extra)
     get_cache().invalidate()
     page = call(tool, mst="1", offset=0, **extra)
-    assert text_len(out) <= 45_000 and "lexlink_toc" not in out
+    assert text_len(out) <= 45_000 and "lexlink_toc" not in out and out["truncated"] is True
     assert _without(out, "size_note") == _without(page, "size_note")
     assert _without(out, "statement") == _without(full, "statement")
     assert out["dropped_annexes"] and "max_chars=0" in out["size_note"]
@@ -332,5 +336,8 @@ def test_string_zero_is_not_paging():
     from lexlink import statements
     from lexlink.search_budget import is_whole_or_unset
     assert is_whole_or_unset("0") and is_whole_or_unset(0) and is_whole_or_unset(None)
-    assert not is_whole_or_unset(20000)
+    assert is_whole_or_unset(0.0) and is_whole_or_unset(" 0 ")
+    assert not is_whole_or_unset(20000) and not is_whole_or_unset(20000.0)
+    assert not is_whole_or_unset(0.5) and not is_whole_or_unset("x") and not is_whole_or_unset(True)
+    assert not statements._paging_args({"max_chars": 0.0})
     assert not statements._paging_args({"max_chars": "0"}) and statements._paging_args({"max_chars": 1000})
