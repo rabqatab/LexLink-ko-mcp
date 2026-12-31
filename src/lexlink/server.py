@@ -169,7 +169,7 @@ whole, a longer one comes back as a brief view (`truncated: true`, `full_body_ch
 Omit `sections` for case law: the size-based default returns the whole body when it is short and the
 brief view when it is long. `sections="summary"` (case law only) returns the fields WITHOUT the body
 (metadata and headnotes only, so it cannot be used to read or cite a judgment); `sections="brief"` forces
-the brief view. `sections="full"` returns everything exactly as sent; add `offset`/`max_chars` (characters,
+the brief view. `sections="full"` returns everything as sent (laws over 45,000 chars: the first page; `max_chars=0` = all); add `offset`/`max_chars` (characters,
 1000..24000) to read a long text page by page, following `next_offset`. Laws: omit `jo` and a long law
 returns a table of contents (`lexlink_toc`); use `jo` for one article.
 

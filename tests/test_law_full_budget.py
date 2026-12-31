@@ -189,3 +189,148 @@ def test_one_unit_over_budget_keeps_one_unit(call):
     _serve(json.dumps({"법령": {"기본정보": {"법령명_한글": "합성대조법"}, "조문": {"조문단위": units}}}, ensure_ascii=False))
     out = call("law_service", mst="1", sections="full", offset=0, max_chars=24000)
     assert len(_units_of(out)) == 1 and out["next_offset"] == 1
+
+
+# ---------------------------------------------------------------- #161 review follow-ups
+
+def few_units_big_buchik(n_units=19, buchik_chars=60_000, buchik_text=None) -> str:
+    units = [{"조문번호": str(i), "조문여부": "조문", "조문제목": f"제목{i}",
+              "조문내용": f"제{i}조(제목{i}) " + "가" * 200} for i in range(1, n_units + 1)]
+    text = buchik_text if buchik_text is not None else "부" * buchik_chars
+    return json.dumps({"법령": {"기본정보": {"법령명_한글": "합성부칙법"}, "조문": {"조문단위": units},
+                              "부칙": {"부칙단위": [{"부칙내용": text}]}}}, ensure_ascii=False)
+
+
+def _without(res, *keys):
+    return {k: v for k, v in res.items() if k not in keys}
+
+
+@pytest.mark.parametrize("tool,extra", TOOLS)
+@pytest.mark.parametrize("sections", ["full", None])
+def test_articles_fit_but_buchik_over_budget(call, tool, extra, sections):
+    """S1: the articles fit one page, 부칙 pushes the answer over 45K: no next_offset, the statement is
+    the offset=0 call's ("조문 본문 전체(N자, 한 쪽)"), the size_note says 부칙 were left out."""
+    _serve(few_units_big_buchik())
+    kw = {"sections": sections} if sections else {}
+    out = call(tool, mst="1", **kw, **extra)
+    get_cache().invalidate()
+    page = call(tool, mst="1", **kw, offset=0, **extra)
+    assert text_len(out) <= 45_000 and "next_offset" not in out
+    assert out["statement"] == page["statement"] and "전체" in out["statement"] and "한 쪽" in out["statement"]
+    assert "일부만" not in out["statement"]
+    assert _without(out, "size_note") == _without(page, "size_note")
+    assert "부칙·별표 등 조문 외 부분은 생략함" in out["size_note"] and "max_chars=0" in out["size_note"]
+    assert "이어 받기" not in out["size_note"]
+    assert "부칙" not in json.loads(out["raw_content"])["법령"]
+
+
+@pytest.mark.parametrize("tool,extra", TOOLS)
+def test_omitted_sections_capped_like_full(call, tool, extra):
+    """S2: sections omitted, article text within 20K but a large 별표: the same first page as full."""
+    _serve(meta_law(n_units=40, per=120, annexes=60))
+    assert sizing.law_article_chars(StubClient.payload["law"]) <= sizing.AUTO_BRIEF_THRESHOLD
+    out = call(tool, mst="1", **extra)
+    get_cache().invalidate()
+    full = call(tool, mst="1", sections="full", **extra)
+    get_cache().invalidate()
+    page = call(tool, mst="1", offset=0, **extra)
+    assert text_len(out) <= 45_000 and "lexlink_toc" not in out
+    assert _without(out, "size_note") == _without(page, "size_note")
+    assert _without(out, "statement") == _without(full, "statement")
+    assert out["dropped_annexes"] and "max_chars=0" in out["size_note"]
+    get_cache().invalidate()
+    assert call(tool, mst="1", max_chars=0, **extra)["raw_content"] == StubClient.payload["law"]
+
+
+@pytest.mark.parametrize("tool,extra", TOOLS)
+def test_omitted_sections_small_law_unchanged(call, tool, extra):
+    raw = small_law()
+    _serve(raw)
+    out = call(tool, mst="1", **extra)
+    assert list(out)[0] == "statement"
+    assert _without(out, "statement") == {"status": "ok", "request_id": "r", "upstream_type": "JSON", "raw_content": raw}
+
+
+def test_whole_hint_names_size_and_warns(call):
+    """S4: the page's hint and the left-out note give the whole size and warn about client limits."""
+    _serve(meta_law())
+    page = call("law_service", mst="1", sections="full", offset=0, max_chars=5000)
+    get_cache().invalidate()
+    whole = call("law_service", mst="1", sections="full", max_chars=0)
+    n = text_len(whole)   # the size the max_chars=0 call actually sends
+    assert f"max_chars=0이면 전체({n:,}자, 클라이언트 한도를 넘을 수 있음)를 한 번에 받습니다." in page["truncated_note"]
+    assert f"max_chars=0(전체 {n:,}자, 클라이언트 한도를 넘을 수 있음)으로만" in page["truncated_detail"][1]["note"]
+
+
+@pytest.mark.parametrize("n", range(40_000, 46_000, 300))
+def test_unpaged_answer_as_sent_within_hard_limit(call, n):
+    """N1: around the threshold the answer as sent (statement and size_note included) is <= 45,000."""
+    _serve(few_units_big_buchik(buchik_chars=n))
+    assert text_len(call("law_service", mst="1", sections="full")) <= 45_000
+
+
+def test_give_up_buchik_when_one_unit_does_not_fit_with_it(call):
+    """S5: a 부칙 that fits max_chars by characters but not the hard limit once escaped is left out
+    of the first page; the walk still delivers every unit once."""
+    raw = few_units_big_buchik(n_units=40, buchik_text='"\n' * 7_500)   # 15,000 chars, ~60K escaped
+    _serve(raw)
+    full = json.loads(raw)["법령"]["조문"]["조문단위"]
+    response = {"status": "ok", "request_id": "r", "upstream_type": "JSON", "raw_content": raw}
+    assert "부칙" in json.loads(sizing.page_law(response, 0, 20000)["raw_content"])["법령"]  # planned with it
+    pages, off = [], 0
+    while off is not None:
+        res = call("law_service", mst="1", sections="full", offset=off, max_chars=20000)
+        assert text_len(res) <= 45_000
+        pages.append(res)
+        off = res.get("next_offset")
+    assert "부칙" not in json.loads(pages[0]["raw_content"])["법령"]
+    assert pages[0]["truncated_detail"][1]["field"] == "부칙"
+    assert [u for p in pages for u in _units_of(p)] == full
+
+
+def test_fit_failure_serves_the_planned_page(call, monkeypatch):
+    """S5: an exception inside the size fit serves the page as max_chars alone plans it."""
+    _serve(meta_law())
+    response = {"status": "ok", "request_id": "r", "upstream_type": "JSON", "raw_content": StubClient.payload["law"]}
+    planned = sizing.page_law(response, 0, 24000)
+
+    def boom(*a, **k):
+        raise RuntimeError("fit")
+    monkeypatch.setattr(sizing, "_fit_law_end", boom)
+    out = call("law_service", mst="1", sections="full", offset=0, max_chars=24000)
+    assert out["status"] == "ok" and out["raw_content"] == planned["raw_content"]
+    assert out["next_offset"] == planned["next_offset"]
+
+
+def test_unpaged_size_check_failure_serves_whole(call, monkeypatch):
+    """S5: an exception in the unpaged size check serves the whole law as before."""
+    from lexlink import search_budget
+    raw = meta_law()
+    _serve(raw)
+
+    def boom(*a, **k):
+        raise RuntimeError("size")
+    monkeypatch.setattr(search_budget, "whole_text_noted", boom)
+    out = call("law_service", mst="1", sections="full")
+    assert out["status"] == "ok" and out["raw_content"] == raw and "next_offset" not in out
+
+
+@pytest.mark.parametrize("sections", ["full", None])
+def test_no_article_units_served_whole(call, sections):
+    """S5: a large body without 조문단위 cannot be paged: served whole as before."""
+    raw = json.dumps({"법령": {"기본정보": {"법령명_한글": "합성별표법"},
+                              "별표": {"별표단위": [{"별표번호": "0001", "별표내용": [["가" * 60_000]]}]}}},
+                     ensure_ascii=False)
+    _serve(raw)
+    kw = {"sections": sections} if sections else {}
+    out = call("law_service", mst="1", **kw)
+    assert out["status"] == "ok" and out["raw_content"] == raw and "next_offset" not in out
+
+
+def test_string_zero_is_not_paging():
+    """N4: max_chars "0" is the whole-law opt-in, not a paging argument."""
+    from lexlink import statements
+    from lexlink.search_budget import is_whole_or_unset
+    assert is_whole_or_unset("0") and is_whole_or_unset(0) and is_whole_or_unset(None)
+    assert not is_whole_or_unset(20000)
+    assert not statements._paging_args({"max_chars": "0"}) and statements._paging_args({"max_chars": 1000})

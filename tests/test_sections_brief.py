@@ -751,7 +751,8 @@ def test_paged_law_without_annex_keeps_old_note(call):
     raw["법령"]["부칙"] = {"부칙단위": [{"부칙내용": "부" * 9000}]}
     StubClient.payload["law"] = json.dumps(raw, ensure_ascii=False)
     out = call("law_service", mst="1", sections="full", max_chars=5000)
-    assert out["truncated_detail"][1]["note"] == '쪽에 담기지 않아 생략함: sections="full", max_chars=0으로만 받을 수 있음'
+    assert out["truncated_detail"][1]["note"].startswith('쪽에 담기지 않아 생략함: sections="full", max_chars=0(전체 ')  # #161
+    assert out["truncated_detail"][1]["note"].endswith("자, 클라이언트 한도를 넘을 수 있음)으로만 받을 수 있음")
     assert "dropped_annexes" not in out and "annex_as_of" not in out["truncated_note"]
     # a 별표 that fits the first page is not dropped: no hint
     raw = _annex_law([dict(_annex(1), 별표내용=[["가" * 10]])])

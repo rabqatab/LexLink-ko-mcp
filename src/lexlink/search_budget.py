@@ -699,6 +699,19 @@ def _noted(res: dict, make_note) -> dict:
     return out
 
 
+def is_whole_or_unset(max_chars: Any) -> bool:
+    """max_chars not given, or 0 / "0" (#161: the whole law at once): not a paging argument."""
+    return max_chars is None or str(max_chars).strip() == "0"
+
+
+def whole_text_noted(tool: str, res: dict, limit: Optional[int], fallback: bool = False) -> dict:
+    """A whole-text answer as sent: with a leading ``size_note`` when over the soft ``limit``."""
+    if limit is None or text_len(res) <= limit:
+        return res
+    rec = recommend_max_chars(limit, _chars_per_text_char(res))
+    return _noted(res, lambda size: full_text_note(limit, size, rec, tool, fallback))
+
+
 def full_text_sized(tool: str, fn):
     """Service tools with offset/max_chars paging: a whole-text answer over the soft limit keeps
     everything and gains a ``size_note`` (after ``statement``) naming the paging arguments.
@@ -711,7 +724,7 @@ def full_text_sized(tool: str, fn):
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        explicit = args.get("offset") is not None or args.get("max_chars") not in (None, 0)  # 0: whole law (#161)
+        explicit = args.get("offset") is not None or not is_whole_or_unset(args.get("max_chars"))
         if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
             if "size_note" in res:
                 return res
@@ -740,10 +753,7 @@ def full_text_sized(tool: str, fn):
         if res.get("next_offset") is not None or "size_note" in res or "lexlink_toc" in res or args.get("jo"):
             return res  # a page, a table of contents or one article: offset paging does not apply
         try:
-            if text_len(res) <= limit:
-                return res
-            rec = recommend_max_chars(limit, _chars_per_text_char(res))
-            return _noted(res, lambda size: full_text_note(limit, size, rec, tool, fallback))
+            return whole_text_noted(tool, res, limit, fallback)
         except Exception:
             logger.warning("size note skipped for %s", tool, exc_info=True)
             return res

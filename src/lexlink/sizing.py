@@ -866,19 +866,36 @@ def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
 
 
 PAGE_FIT_RESERVE = 1_000   # #161: room left under the hard limit for the size_note the wrapper may add
-WHOLE_LAW_HINT = 'sections="full", max_chars=0이면 전체를 한 번에 받습니다.'
-DROPPED_EXTRA_NOTE = '쪽에 담기지 않아 생략함: sections="full", max_chars=0으로만 받을 수 있음'
+WHOLE_WARN = "클라이언트 한도를 넘을 수 있음"
 
 
-def whole_law_cap_note(size: int, limit: int, next_offset: Optional[int]) -> str:
-    """#161: the size_note of an unpaged sections="full" answer served as its first page."""
-    nxt = f" 이어 받기: offset={next_offset}, max_chars={DEFAULT_PAGE_CHARS}." if next_offset is not None else ""
-    return (f"법령 전체가 {size:,}자로 크기 기준({limit:,}자)을 넘어 첫 쪽(offset=0, max_chars={DEFAULT_PAGE_CHARS})만 "
-            f"실었습니다.{nxt} 조문 하나는 jo, 전체를 한 번에 받으려면 sections=\"full\", max_chars=0.")
+def whole_law_hint(whole: int) -> str:
+    """#161: the last sentence of a law page's truncated_note (``whole``: the whole answer's size)."""
+    return f'sections="full", max_chars=0이면 전체({whole:,}자, {WHOLE_WARN})를 한 번에 받습니다.'
+
+
+def dropped_extra_note(whole: int) -> str:
+    return f'쪽에 담기지 않아 생략함: sections="full", max_chars=0(전체 {whole:,}자, {WHOLE_WARN})으로만 받을 수 있음'
+
+
+def whole_law_cap_note(size: int, limit: int, page: dict) -> str:
+    """#161: the size_note of an unpaged law answer (sections "full" or omitted) served as its first page."""
+    next_offset = page.get("next_offset")
+    dropped = len(page.get("truncated_detail") or []) > 1
+    if next_offset is not None:
+        head = (f"첫 쪽(offset=0, max_chars={DEFAULT_PAGE_CHARS})만 실었습니다. "
+                f"이어 받기: offset={next_offset}, max_chars={DEFAULT_PAGE_CHARS}.")
+    else:
+        head = f"조문만 한 쪽(offset=0, max_chars={DEFAULT_PAGE_CHARS}과 같음)에 실었습니다."
+    left = (" 부칙·별표 등 조문 외 부분은 생략함(truncated_detail 참조"
+            + (", 별표는 dropped_annexes의 annex_as_of로 하나씩" if page.get("dropped_annexes") else "") + ").") if dropped else ""
+    return (f"법령 전체가 {size:,}자로 크기 기준({limit:,}자)을 넘어 {head}{left} 조문 하나는 jo, "
+            f"전체({size:,}자, {WHOLE_WARN})를 한 번에 받으려면 sections=\"full\", max_chars=0.")
 
 
 def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None,
-             ef_yd: Any = None, fit_chars: Optional[int] = None, final=None) -> dict:
+             ef_yd: Any = None, fit_chars: Optional[int] = None, final=None,
+             whole_chars: Optional[int] = None) -> dict:
     """One page of 조문단위 (whole units that fit in ``max_chars``), upstream structure kept.
 
     The non-article keys (부칙, 별표 ...) go on the first page only, and only when they fit the
@@ -913,6 +930,8 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
     parent_items = list(parent.items())   # key order kept whether or not the extras ride along
     src = _parse_json(response["raw_content"])
     full_chars = count_text_chars(src)
+    from .search_budget import text_len
+    whole = whole_chars if whole_chars is not None else text_len(response)   # what max_chars=0 sends
 
     def plan(include_extra: bool) -> int:
         budget = limit - (extra_chars if include_extra else 0)
@@ -946,11 +965,11 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
                 out["truncated_note"] = (
                     f"조문단위 {start + 1}~{end}번째 쪽입니다. "
                     + (f"이어 받기: offset={end}. " if end < len(units) else "마지막 쪽입니다. ")
-                    + WHOLE_LAW_HINT
+                    + whole_law_hint(whole)
                 )
                 out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
                 if dropped_first:
-                    note = DROPPED_EXTRA_NOTE
+                    note = dropped_extra_note(whole)
                     if annex_hint:
                         note += ". " + annex_hint["note"]
                         out["dropped_annexes"] = annex_hint["annexes"]
@@ -982,8 +1001,8 @@ def _fit_law_end(make_build, plan, final, include_extra: bool, start: int, end: 
     ``target``; the page as planned when it already fits. 부칙/별표 are given up before the last unit."""
     from .search_budget import text_len
 
-    def size(build, e: int) -> int:
-        out = build(e)
+    def size(page_of, e: int) -> int:
+        out = page_of(e)
         return text_len(final(out) if final else out)
 
     build = make_build(include_extra)
