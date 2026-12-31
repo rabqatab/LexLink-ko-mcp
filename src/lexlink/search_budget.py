@@ -424,6 +424,10 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
     elif tool == "prec_search" and isinstance(body.get("case_type_filter"), dict):
         why = ("case_type 필터 결과는 page/display로 나눌 수 없습니다(page는 업스트림 100행 단위). "
                "나머지는 curt/prnc_yd 등으로 범위를 좁혀 받으세요.")
+    elif tool == "prec_search" and body.get("exact_case_number_moved") is True:
+        # #153: prec_search moved exact nb rows to the front (its explicit flag; grouping alone also breaks the
+        # rank order, so the ranks are not read here); an offset continuation would skip the rows they displaced
+        why = "이 쪽은 사건번호가 정확히 일치하는 행을 앞으로 옮겨 업스트림 순서가 아니므로, 작은 display로 이어 받으면 행이 빠질 수 있습니다."
     elif _reranked(rows) and (tool in NO_WINDOW_TOOLS or display > OVER_FETCH_WINDOW
                                or (page >= 2 and display >= OVER_FETCH_WINDOW)):
         # ranked within this one upstream page; smaller pages rank another set (the first-100 window, or
@@ -448,7 +452,7 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
         nxt = rf = None
         if not why:
             nxt = next_hint((page - 1) * display + n, n)
-        elif why.startswith("이 쪽은 관련도"):
+        elif why.startswith(("이 쪽은 관련도", "이 쪽은 사건번호")):
             rf = refetch_hint(page, display, n, served_rows)
         out["rows_returned"] = n
         out["rows_omitted"] = len(rows) - n
@@ -462,7 +466,8 @@ def _shrink(tool: str, result: dict, args: dict, has_display: bool, soft: Option
             tail = f"다음: page={nxt['page']}, display={nxt['display']}" + (
                 f"(앞 {nxt['overlap_rows']}건은 이미 받은 행과 겹침)" if nxt.get("overlap_rows") else "")
         elif rf:
-            sort_txt = "sort를 지정해 다시 조회하거나 " if tool in SORT_DISABLES_RANKING else ""
+            sort_txt = ("sort를 지정해 다시 조회하거나 " if tool in SORT_DISABLES_RANKING and why.startswith("이 쪽은 관련도")
+                        else "")
             tail = (why + f" 이 쪽의 행(업스트림 {rf['rows_from']}~{rf['rows_to']}번째)을 모두 받으려면 {sort_txt}"
                     f"page={rf['page']}부터 {rf['page'] + rf['pages'] - 1}까지 display={rf['display']}로 받으세요"
                     "(이미 받은 행과 앞뒤 행 포함).")

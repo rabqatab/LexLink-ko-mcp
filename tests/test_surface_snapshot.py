@@ -68,6 +68,10 @@ ALLOWED_DIFFS |= {("tools/list", "tools", t, "description")
 # #124: article_penalties gained the optional `as_of` parameter (and its description line); annex_as_of is new.
 ALLOWED_DIFFS |= {("tools/list", "tools", "article_penalties", "inputSchema", "properties", "as_of"),
                   ("tools/list", "tools", "article_penalties", "_meta", "lexlink/policy", "notes")}
+# #153: prec_status's target lookup reads up to 2 more nb pages (policy notes: 사건번호 확인 1~4; maximum unchanged).
+ALLOWED_DIFFS |= {("tools/list", "tools", "prec_status", "_meta", "lexlink/policy", "notes"),
+                  ("tools/list", "tools", "prec_search", "description"),   # nb: exact_case_number_match line
+                  ("tools/list", "tools", "citation_verdicts", "_meta", "lexlink/policy", "notes")}   # 판례 1~6회
 
 
 def _diff(a, b, path=()):

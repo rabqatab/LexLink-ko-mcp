@@ -178,12 +178,14 @@ def normalize_case_number(value, name: str = "nb") -> Optional[str]:
     return f"{m.group(1)}{m.group(2)}{m.group(3)}" if m else s
 
 
-def check_nb_exactness(response: dict, nb: Optional[str]) -> dict:
+def check_nb_exactness(response: dict, nb: Optional[str], is_exact=None, no_hit_warning: Optional[str] = None) -> dict:
     """The upstream matches ``nb`` as a prefix (``2010헌바1`` returned 109 rows, first 2010헌바125).
 
     If a returned row's 사건번호 is not exactly ``nb``: keep only the exact rows in
     ``ranked_data`` when exactly one row matches (``raw_content`` is left as returned and the
     warning says so), otherwise warn and leave the rows. Nothing happens when all rows are exact.
+    ``is_exact(row)`` replaces the plain string comparison (prec_search, #153: year form, joined numbers);
+    ``no_hit_warning`` replaces the warning for a page with no exact row (prec_search's ``nb_exact_not_on_page``).
     """
     ranked = response.get("ranked_data") if isinstance(response, dict) else None
     if not nb or response.get("status") != "ok" or not isinstance(ranked, dict):
@@ -200,10 +202,12 @@ def check_nb_exactness(response: dict, nb: Optional[str]) -> dict:
         m = _CASE_NO_DASH_RE.fullmatch(value)
         return (f"{m.group(1)}{m.group(2)}{m.group(3)}" if m else value) == nb
 
-    hits = [r for r in rows if exact(r)]
+    hits = [r for r in rows if (is_exact or exact)(r)]
     if len(hits) == len(rows):
         return response
     shown = ", ".join(str(r.get("사건번호", "")) for r in rows[:5])
+    if not hits and no_hit_warning:
+        return add_warnings(response, no_hit_warning)
     if len(hits) == 1:
         ranked[key] = hits
         ranked["totalCnt"] = "1"
