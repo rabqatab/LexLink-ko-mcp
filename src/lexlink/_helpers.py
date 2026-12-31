@@ -1217,7 +1217,10 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
     ``slim_finish``: what the tool adds to the result afterwards (law: the #64 article fields), so a
     law page is fitted to the SLIM limit in its final shape."""
     from . import sizing
-    from .search_budget import search_max_chars
+    from .search_budget import search_hard_max_chars, search_max_chars, text_len
+    whole = size_mode == "law" and max_chars == 0   # #161 opt-in: the whole law, never capped
+    if whole:
+        max_chars = None
     paging = offset is not None or max_chars is not None
     is_json = response_type == "JSON"
     raw = response.get("raw_content", "")
@@ -1250,10 +1253,30 @@ def _apply_size_mode(response: dict, *, get_client, target: str, snake_params: d
                 sizing.brief_law(response, offset, mc, finish=slim_finish)))
         return sizing.brief_law(response, offset, max_chars, finish=slim_finish, fit_chars=search_max_chars(),
                                 final=_toc_final(target, slim_finish, sections, offset, max_chars))
+    ef_yd = snake_params.get("ef_yd")
+    hard = search_hard_max_chars()
     if paging:
-        _leave_page_rebuild(lambda mc: _toc_final(target, slim_finish, sections, offset, mc)(
-            sizing.page_law(response, offset, mc, finish=slim_finish, ef_yd=snake_params.get("ef_yd"))))
-        return sizing.page_law(response, offset, max_chars, finish=slim_finish, ef_yd=snake_params.get("ef_yd"))
+        # #161: the page as sent (raw_content and all fields) stays within the hard limit
+        def law_page(mc):
+            return sizing.page_law(response, offset, mc, finish=slim_finish, ef_yd=ef_yd, fit_chars=hard,
+                                   final=_toc_final(target, slim_finish, sections, offset, mc))
+        _leave_page_rebuild(lambda mc: _toc_final(target, slim_finish, sections, offset, mc)(law_page(mc)))
+        return law_page(max_chars)
+    if sections == "full" and not has_jo and not whole and hard:
+        # #161 (decision A, 2026-12-31): an unpaged whole law over the hard limit comes back as the
+        # offset=0 page of the default size, with a size_note; max_chars=0 still gives everything.
+        try:
+            size = text_len(_toc_final(target, slim_finish, sections, offset, max_chars)(response))
+        except Exception:
+            logger.warning("whole-law size check skipped", exc_info=True)
+            size = 0
+        if size > hard:
+            try:
+                page = sizing.page_law(response, 0, None, finish=slim_finish, ef_yd=ef_yd, fit_chars=hard,
+                                       final=_toc_final(target, slim_finish, sections, 0, None))
+            except ToolValidationError:   # no 조문단위 to page: served whole as before
+                return response
+            return {"size_note": sizing.whole_law_cap_note(size, hard, page.get("next_offset")), **page}
     if sections is None and not has_jo:
         chars = sizing.law_article_chars(raw)
         if chars is not None and chars > sizing.AUTO_BRIEF_THRESHOLD:

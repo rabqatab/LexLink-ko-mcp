@@ -711,7 +711,7 @@ def full_text_sized(tool: str, fn):
         if limit is None or not isinstance(res, dict) or res.get("status") != "ok":
             return res
         args = _bound_args(sig, a, kw)
-        explicit = args.get("offset") is not None or args.get("max_chars") is not None
+        explicit = args.get("offset") is not None or args.get("max_chars") not in (None, 0)  # 0: whole law (#161)
         if tool in ("law_service", "eflaw_service") and (explicit or args.get("jo")):
             if "size_note" in res:
                 return res

@@ -1082,10 +1082,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 기본정보 + a table of contents (`lexlink_toc`: 조문번호, 조문가지번호, 조문제목, 조문여부; chapter
                 headings included) with a `notice`, the same notice repeated inside raw_content as
                 `lexlink_notice`, and no article bodies. "brief" forces that view (with jo: the TOC plus the
-                requested article). "full" without offset/max_chars returns everything exactly as the upstream sent it.
+                requested article). "full" w/o paging: all, or page 1 + next_offset if over 45K chars.
             offset: Paging start (non-negative int; units are 조문단위 index with sections="full", TOC entry index
                 with "brief"). Response `next_offset` is the value for the next call; absent on the last page.
-            max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
+            max_chars: Page size in chars (code points), 1000..24000, default 20000 when paging; 0 = whole law.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
             include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;
@@ -1200,10 +1200,10 @@ For article_citation: you MUST first call eflaw_search to get the current MST (�
                 기본정보 + a table of contents (`lexlink_toc`: 조문번호, 조문가지번호, 조문제목, 조문여부; chapter
                 headings included) with a `notice`, the same notice repeated inside raw_content as
                 `lexlink_notice`, and no article bodies. "brief" forces that view (with jo: the TOC plus the
-                requested article). "full" without offset/max_chars returns everything exactly as the upstream sent it.
+                requested article). "full" w/o paging: all, or page 1 + next_offset if over 45K chars.
             offset: Paging start (non-negative int; units are 조문단위 index with sections="full", TOC entry index
                 with "brief"). Response `next_offset` is the value for the next call; absent on the last page.
-            max_chars: Page size in characters (Unicode code points), 1000..24000, default 20000 when paging.
+            max_chars: Page size in chars (code points), 1000..24000, default 20000 when paging; 0 = whole law.
                 A page holds whole 조문단위 that fit (at least one). All size fields (`full_chars`,
                 `full_body_chars`) and limits count characters, not bytes.
             include_raw: Default false: an article answer (jo given, `article` present) does not carry `raw_content`;

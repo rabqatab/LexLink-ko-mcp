@@ -290,9 +290,17 @@ def validate_size_args(sections, offset, max_chars, response_type: str, kind: st
             raise ToolValidationError(f"offset은 0 이상이어야 합니다 (offset={offset})")
     if max_chars is not None:
         max_chars = _int_arg(max_chars, "max_chars")
+        if kind == "law" and max_chars == 0:
+            # #161: the whole law in one answer (sections="full" over the 45K hard limit is paged otherwise)
+            if offset is not None or sections == "brief":
+                raise ToolValidationError(
+                    'max_chars=0(전문 한 번에)은 offset이나 sections="brief"와 함께 쓸 수 없습니다',
+                    hints=['전문을 한 번에: sections="full", max_chars=0. 나누어 받기: offset/max_chars(1000~24000)'])
+            return "full", None, 0
         if not MIN_PAGE_CHARS <= max_chars <= MAX_PAGE_CHARS:
+            range_txt = f"0(전문 한 번에) 또는 {MIN_PAGE_CHARS}~{MAX_PAGE_CHARS}" if kind == "law" else f"{MIN_PAGE_CHARS}~{MAX_PAGE_CHARS} 사이"
             raise ToolValidationError(
-                f"max_chars는 {MIN_PAGE_CHARS}~{MAX_PAGE_CHARS} 사이여야 합니다 (max_chars={max_chars}, 단위: 글자)")
+                f"max_chars는 {range_txt}여야 합니다 (max_chars={max_chars}, 단위: 글자)")
     paging = offset is not None or max_chars is not None
     if kind == "case" and paging and sections in ("summary", "brief"):
         raise ToolValidationError(

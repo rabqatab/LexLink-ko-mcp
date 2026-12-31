@@ -865,14 +865,32 @@ def _dropped_annex_hint(data: Any, ef_yd: Any = None) -> Optional[dict]:
     return {"note": note, "annexes": annexes[:DROPPED_ANNEX_CAP], "more": more, "total": len(annexes)}
 
 
+PAGE_FIT_RESERVE = 1_000   # #161: room left under the hard limit for the size_note the wrapper may add
+WHOLE_LAW_HINT = 'sections="full", max_chars=0이면 전체를 한 번에 받습니다.'
+DROPPED_EXTRA_NOTE = '쪽에 담기지 않아 생략함: sections="full", max_chars=0으로만 받을 수 있음'
+
+
+def whole_law_cap_note(size: int, limit: int, next_offset: Optional[int]) -> str:
+    """#161: the size_note of an unpaged sections="full" answer served as its first page."""
+    nxt = f" 이어 받기: offset={next_offset}, max_chars={DEFAULT_PAGE_CHARS}." if next_offset is not None else ""
+    return (f"법령 전체가 {size:,}자로 크기 기준({limit:,}자)을 넘어 첫 쪽(offset=0, max_chars={DEFAULT_PAGE_CHARS})만 "
+            f"실었습니다.{nxt} 조문 하나는 jo, 전체를 한 번에 받으려면 sections=\"full\", max_chars=0.")
+
+
 def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], finish=None,
-             ef_yd: Any = None) -> dict:
+             ef_yd: Any = None, fit_chars: Optional[int] = None, final=None) -> dict:
     """One page of 조문단위 (whole units that fit in ``max_chars``), upstream structure kept.
 
     The non-article keys (부칙, 별표 ...) go on the first page only, and only when they fit the
     budget together with at least one article; otherwise they are left out and a ``truncated_detail``
-    entry says they come only with ``sections="full"`` without paging. Under SLIM_RESPONSE the page
+    entry says they come only with ``sections="full", max_chars=0``. Under SLIM_RESPONSE the page
     also holds only as many units as the size guard keeps whole, so ``next_offset`` never skips one.
+
+    ``fit_chars`` (#161, the search hard limit): ``max_chars`` counts article text only, while the
+    page travels as ``raw_content`` (the upstream JSON with every unit's metadata keys, escaped) plus
+    the tool's fields. The answer as sent (``final``: statement included, the MCP SDK's pretty JSON)
+    is kept within ``fit_chars - PAGE_FIT_RESERVE`` by ending the page earlier (whole units, at least
+    one; 부칙/별표 are given up before the last unit). A page already within it is exactly as before.
     """
     from ._helpers import ToolValidationError
     data = _parse_json(response.get("raw_content"))
@@ -892,54 +910,94 @@ def page_law(response: dict, offset: Optional[int], max_chars: Optional[int], fi
     extra_keys = [k for k in parent if k not in ("법령키", "기본정보", "조문")]
     extra_chars = sum(count_text_chars(parent[k]) for k in extra_keys)
     first_cost = len(article_unit_text(units[start])) if units else 0
-    include_extra = bool(extra_keys) and start == 0 and extra_chars + first_cost <= limit
-    budget = limit - (extra_chars if include_extra else 0)
-    used, i = 0, start
-    while i < len(units):
-        cost = len(article_unit_text(units[i]))
-        if i > start and used + cost > budget:
-            break
-        used += cost
-        i += 1
-    if not include_extra:
-        for k in extra_keys:
-            del parent[k]
+    parent_items = list(parent.items())   # key order kept whether or not the extras ride along
     src = _parse_json(response["raw_content"])
     full_chars = count_text_chars(src)
-    dropped_first = bool(extra_keys) and start == 0 and not include_extra
-    annex_hint = _dropped_annex_hint(src, ef_yd) if dropped_first and "별표" in extra_keys else None
 
-    def build(end: int) -> dict:
-        holder["조문단위"] = units[start:end]
-        used = sum(len(article_unit_text(u)) for u in units[start:end])
-        out = dict(response)
-        out["raw_content"] = _dump(data)
-        out["full_chars"] = full_chars
-        out["full_body_chars"] = total_chars
-        if end < len(units):
-            out["next_offset"] = end
-        if start > 0 or end < len(units) or dropped_first:
-            out["truncated"] = True
-            out["truncated_fields"] = [f"조문단위: {len(units)}개 중 {start + 1}~{end}번째({used}자)만 표시"]
-            out["truncated_note"] = (
-                f"조문단위 {start + 1}~{end}번째 쪽입니다. "
-                + (f"이어 받기: offset={end}. " if end < len(units) else "마지막 쪽입니다. ")
-                + 'offset/max_chars 없이 sections="full"이면 전체를 한 번에 받습니다.'
-            )
-            out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
-            if dropped_first:
-                note = '쪽에 담기지 않아 생략함: sections="full"(offset/max_chars 없이)로만 받을 수 있음'
-                if annex_hint:
-                    note += ". " + annex_hint["note"]
-                    out["dropped_annexes"] = annex_hint["annexes"]
-                    if annex_hint["total"] > len(annex_hint["annexes"]):
-                        out["dropped_annexes_total"] = annex_hint["total"]
-                        out["dropped_annex_nos_more"] = annex_hint["more"]
-                    out["truncated_note"] += " " + annex_hint["note"]
-                out["truncated_detail"].append({
-                    "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,
-                    "note": note})
-                out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
-        return out
+    def plan(include_extra: bool) -> int:
+        budget = limit - (extra_chars if include_extra else 0)
+        used, i = 0, start
+        while i < len(units):
+            cost = len(article_unit_text(units[i]))
+            if i > start and used + cost > budget:
+                break
+            used += cost
+            i += 1
+        return i
 
-    return _slim_fit(build, _raw_units, start, i, finish)[1]
+    def make_build(include_extra: bool):
+        dropped_first = bool(extra_keys) and start == 0 and not include_extra
+        annex_hint = _dropped_annex_hint(src, ef_yd) if dropped_first and "별표" in extra_keys else None
+
+        def build(end: int) -> dict:
+            parent.clear()
+            parent.update((k, v) for k, v in parent_items if include_extra or k not in extra_keys)
+            holder["조문단위"] = units[start:end]
+            used = sum(len(article_unit_text(u)) for u in units[start:end])
+            out = dict(response)
+            out["raw_content"] = _dump(data)
+            out["full_chars"] = full_chars
+            out["full_body_chars"] = total_chars
+            if end < len(units):
+                out["next_offset"] = end
+            if start > 0 or end < len(units) or dropped_first:
+                out["truncated"] = True
+                out["truncated_fields"] = [f"조문단위: {len(units)}개 중 {start + 1}~{end}번째({used}자)만 표시"]
+                out["truncated_note"] = (
+                    f"조문단위 {start + 1}~{end}번째 쪽입니다. "
+                    + (f"이어 받기: offset={end}. " if end < len(units) else "마지막 쪽입니다. ")
+                    + WHOLE_LAW_HINT
+                )
+                out["truncated_detail"] = [{"field": "조문단위", "original_chars": total_chars, "shown_chars": used}]
+                if dropped_first:
+                    note = DROPPED_EXTRA_NOTE
+                    if annex_hint:
+                        note += ". " + annex_hint["note"]
+                        out["dropped_annexes"] = annex_hint["annexes"]
+                        if annex_hint["total"] > len(annex_hint["annexes"]):
+                            out["dropped_annexes_total"] = annex_hint["total"]
+                            out["dropped_annex_nos_more"] = annex_hint["more"]
+                        out["truncated_note"] += " " + annex_hint["note"]
+                    out["truncated_detail"].append({
+                        "field": "·".join(extra_keys), "original_chars": extra_chars, "shown_chars": 0,
+                        "note": note})
+                    out["truncated_fields"].append(f"{'·'.join(extra_keys)}: {extra_chars}자 중 0자만 표시")
+            return out
+        return build
+
+    planned_extra = bool(extra_keys) and start == 0 and extra_chars + first_cost <= limit
+    include_extra, end = planned_extra, plan(planned_extra)
+    if fit_chars and units:
+        try:
+            include_extra, end = _fit_law_end(make_build, plan, final or finish, include_extra, start, end,
+                                              fit_chars - PAGE_FIT_RESERVE)
+        except Exception:   # the fit is a size courtesy: on any failure serve the page as before
+            logger.warning("law page size fit skipped", exc_info=True)
+            include_extra, end = planned_extra, plan(planned_extra)
+    return _slim_fit(make_build(include_extra), _raw_units, start, end, finish)[1]
+
+
+def _fit_law_end(make_build, plan, final, include_extra: bool, start: int, end: int, target: int) -> tuple:
+    """(include_extra, end): the largest page end (at least one unit) whose answer as sent is within
+    ``target``; the page as planned when it already fits. 부칙/별표 are given up before the last unit."""
+    from .search_budget import text_len
+
+    def size(build, e: int) -> int:
+        out = build(e)
+        return text_len(final(out) if final else out)
+
+    build = make_build(include_extra)
+    if size(build, end) <= target:
+        return include_extra, end
+    if include_extra and size(build, start + 1) > target:
+        include_extra, build, end = False, make_build(False), plan(False)
+        if size(build, end) <= target:
+            return include_extra, end
+    lo, hi = start + 1, end   # lo may still be over: one unit is never split
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if size(build, mid) <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    return include_extra, lo

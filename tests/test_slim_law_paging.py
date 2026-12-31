@@ -237,6 +237,12 @@ def golden_outputs(call) -> dict:
         if not (limit is not None and (text_len(bare) > limit or name.startswith("toc/None/"))):
             assert "size_note" not in res, name
         rest = {k: v for k, v in bare.items() if k not in ("statement", "law")}
+        # #161: the only wording change on a page: the whole law at once is now max_chars=0
+        # (an unpaged sections="full" over 45K is paged). Mapped back, every page is main's bytes.
+        rest = json.loads(json.dumps(rest, ensure_ascii=False)
+                          .replace(sizing.WHOLE_LAW_HINT.replace('"', '\\"'),'offset/max_chars 없이 sections=\\"full\\"이면 전체를 한 번에 받습니다.')
+                          .replace(sizing.DROPPED_EXTRA_NOTE.replace('"', '\\"'),
+                                   '쪽에 담기지 않아 생략함: sections=\\"full\\"(offset/max_chars 없이)로만 받을 수 있음'))
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
         out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 
