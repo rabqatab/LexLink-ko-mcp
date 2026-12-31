@@ -310,6 +310,21 @@ def _slim_body_cut(slim_cut: list, body_name: str) -> tuple:
     return body, others
 
 
+def _paging_args(args: Optional[dict]) -> bool:
+    """offset/max_chars given; max_chars=0 or "0" (#161: the whole law at once) is not paging."""
+    from .search_budget import is_whole_or_unset
+    a = args or {}
+    return a.get("offset") is not None or not is_whole_or_unset(a.get("max_chars"))
+
+
+def _law_first_page(result: dict, args: Optional[dict]) -> bool:
+    """#161: an unpaged law answer served as its offset=0 page (sizing.page_law; the 조문단위 entry
+    leads truncated_detail): its statement is the offset=0 call's."""
+    detail = result.get("truncated_detail")
+    return (not (args or {}).get("offset") and "lexlink_toc" not in result and isinstance(detail, list)
+            and bool(detail) and isinstance(detail[0], dict) and detail[0].get("field") == "조문단위")
+
+
 def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_cut: Optional[list] = None) -> str:
     """How much of the body this response holds, from the size fields LexLink already sets.
     ``slim_cut``: the SLIM_RESPONSE guard's new truncated_fields entries when it shortened
@@ -324,8 +339,7 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
                     else leaf if body.group("u") == "건" else body_name)
             u, b, a = body.group("u"), int(body.group("b")), body.group("a")
             full = result.get("full_body_chars")
-            paged = result.get("next_offset") is not None or any(
-                (args or {}).get(k) is not None for k in ("offset", "max_chars"))
+            paged = result.get("next_offset") is not None or _paging_args(args)
             if u == "자" and what == body_name and isinstance(full, int) and full > b:
                 view = "이 쪽" if paged else "brief"
                 head = f"{body_name} {_n(full)}자 중 {view} {_n(b)}자, 그중 {_n(a)}자만 남음"
@@ -359,7 +373,7 @@ def _size_tail(result: dict, body_name: str, args: Optional[dict] = None, slim_c
                 f"조문 본문{full_txt} 제외)")
     if result.get("next_offset") is not None:
         return f"{body_name}{full_txt} 중 일부 쪽(다음 offset={result['next_offset']})"
-    paged = any((args or {}).get(k) is not None for k in ("offset", "max_chars"))
+    paged = _paging_args(args) or _law_first_page(result, args)
     if paged and result.get("toc_total") is None:
         if str((args or {}).get("offset") or 0).strip() in ("0", ""):
             return f"{body_name} 전체" + (f"({_n(full)}자, 한 쪽)" if isinstance(full, int) else "(한 쪽)")
