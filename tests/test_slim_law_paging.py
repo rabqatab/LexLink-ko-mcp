@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -237,6 +238,14 @@ def golden_outputs(call) -> dict:
         if not (limit is not None and (text_len(bare) > limit or name.startswith("toc/None/"))):
             assert "size_note" not in res, name
         rest = {k: v for k, v in bare.items() if k not in ("statement", "law")}
+        # #161: the only wording change on a page: the whole law at once is now max_chars=0
+        # (an unpaged sections="full" over 45K is paged). Mapped back, every page is main's bytes.
+        text = json.dumps(rest, ensure_ascii=False)
+        text = re.sub(r'sections=\\"full\\", max_chars=0이면 전체\([\d,]+자, 클라이언트 한도를 넘을 수 있음\)를 한 번에 받습니다\.',
+                      lambda m: 'offset/max_chars 없이 sections=\\"full\\"이면 전체를 한 번에 받습니다.', text)
+        text = re.sub(r'sections=\\"full\\", max_chars=0\(전체 [\d,]+자, 클라이언트 한도를 넘을 수 있음\)으로만',
+                      lambda m: 'sections=\\"full\\"(offset/max_chars 없이)로만', text)
+        rest = json.loads(text)
         out[name] = hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
         out[name + "#statement"] = hashlib.sha256(json.dumps(res.get("statement"), ensure_ascii=False).encode()).hexdigest()
 
@@ -461,7 +470,12 @@ def test_suggestion_costs_no_upstream_call_or_cache_lookup(call, monkeypatch, to
         plain, plain_cost = measured(offset=off, max_chars=mc)
         monkeypatch.delenv("LEXLINK_SEARCH_MAX_CHARS")
         assert cost == plain_cost and cost[1] == 1
-        assert {k: v for k, v in out.items() if k != "size_note"} == plain
+        # #161: the whole size in truncated_note is what max_chars=0 sends, which has a size_note only
+        # with the soft limit on; apart from that number the page is the same
+        def same(d):
+            return {k: (re.sub(r"전체\([\d,]+자", "전체(N자", v) if k == "truncated_note" else v)
+                    for k, v in d.items() if k != "size_note"}
+        assert same(out) == same(plain)
         if "size_note" in out:
             noted += 1
             rec = int(out["size_note"].split("max_chars=")[1].split("로")[0])
