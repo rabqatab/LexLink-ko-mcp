@@ -599,6 +599,10 @@ def test_e2e_unverified_edge_gives_ambiguous(monkeypatch, tmp_path, fake_upstrea
     assert c["overruled"]["dataset_check"]["status"] == "dataset_needs_check"
 
 
+NOT_IN_2013 = (" 이번 조회에서 읽은 2013므2250 판결의 변경·폐기 문장(next_step[].declaration_quote)에는 "
+               "이 사건번호가 적혀 있지 않습니다(확인 필요).")
+
+
 def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     st, _ = status
     base = st(case_number="92다17754")
@@ -610,14 +614,20 @@ def test_prec_status_with_manual_edge(monkeypatch, tmp_path, status):
     # edge has no 참조판례 marker path, so the body is opened
     step = {"tool": "prec_service", "args": {"id": "187486", "sections": "full", "max_chars": 20000},
             "case_number": "2013므2250"}
-    assert out.pop("next_step") == [step] and "next_step" not in base
-    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence (#157: and the manual-edge check)
+    nxt = out.pop("next_step")
+    # #160: 2013므2250 was read in this call, so its entry quotes its declaration sentence; a generic one names no case
+    q = nxt[0].pop("declaration_quote")
+    assert (q["case_number_in_sentence"], q["target_confirmed"]) == (False, False)
+    assert q["source_id"] == "187486" and q["text"].endswith("이를 모두 변경한다.")
+    assert nxt == [step] and "next_step" not in base
+    # #146 review S1: only the statement gains the dataset's 확인 필요 sentence (#157: and the manual-edge check;
+    # #160 rule revision 4: and what the quote shows)
     hint = (' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 '
             "수동 판단 근거(manual.basis_quote)가 이 판례를 변경한 취지인지 확인하세요. "
             "본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요.")
     assert out["statement"] == base["statement"] + (
         " 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 확인 전 변경 기록(등급 needs_check)이 있습니다"
-        "(status dataset_needs_check) — 원문을 확인하세요(확인 필요)." + hint)
+        "(status dataset_needs_check) — 원문을 확인하세요(확인 필요)." + NOT_IN_2013 + hint)
     assert ds["statement"].endswith(hint) and "적었는지" not in out["statement"]
     assert {**out, "statement": base["statement"]} == base and out["overruling_status"] != ps.OVERRULED_FOUND
     assert ds["status"] == "dataset_needs_check" and ds["edges"][0]["manual"]["by"] == "user"
@@ -645,8 +655,10 @@ def test_dataset_disagreeing_with_a_clean_scan_adds_check_needed(monkeypatch, tm
     nxt = ("" if ds_status == "conflict_in_dataset" else
            f' 확정하려면 prec_service(id="187486", sections="full", max_chars=20000)로 2013므2250 판결을 열어 {check}'
            " 본문이 길면 응답의 next_offset을 offset으로 넘겨 다음 쪽을 읽으세요.")
+    quote = "" if ds_status == "conflict_in_dataset" else NOT_IN_2013   # #160: the read decision's generic sentence
     assert out["statement"] == base["statement"] + (
-        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요)." + nxt)
+        f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds_status}) — 원문을 확인하세요(확인 필요)."
+        + quote + nxt)
     assert ("next_step" in out) is bool(nxt) and "next_step" not in base
     assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
     get_cache().invalidate()
@@ -1157,3 +1169,97 @@ def test_the_cap_counts_hidden_checks_even_of_a_named_decision(edges, hidden):
     st = ps.next_step_sentence(steps, "dataset_check.edges")
     assert st.endswith(f" 여기 적지 않은 확인 {hidden}건도 dataset_check.edges에서 같은 방법으로 확인하세요.")
     assert st.count("확인하세요") == len({s["_kind"] for s in steps[:3]}) + 1   # one check per kind shown, plus the rest
+
+
+# ---- #159: the edge's own 판례일련번호 (overruling.prec_seq) names the call when no response row does ----------------
+
+def _seq_ing(seq, case_no="2013므2250", decided_on="2014-07-16"):
+    return {"case_no": case_no, "decided_on": decided_on, "en_banc": True, "court": "대법원", "prec_seq": seq}
+
+
+@pytest.mark.parametrize("seq,want", [("999", "999"), (999, "999"), (" 187486 ", "187486"), ("", None), (None, None),
+                                      ("abc", None), ("12a", None), (True, None), (1.5, None), ("1" * 13, None),
+                                      ("0", None), ("0123", None), (0, None), (-5, None), ("1" * 12, "1" * 12)])
+def test_loader_keeps_a_usable_prec_seq_only(monkeypatch, tmp_path, seq, want):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source", overruling=_seq_ing(seq)))))
+    ing = og.dataset_check([KEY], ps.NONE_FOUND)["edges"][0]["overruling"]
+    assert ing.get("prec_seq") == want and ("prec_seq" in ing) is bool(want)   # additive: absent when unusable
+    assert {k: v for k, v in ing.items() if k != "prec_seq"} == {"case_no": "2013므2250", "decided_on": "2014-07-16",
+                                                                 "en_banc": True}
+
+
+def test_hint_uses_the_edge_id_when_the_response_has_no_matching_row(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source", overruling=_seq_ing("999")))))
+    ds = og.dataset_check([KEY], ps.NONE_FOUND)
+    assert ds["statement"] == HEAD_REF + (' 확정하려면 prec_service(id="999", sections="summary")로 2013므2250 판결을 열어 '
+                                          f"{DECL}")
+    assert "prec_search" not in ds["statement"] and JOINED not in ds["statement"]
+    steps = ps.dataset_note_steps(ps.NONE_FOUND, ds)
+    assert ps.public_steps(steps) == [{"tool": "prec_service", "args": {"id": "999", "sections": "summary"},
+                                       "case_number": "2013므2250"}]
+
+
+def test_a_response_resolved_id_still_wins_over_the_edge_id(monkeypatch, tmp_path):
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", v02("single_source", overruling=_seq_ing("999")))))
+    ds = og.dataset_check([KEY], ps.NONE_FOUND, known_ids={(2013, "므", 2250): "187486"})
+    assert 'prec_service(id="187486", sections="summary")' in ds["statement"] and '"999"' not in ds["statement"]
+    # S4 unchanged: a dated row with the edge's date wins; when the date filter leaves no id or two, the edge id
+    known = ps.response_ids([{"case_number": "2015다1", "id": "11", "decision_date": "20150101"},
+                             {"case_number": "2015다1", "id": "12", "decision_date": "20200101"}])
+    e = lambda d: {"overruling": {**_ing("2015다1", d), "prec_seq": "77"}, "paths": ["ref_mark"],   # noqa: E731
+                   "status": "single_source"}
+    assert ps.edge_next_steps([e("2020-01-01")], known)[0]["args"]["id"] == "12"
+    assert ps.edge_next_steps([e(None)], known)[0]["args"]["id"] == "77"          # two ids left
+    assert ps.edge_next_steps([e("2019-01-01")], known)[0]["args"]["id"] == "77"  # no row of that date
+
+
+def test_an_edge_id_the_response_gives_to_another_case_is_dropped():
+    # S2a: the response holds the edge's prec_seq as the id of another case number: the id and the edge disagree, so
+    # the case number (the key) decides through prec_search
+    edge_ = {"overruling": {**_ing("2015다1"), "prec_seq": "77"}, "paths": ["ref_mark"], "status": "single_source"}
+    other = ps.response_ids([{"case_number": "2016다9", "id": "77", "decision_date": "20160101"}])
+    assert ps.public_steps(ps.edge_next_steps([edge_], other))[0]["tool"] == "prec_search"
+    # the same id mapped to the edge's own number (also as a joined number) keeps it
+    own = ps.response_ids([{"case_number": "2014다3, 2015다1", "id": "77", "decision_date": "20150101"}])
+    assert ps.edge_next_steps([edge_], own)[0]["args"]["id"] == "77"
+    # an id the response does not hold at all is kept (#159)
+    assert ps.edge_next_steps([edge_], other | ps.response_ids([]))[0]["tool"] == "prec_search"
+    assert ps.edge_next_steps([edge_], {})[0]["args"]["id"] == "77"
+
+
+@pytest.mark.parametrize("seq", [None, "", "None", "  "])
+def test_a_missing_or_empty_prec_seq_falls_back_to_prec_search(seq):
+    edge_ = {"overruling": {**_ing("2015다1"), "prec_seq": seq}, "paths": ["ref_mark"], "status": "single_source"}
+    assert ps.public_steps(ps.edge_next_steps([edge_]))[0] == {
+        "tool": "prec_search", "args": {"nb": "2015다1"}, "case_number": "2015다1",
+        "then": {"tool": "prec_service", "args": {"sections": "summary"}}}
+
+
+def test_an_edge_id_that_the_scan_read_opens_the_body_and_a_manual_edge_uses_it_too():
+    # the edge id is a row the live scan read in full: as for a row-resolved id (N6), the summary shows nothing new
+    rows = [{"case_number": "2015다1", "id": "11", "decision_date": "20150101"},
+            {"case_number": "2015다1", "id": "12", "decision_date": "20200101"}]
+    known = ps.response_ids(scanned=rows)
+    edge_ = {"overruling": {**_ing("2015다1", None), "prec_seq": "11"}, "paths": ["ref_mark"], "status": "single_source"}
+    assert ps.edge_next_steps([edge_], known)[0]["args"] == {"id": "11", "sections": "full", "max_chars": 20000}
+    man = {"overruling": {**_ing("2015다1"), "prec_seq": "55"}, "paths": ["manual"], "status": "manual",
+           "manual": {**MANUAL, "basis_span": {"field": "full_text", "start": 5000, "end": 1}}}
+    assert ps.public_steps(ps.edge_next_steps([man]))[0] == {
+        "tool": "prec_service", "args": {"id": "55", "sections": "full", "offset": 4000, "max_chars": 20000},
+        "case_number": "2015다1"}
+
+
+def test_prec_status_names_the_edge_id_end_to_end(monkeypatch, tmp_path, status):
+    st, _ = status
+    base = st(case_number="92다17754")
+    # 2002스36 is not a row of this response: without the edge id the hint is prec_search(nb="2002스36")
+    e = v02("single_source", overruled="92다17754", overruling=_seq_ing("81848", "2002스36", "2002-08-28"))
+    monkeypatch.setenv(og.ENV_VAR, str(write(tmp_path / "g.jsonl", e)))
+    get_cache().invalidate()
+    out = st(case_number="92다17754")
+    assert out["next_step"] == [{"tool": "prec_service", "args": {"id": "81848", "sections": "summary"},
+                                 "case_number": "2002스36"}]
+    assert out["statement"].endswith(' 확정하려면 prec_service(id="81848", sections="summary")로 2002스36 판결을 열어 '
+                                     f"{DECL}")
+    assert out["overruling_status"] == base["overruling_status"] and out["upstream_calls"] == base["upstream_calls"]
+    assert out["dataset_check"]["edges"][0]["overruling"]["prec_seq"] == "81848"

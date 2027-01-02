@@ -22,7 +22,7 @@ a frozen dataset file is never edited. A block list that is set but unreadable o
 
 Line format (unknown fields ignored)::
 
-    {"overruling": {"case_no", "decided_on", "en_banc", ...},
+    {"overruling": {"case_no", "decided_on", "en_banc", "prec_seq", ...},
      "overruled": {"case_no", "case_no_raw", "case_no_list", ...},
      "scope": "full|to_extent_inconsistent|partial|unknown", "quote": "...", "quote_span": {"field", "start", "end"},
      "sources": [...], "dataset_version": "...", "status": "verified|single_source|manual|conflict",
@@ -106,6 +106,15 @@ def _int(v: Any) -> Optional[int]:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
+def _prec_seq(v: Any) -> Optional[str]:
+    """The overruling decision's 판례일련번호 (#159): 1-12 digits without a leading zero (a JSON string or a non-bool
+    int), else None."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        v = str(v)
+    v = _s(v)
+    return v if re.fullmatch(r"[1-9]\d{0,11}", v) else None
+
+
 def _span(v: Any) -> Optional[dict]:
     """{field, start, end}: field a string, start/end non-bool ints; any other value is null."""
     if not isinstance(v, dict):
@@ -176,6 +185,9 @@ def _parse_edge(obj: Any) -> Any:
         "dataset_version": str(ver) if isinstance(ver, (str, int, float)) and not isinstance(ver, bool) else None,
     }
     edge["grade_reason"] = _grade_reason(status, edge["paths"])
+    seq = _prec_seq(ing.get("prec_seq"))
+    if seq:   # #159: additive, only when the line carries a usable 판례일련번호
+        edge["overruling"]["prec_seq"] = seq
     manual = _manual(obj.get("manual"))
     if manual is not None:
         edge["manual"] = manual

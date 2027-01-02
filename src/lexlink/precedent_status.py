@@ -605,6 +605,230 @@ def find_evidence(fields: dict, key: CaseKey) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# declaration_quote (#160): the change-declaration sentence of a decision already read, for a 확인 필요 answer
+# ---------------------------------------------------------------------------
+
+DECLARATION_QUOTE_MAX = 600
+_DQ_FIELDS = ("판시사항", "판결요지", "판례내용")     # never 참조판례: a list entry is not a declaration sentence
+# a sentence ends at the status rules' "다." and also at a citation's closing ")." (the status rules' splitter runs
+# "…왔다(A 판결 등 참조). 이러한 견해는 폐기한다." together; for this field the next sentence must not count), also with
+# no space after it, a closing 」 before the period, or "참조)」"
+_DQ_SENT_END_RE = re.compile(r"다\.(?=\s|$)|\)\s*[」』”’\"']?\s*[.。]|참조\s*\)\s*[」』”’\"']|。")
+# a heading starts a new sentence (【이유】, a [1] group marker, an opinion heading such as [대법관 X의 반대의견])
+_DQ_HEAD_RE = re.compile(r"【[^】]{0,60}】|\[\s*\d{1,2}\s*\]|\[[^\]]{0,60}의견[^\]]{0,30}\]")
+# the change/폐기 verb: the fail-safe declaration forms (#151) and the soft forms; reported speech and negated forms
+# are filtered below
+_DQ_VERB_RE = re.compile(f"{_BROAD_CHANGE_RE.pattern}|{_SOFT_CHANGE_RE.pattern}")
+_DQ_NEG_VERB_RE = re.compile(
+    r"(?:변경|폐기)\s*(?:할\s*(?:것은|것이|것도)\s*아니|할\s*필요가?\s*없|하지\s*(?:아니|않|말)|할\s*수\s*없|할\s*이유가?\s*없"
+    r"|(?:하고\s*있는|한|하는)\s*것(?:이|은)\s*아니|함이\s*없)")
+# target_confirmed (review M1): the verb must be a sentence-final declaration, nothing but the end after it, so a
+# negation, condition or question after the verb ("…하여야 하는지 여부(소극)", "…하여야 한다면", "…보기 어렵다") is false
+# Rule revision 5 (review M4): the soft forms "…함이 상당(타당)하다" and "…되어야 한다" never confirm (reported content can
+# span two sentences: "상고이유의 요지는 다음과 같다. A 판결은 폐기되어야 한다."); they give case_number_in_sentence only.
+_DQ_FINAL_RE = re.compile(
+    r"(?:변경|폐기)\s*(?:하기로\s*한다|한다|합니다|하기로\s*하는\s*바(?:이다|입니다)?|하는\s*바(?:이다|입니다)?|키로\s*한다)"
+    r"\s*[.。]?\s*")
+# review M1: a sentence whose subject is not the deciding court (the lower court, a party, the grounds of appeal or a
+# minority opinion), anywhere before this case's number
+_DQ_NOT_COURT_RE = re.compile(r"원심|제1심|항소심|상고이유|상고\s*논지|논지|소론|(?:반대|별개|보충|소수)\s*의견"
+                              r"|원고|피고|상고인|신청인|청구인|검사")
+# review M2/M3: the sentence around this case's number is read by a small grammar, not by a bag of allowed words.
+#   prefix  = [connective] [종전의|기존의|위] citation-head            (before the first number of the run)
+#   run     = number (citation-tail separator citation-head number)*   (a list joined by filler only)
+#   tail    = citation-tail [list closer] particle [본 판결로서] [scope clause] [이를] [모두]   (up to the verb)
+_DQ_DATE = r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?"
+_DQ_CITE_HEAD = rf"(?:\s*(?:대법원|대판|당원|헌법재판소))?(?:\s*{_DQ_DATE})?(?:\s*자)?(?:\s*선고)?\s*"
+_DQ_CITE_TAIL = r"(?:\s*(?:전원합의체\s*)?(?:판결|결정))?(?:\s*\(\s*(?:공|집)\s*\d{2,4}[상하]?[\d,\s\-①②]*\))?"
+_DQ_SEP = r"(?:\s*(?:[,，;·ㆍ]|및|과|와|또는|내지|등\s*(?:과|와|및)?))*"
+_DQ_MID_GAP_RE = re.compile(_DQ_CITE_TAIL + _DQ_SEP + _DQ_CITE_HEAD)
+_DQ_PREFIX_RE = re.compile(r"\s*(?:(?:그러므로|따라서|그렇다면|이와\s*달리|결국|이에|그리고)\s*[,，]?\s*)?"
+                           r"(?:(?:종전의|기존의|위)\s*)?" + _DQ_CITE_HEAD)
+_DQ_KIND_PL = r"\s*(?:대법원\s*)?(?:판결|판례|결정)들"
+_DQ_CLOSER = (r"\s*등(?:\s*의\s*판례)?"                                                   # "… 판결 등(의 판례)"
+              rf"|\s*(?:을|를)\s*비롯한\s*(?:이와\s*)?같은\s*취지의{_DQ_KIND_PL}"             # "… 판결을 비롯한 같은 취지의 판결들"
+              rf"|\s*등\s*(?:과|와)?\s*(?:이와\s*)?같은\s*취지의{_DQ_KIND_PL}"                # "… 판결 등(과) 같은 취지의 판결들"
+              rf"|\s*(?:및|과|와)\s*(?:이와|그와)\s*같은\s*취지의{_DQ_KIND_PL}"               # "… 판결 및 이와 같은 취지의 판결들"
+              rf"|\s*(?:과|와|및)\s*그\s*밖에\s*(?:이|본)\s*판결의\s*견해와\s*다른{_DQ_KIND_PL}")
+_DQ_LAST_GAP_RE = re.compile(
+    _DQ_CITE_TAIL + rf"(?:{_DQ_CLOSER})?" + r"\s*(?:은|는|을|를|도)"
+    r"(?:\s*(?:본|이)\s*판결\s*로[서써])?(?:\s*모두)?"
+    r"(?:\s*(?:이|본)\s*판결의\s*견해에\s*(?:배치|저촉)되는\s*범위\s*(?:내|안)?에서)?(?:\s*이를)?(?:\s*모두)?\s*")
+# review S1/S5/S6 (for this field only; opinion_role is unchanged): minority sections opened without the headings
+# opinion_role reads. Inside one, the rest is minority until a bracket that is exactly [다수의견].
+_DQ_MAJORITY_HEAD_RE = re.compile(r"[\[【]\s*다수\s*의견\s*[\]】]")
+_DQ_STRONG_HEAD_END_RE = re.compile(r"(?:【[^】]{0,60}】|[\[【]\s*다수\s*의견\s*[\]】])$")
+_DQ_JUDGE = r"대법(?:원장|관|원\s*판사)\s*(?!전원)[가-힣]{1,4}"
+_DQ_JUDGES = rf"{_DQ_JUDGE}(?:\s*(?:[,，ㆍ·]|과|와|및)\s*(?:{_DQ_JUDGE}|[가-힣]{{1,4}}))*"
+_DQ_MINORITY_HEAD_RE = re.compile(
+    r"(?:[가-힣]{2,4}\s*(?:은|는)\s*)?다음과\s*같(?:은|이)\s*(?:반대|별개|보충|소수)\s*의견"
+    r"|아래와\s*같은\s*(?:반대|별개|보충|소수)\s*의견"
+    r"|의견을[^.]{0,20}?(?:밝|개진|표시|낸)"                                # review S8: "…의 의견을 다음과 같이 밝힌다"
+    r"|의\s*의견은\s*다음과\s*같다"                                          # review S8
+    r"|(?:^|[\]】]|\d+\.)\s*(?:반대|별개|소수|보충)\s*의견\s*(?:은|는|:)"   # bare heading: field start, after a heading/number
+    r"|【\s*대법(?:원장|관|원\s*판사)[^】]{0,40}의견\s*】"
+    # review S8: 대법원장 among the names; names of 1-4 letters (opinion_role reads 2-4) joined by , ㆍ 과 와 및
+    rf"|{_DQ_JUDGES}의\s*(?:반대|별개|보충|소수)\s*의견"
+    rf"|{_DQ_JUDGES}\s*의?\s*의견\s*:"
+    rf"|{_DQ_JUDGES}의\s*의견(?!\s*[이은을에과와으도가])")
+
+
+def _dq_role(text: str, pos: int) -> str:
+    """'majority' or 'minority' at ``pos`` for this field: the minority headings of :func:`opinion_role` and of
+    ``_DQ_MINORITY_HEAD_RE`` open a minority section; only an exact ``[다수의견]`` bracket returns to the majority (a
+    bracket such as "[다수의견의 문제점]" inside a dissent does not). The last heading before ``pos`` decides."""
+    events = [(m.start(), "majority") for m in _DQ_MAJORITY_HEAD_RE.finditer(text, 0, pos)]
+    for m in _OPINION_HEAD_RE.finditer(text, 0, pos):
+        b = m.group("b")
+        if b is None or re.search(r"반대|별개|보충|소수", b):
+            events.append((m.start(), "minority"))
+    events += [(m.start(), "minority") for m in _DQ_MINORITY_HEAD_RE.finditer(text, 0, pos)]
+    return max(events)[1] if events else "majority"
+
+
+def _dq_gap_ok(text: str, he: int, vs: int) -> bool:
+    """Review M2: only citation filler between case numbers (``_DQ_MID_GAP_RE``), and the citation tail, a list closer,
+    a particle, "본 판결로서", the scope clause, 이를 and 모두 between the last case number and the verb."""
+    parts, at = [], he
+    for m in CASE_RE.finditer(text, he, vs):
+        parts.append(text[at:m.start()])
+        at = m.end()
+    last = text[at:vs]
+    return (all(_DQ_MID_GAP_RE.fullmatch(p) for p in parts) and bool(_DQ_LAST_GAP_RE.fullmatch(last)))
+
+
+def _dq_prefix_ok(text: str, s: int, tokens: list, i: int) -> bool:
+    """Review M3: the part of the sentence before the run of case numbers holding ``tokens[i]`` (numbers joined by
+    citation filler only) is a connective, "종전의/기존의/위" and a citation head, nothing else."""
+    j = i
+    while j > 0 and _DQ_MID_GAP_RE.fullmatch(text, tokens[j - 1].end(), tokens[j].start()):
+        j -= 1
+    return bool(_DQ_PREFIX_RE.fullmatch(text, s, tokens[j].start()))
+
+
+def _dq_sentence(text: str, pos: int, lo: int = 0) -> tuple[int, int]:
+    """(start, end) of the sentence around ``pos`` (see ``_DQ_SENT_END_RE``), starting after the last bracketed
+    heading before ``pos``."""
+    s = lo
+    for m in _DQ_SENT_END_RE.finditer(text, lo, pos):
+        s = m.end()
+    for m in _DQ_HEAD_RE.finditer(text, s, pos):
+        s = m.end()
+    m = _DQ_SENT_END_RE.search(text, pos)
+    return s, (m.end() if m else len(text))
+
+
+def _dq_verb_ok(text: str, v: "re.Match", s: int) -> bool:
+    """A change/폐기 verb that declares: not negated, not reported speech, a precedent word shortly before it, and in
+    the majority opinion."""
+    return (not _DQ_NEG_VERB_RE.match(text, v.start()) and not _reported(text, v.end())
+            and bool(_PREC_OBJECT_RE.search(text, max(s, v.start() - 20), v.start()))
+            and _dq_role(text, v.start()) == "majority")
+
+
+def _dq_confirms_target(text: str, s: int, e: int, keys: set) -> bool:
+    """DESIGN (78) as tightened by the review: does the sentence ``text[s:e]`` itself name this case as the object of
+    its change verb? True only when a token whose parsed key equals one of ``keys`` (any number of a joined case) is
+    followed by a sentence-final declaration (``_DQ_FINAL_RE``, nothing after it but the end), the gap between them
+    passes the whitelist (:func:`_dq_gap_ok`, so no negation, keep, basis, standard or exception wording can sit
+    there), the part before the token's run of case numbers passes the prefix whitelist (:func:`_dq_prefix_ok`; the
+    ``_DQ_NOT_COURT_RE`` blacklist is kept as well) and both are in the majority opinion (:func:`_dq_role`). Anything
+    else, including a number only implied by "등", is False."""
+    seg = text[s:e]
+    # a sentence cut off at a citation's ")." / "참조)」" or at a "[n]" marker may be the tail of a longer sentence
+    # (whose subject is not known): only a sentence after the field start, "다.", "。", a 【…】 heading or [다수의견]
+    # can name the case
+    prev = text[:s].rstrip()
+    if prev and not (prev.endswith(("다.", "。")) or _DQ_STRONG_HEAD_END_RE.search(prev)):
+        return False
+    tokens = list(CASE_RE.finditer(text, s, e))
+    for i, m in enumerate(tokens):
+        year, kind = norm_year(m.group(1)), m.group(2)
+        nums = [int(m.group(3))] + [int(n) for n in _NUM_RE.findall(m.group(4) or "")]
+        if not any((year, kind, n) in keys for n in nums):
+            continue
+        hs, he = m.start(), m.end()
+        if (_dq_role(text, hs) != "majority" or _DQ_NOT_COURT_RE.search(text, s, hs)
+                or not _dq_prefix_ok(text, s, tokens, i)):
+            continue
+        for v in _DQ_VERB_RE.finditer(text, he, e):
+            fin = _DQ_FINAL_RE.match(text, v.start())
+            if not fin or fin.end() < s + len(seg.rstrip()) or not _dq_verb_ok(text, v, he):
+                continue
+            if _dq_gap_ok(text, he, v.start()):
+                return True
+    return False
+
+
+def _dq_anchor(quote: Any) -> str:
+    """The first 30 characters of an existing quote (its leading "…" dropped), to find its sentence again."""
+    q = re.sub(r"\s+", " ", quote).strip().lstrip("…").strip() if isinstance(quote, str) else ""
+    return q[:30]
+
+
+def declaration_quote(fields: dict, keys: Iterable[CaseKey], source_id: Any, anchor: Optional[tuple] = None
+                      ) -> Optional[dict]:
+    """``{text, truncated, source_id, field, case_number_in_sentence, target_confirmed}`` for the decision whose
+    prec_service ``fields`` were already read, or None when it has no majority change-declaration sentence. No upstream
+    call.
+
+    Candidates are majority sentences of 판시사항/판결요지/판례내용 (``anchor``'s field first) with a declaring change/폐기
+    verb (:func:`_dq_verb_ok`) or a generic declaration (``_DECLARE_RE``, as for ``generic_change``). The one quoted is
+    the first the strict rule confirms (:func:`_dq_confirms_target`), else the one holding ``anchor`` (``(field, quote)``
+    of the lead's own fragment), else the first that holds this case's number, else the first. ``text`` is verbatim
+    (the upstream string with <br/> removed and whitespace collapsed); over :data:`DECLARATION_QUOTE_MAX` characters it
+    is cut around the verb (``…`` marks a cut) and ``truncated`` is true. ``case_number_in_sentence``: a whole token of
+    this case is in the quoted text. ``target_confirmed``: the strict rule says the sentence declares this case changed;
+    false when truncated or when the number is not in the quoted text."""
+    keys = set(keys)
+    pref = anchor[0] if anchor and anchor[0] in _DQ_FIELDS else None
+    order = ([pref] if pref else []) + [f for f in _DQ_FIELDS if f != pref]
+    snippet = _dq_anchor(anchor[1]) if anchor else ""
+    cands: list[dict] = []
+    for field in order:
+        text = clean(fields.get(field))
+        if not text:
+            continue
+        seen: set = set()
+        hits = [(v.start(), v.end()) for v in _DQ_VERB_RE.finditer(text) if _dq_verb_ok(text, v, 0)]
+        for m in _DECLARE_RE.finditer(text):
+            s, e = _dq_sentence(text, m.start())
+            if (not _DQ_NEG_VERB_RE.search(text, s, e) and _GENERIC_RE.search(text, s, e)
+                    and _dq_role(text, m.start()) == "majority"):
+                hits.append((m.start(), m.end()))
+        at = text.find(snippet) if snippet and field == pref else -1
+        for vs, ve in sorted(hits):
+            s, e = _dq_sentence(text, vs)
+            if s in seen:
+                continue
+            seen.add(s)
+            cands.append({"field": field, "text": text, "s": s, "e": e, "vend": ve,
+                          "confirmed": _dq_confirms_target(text, s, e, keys),
+                          "anchored": at >= 0 and s <= at < e,
+                          "token": any(k in keys for k in parse_case_numbers(text[s:e]))})
+    if not cands:
+        return None
+    c = (next((c for c in cands if c["confirmed"]), None) or next((c for c in cands if c["anchored"]), None)
+         or next((c for c in cands if c["token"]), None) or cands[0])
+    text, s, e = c["text"], c["s"], c["e"]
+    seg = text[s:e].strip()
+    truncated = len(seg) > DECLARATION_QUOTE_MAX
+    if truncated:   # keep the verb and as much before it as fits
+        n = DECLARATION_QUOTE_MAX - 2
+        hi = min(e, c["vend"] + 40)
+        lo = max(s, hi - n)
+        hi = min(e, lo + n)
+        seg = ("…" if lo > s else "") + text[lo:hi].strip() + ("…" if hi < e else "")
+    # rule revision 4 (DESIGN (89)): a plain fact about the sentence (a whole token of this case, any key of a joined
+    # number) next to the strict rule's verdict. Rule revision 5 (review S9): over the FULL sentence, so a truncated
+    # quote whose cut dropped the number still says the number is in its sentence (target_confirmed stays false)
+    in_sentence = any(set(parse_case_numbers(m.group(0))) & keys for m in CASE_RE.finditer(text, s, e))
+    return {"text": seg, "truncated": truncated, "source_id": _id(source_id), "field": c["field"],
+            "case_number_in_sentence": bool(in_sentence),
+            "target_confirmed": bool(in_sentence and c["confirmed"] and not truncated)}
+
+
+# ---------------------------------------------------------------------------
 # list rows
 # ---------------------------------------------------------------------------
 
@@ -652,11 +876,13 @@ def check_status(
     target_row: Optional[dict] = None,
     max_scan: int = DEFAULT_MAX_SCAN,
     max_pages: int = MAX_SEARCH_PAGES,
+    bodies: Optional[dict] = None,
 ) -> dict:
     """Run the bounded scan. ``target_row`` is the list row of the target when already resolved.
 
     ``search``/``service`` count their own upstream calls; exceptions propagate (an upstream
-    failure is never turned into "no overruling found").
+    failure is never turned into "no overruling found"). ``bodies``, when given, receives 판례일련번호 -> fields of
+    every candidate read (#160: :func:`declaration_quote` quotes from them without another call).
     """
     max_scan = max(1, min(int(max_scan), MAX_SCAN_LIMIT))
     target_date = normalize_date(target_row.get("선고일자")) if target_row else ""
@@ -725,6 +951,8 @@ def check_status(
             unscannable.append({**info, "reason": "body not served by the API (NOT_FOUND)"})
             continue
         scanned.append(info)
+        if bodies is not None:
+            bodies[info["id"]] = fields
         found = find_evidence(fields, key)
         for ev in found["explicit"]:
             evidence.append({**ev, "source": info,
@@ -989,10 +1217,22 @@ def _one_id(rows: list[dict], date: str) -> Optional[str]:
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def _edge_seq(ing: dict, known_ids: Optional[dict]) -> str:
+    """The edge's ``overruling.prec_seq`` (#159), or "" when the response maps that id to other case numbers only
+    (the id and the edge's case number disagree: the case number stays the key, so ``prec_search`` decides)."""
+    seq = _id(ing.get("prec_seq"))
+    if not seq:
+        return ""
+    id_keys = {k for k in (known_ids or {}) for r in _known_rows(known_ids, k) if r["id"] == seq}
+    if id_keys and not id_keys & set(parse_case_numbers(str(ing.get("case_no") or ""))):
+        return ""
+    return seq
+
+
 def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> list[dict]:
     """Next steps for dataset edges: each edge's overruling decision. ``known_ids`` (:func:`response_ids`) gives its
     id only when the rows of the same case number leave exactly one id after the date filter (:func:`_one_id`);
-    else ``prec_search``. The summary is enough only for an edge read from the 참조판례 marker (path ``ref_mark``)
+    else the edge's own ``overruling.prec_seq`` (#159, read by the graph loader); else ``prec_search``. The summary is enough only for an edge read from the 참조판례 marker (path ``ref_mark``)
     whose decision the live scan did not already read; a declaration-only edge needs the body. A manual edge is its own
     step (never merged with a declaration edge of the same decision, so an offset page is never the only call) and
     is read where its ``manual.basis_span`` is."""
@@ -1001,7 +1241,9 @@ def edge_next_steps(edges: Iterable[dict], known_ids: Optional[dict] = None) -> 
         ing = e.get("overruling") or {}
         case_no = str(ing.get("case_no") or "")
         rows = [r for k in parse_case_numbers(case_no) for r in _known_rows(known_ids, k)]
-        pid = _one_id(rows, normalize_date(ing.get("decided_on")))
+        # #159: the edge's own 판례일련번호 (overruling.prec_seq) when no response row settles the id; a row-resolved
+        # id keeps priority and the S4 rule (_one_id) is unchanged
+        pid = _one_id(rows, normalize_date(ing.get("decided_on"))) or _edge_seq(ing, known_ids) or None
         scanned = any(r.get("scanned") for r in rows if r["id"] == pid) if pid else False
         if e.get("status") == "manual":
             body, offset = _manual_page(e)
@@ -1047,16 +1289,74 @@ def dataset_note_steps(status: str, ds: Optional[dict], known_ids: Optional[dict
     return edge_next_steps([e for e in ds.get("edges") or () if e.get("grade") == grade], known_ids)
 
 
-def dataset_note(status: str, ds: Optional[dict], known_ids: Optional[dict] = None) -> str:
-    """The 확인 필요 sentence appended to a clean/unfinished statement when the local dataset says otherwise."""
+def dataset_note(status: str, ds: Optional[dict], known_ids: Optional[dict] = None,
+                 quoted: Iterable[tuple] = ()) -> str:
+    """The 확인 필요 sentence appended to a clean/unfinished statement when the local dataset says otherwise. ``quoted``
+    (#160): ``(case_number, declaration_quote)`` of the shown next steps that carry a quote."""
     if not ds or status not in (NONE_FOUND, INCOMPLETE) or ds.get("status") not in _DATASET_DISAGREES:
         return ""
     what = {"dataset_only": "검증된 변경 기록이 있습니다",
             "dataset_needs_check": f"확인 전 변경 기록(등급 {ds.get('grade')})이 있습니다",
             "conflict_in_dataset": "서로 다른 기록이 있습니다"}[ds["status"]]
     return (f" 로컬 데이터셋(dataset_check, 초안)에는 이 판례의 {what}(status {ds['status']}) — "
-            "원문을 확인하세요(확인 필요)."
+            "원문을 확인하세요(확인 필요)." + quote_sentence(quoted, "next_step[].declaration_quote")
             + next_step_sentence(dataset_note_steps(status, ds, known_ids), "dataset_check.edges"))
+
+
+def quote_sentence(quoted: Iterable[tuple], where: str) -> str:
+    """#160 rule revision 4: one sentence about the quoted declaration sentences, "" when nothing is quoted. It speaks
+    for the strongest quote (confirmed > number in the sentence > number absent; the first of a class), names that
+    decision and adds "(인용한 판결 N건 중)" when other decisions are quoted too, so it says what that quote's fields say. Every form
+    keeps 확인 필요 and none reads as a confirmation."""
+    items = [(n, q) for n, q in quoted if n and q]
+    if not items:
+        return ""
+    n, q = max(items, key=lambda it: (it[1].get("target_confirmed", False), it[1].get("case_number_in_sentence", False),
+                                      -items.index(it)))
+    count = len({m for m, _ in items})
+    x = f"{n} 판결" + (f"(인용한 판결 {count}건 중)" if count > 1 else "")
+    if q.get("target_confirmed"):
+        return (f" 이번 조회에서 읽은 {x}에 이 사건번호를 변경·폐기 대상으로 적은 문장({where})이 있으나, "
+                "이 문장만으로 변경을 확정하지 않습니다(확인 필요).")
+    if q.get("case_number_in_sentence"):   # rule revision 5 (review S10): neutral wording
+        return (f" 이번 조회에서 읽은 {x}에 이 사건번호와 '변경·폐기' 낱말이 함께 나오는 문장({where})이 있습니다. "
+                "부정·조건·근거 인용일 수도 있어 이 판례를 변경한다는 뜻인지는 판단하지 않았습니다(확인 필요).")
+    return f" 이번 조회에서 읽은 {x}의 변경·폐기 문장({where})에는 이 사건번호가 적혀 있지 않습니다(확인 필요)."
+
+
+def _body_is(fields: Any, case_number: Any) -> bool:
+    """Review S2b: the body read under an id is the decision named by ``case_number`` (they share a case key)."""
+    own = set(parse_case_numbers(str((fields or {}).get("사건번호") or "")))
+    return bool(own & set(parse_case_numbers(str(case_number or ""))))
+
+
+def attach_lead_quotes(leads: list, bodies: dict, keys: Iterable[CaseKey]) -> None:
+    """#160: ``declaration_quote`` on each of the first :data:`NEXT_STEP_MAX` leads whose source body was read in this
+    call and carries the lead's case number (in place; a lead without a quotable sentence gets no key). Only for
+    ``possible_overruling_needs_review``: callers never pass the leads of an ``overruled_found`` result."""
+    keys = set(keys)
+    for ld in leads[:NEXT_STEP_MAX]:
+        sid = _id((ld.get("source") or {}).get("id"))
+        if sid not in bodies or not _body_is(bodies[sid], (ld.get("source") or {}).get("case_number")):
+            continue
+        frag = ld.get("generic_change") if ld.get("wording") is None and ld.get("generic_change") else ld.get("cited_as")
+        frag = frag or {}
+        q = declaration_quote(bodies[sid], keys, sid, (frag.get("field"), frag.get("quote")))
+        if q:
+            ld["declaration_quote"] = q
+
+
+def step_quotes(steps: list[dict], bodies: dict, keys: Iterable[CaseKey]) -> list[Optional[dict]]:
+    """#160: the ``declaration_quote`` of each shown dataset next step (the first :data:`NEXT_STEP_MAX`) whose
+    ``prec_service`` id is a decision read in this call and carries the step's case number; None for the others (no id,
+    not read, or the body read under that id is another case)."""
+    keys = set(keys)
+    out: list[Optional[dict]] = []
+    for st in steps[:NEXT_STEP_MAX]:
+        sid = _id(st["args"].get("id")) if st["tool"] == "prec_service" else ""
+        ok = sid in bodies and _body_is(bodies[sid], st.get("case_number"))
+        out.append(declaration_quote(bodies[sid], keys, sid) if ok else None)
+    return out
 
 
 def _read_details(scope: dict, cited: list) -> str:
@@ -1104,9 +1404,12 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
     if status == POSSIBLE:
         unparsed = [ld for ld in leads if ld.get("wording") == "unparsed_change_declaration"]
         others = [ld for ld in leads if ld.get("wording") != "unparsed_change_declaration"]
+        # #160 (rule revision 4): any quoted lead adds one sentence saying what its quote's fields say
+        named = quote_sentence([((ld.get("source") or {}).get("case_number", ""), ld.get("declaration_quote"))
+                                for ld in leads], "leads[].declaration_quote")
         if not unparsed:      # generic or soft leads only: the statement as before #151
             return (f"{label}: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했지만, 이를 인용하면서 일반적인 '변경한다' 문장을 둔 "
-                    "이후 전원합의체 판결이 있습니다(leads). 변경 여부는 확인 필요입니다."
+                    "이후 전원합의체 판결이 있습니다(leads)." + named + " 변경 여부는 확인 필요입니다."
                     + next_step_sentence(lead_next_steps(leads), "leads") + tail)
         out = f"{label}: 이 판례를 명시적으로 변경한다는 표지는 찾지 못했습니다."
         if unparsed:
@@ -1118,7 +1421,7 @@ def statement(status: str, label: str, scope: dict, n_decisions: int, cited: lis
         if others:
             out += (f" {'또 ' if unparsed else ''}이를 인용하면서 일반적인 '변경한다' 문장을 둔 이후 전원합의체 판결이 "
                     f"{len(others)}건 있습니다(leads).")
-        return out + " 변경 여부는 확인 필요입니다." + next_step_sentence(lead_next_steps(leads), "leads") + tail
+        return out + named + " 변경 여부는 확인 필요입니다." + next_step_sentence(lead_next_steps(leads), "leads") + tail
     if status == CASE_NOT_FOUND:
         lookup = scope.get("target_lookup")
         cont = lookup_continue_args(lookup)
@@ -1428,8 +1731,9 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
             # the nb search is a prefix match, so a long list is read further (#153)
             target_row, lookup, _ = resolve_target(key, search)
 
+        bodies: dict = {}
         out = check_status(key=key, co_keys=co_keys, case_text=case_text, search=search, service=service,
-                           target_row=target_row, max_scan=max_scan)
+                           target_row=target_row, max_scan=max_scan, bodies=bodies)
     except UpstreamFailure as f:
         resp = dict(f.response)
         resp.setdefault("status", "error")
@@ -1460,6 +1764,10 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     if scope["unreadable"]:
         caveats.append("후보 판결의 응답을 해석하지 못했습니다: " + ", ".join(c["case_number"] for c in scope["unreadable"]))
     n_decisions = len({e["source"]["id"] for e in out["evidence"]})
+    # #160: the keys this precedent is known by (the typed case, joined numbers, the index row's own numbers)
+    own_keys = {key, *co_keys} | set(parse_case_numbers((target_row or {}).get("사건번호") or ""))
+    if out["overruling_status"] == POSSIBLE:   # never on overruled_found: its leads stay byte-identical
+        attach_lead_quotes(out["leads"], bodies, own_keys)
     target = brief(target_row) if target_row else {"case_number": label, "id": "", "decision_date": "",
                                                      "decision_type": "", "court": "", "case_name": ""}
     target["found_in_index"] = target_row is not None
@@ -1490,12 +1798,23 @@ def _run_prec_status(*, get_client, oc: str, case_number: Optional[str], prec_id
     steps = lead_next_steps(out["leads"]) if out["overruling_status"] == POSSIBLE else []
     if out["overruling_status"] == CASE_NOT_FOUND:
         steps = lookup_next_steps(scope.get("target_lookup"), label)   # #153: [] unless the lookup was partial
+    quotes: list = []
     if ds is not None:
         result["dataset_check"] = ds
-        result["statement"] += dataset_note(out["overruling_status"], ds, known)
-        steps = steps or dataset_note_steps(out["overruling_status"], ds, known)
+        ds_steps = dataset_note_steps(out["overruling_status"], ds, known)
+        # #160: the declaration sentence of a dataset edge's decision that this call already read, on its next_step entry
+        quotes = step_quotes(ds_steps, bodies, own_keys)
+        quoted = [(st["case_number"], q) for st, q in zip(ds_steps, quotes) if q]
+        result["statement"] += dataset_note(out["overruling_status"], ds, known, quoted)
+        if not steps:
+            steps = ds_steps
+        else:
+            quotes = []
     if steps:   # additive (#157): the calls the statement names; absent when it names none
         result["next_step"] = public_steps(steps)
+        for entry, q in zip(result["next_step"], quotes):
+            if q:
+                entry["declaration_quote"] = q
     return result
 
 
